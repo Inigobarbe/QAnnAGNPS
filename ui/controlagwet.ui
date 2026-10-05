@@ -13,9 +13,6 @@
   <property name="windowTitle">
    <string>AgWet control file</string>
   </property>
-  <property name="styleSheet">
-   <string notr="true">background-color: #87CEEB;</string>
-  </property>
   <layout class="QGridLayout" name="gridLayout">
    <item row="0" column="0">
     <widget class="QLabel" name="label">
@@ -615,19 +612,13 @@
     <layout class="QHBoxLayout" name="horizontalLayout">
      <item>
       <widget class="QPushButton" name="pushButton">
-       <property name="styleSheet">
-        <string notr="true">background-color: #becbd1;</string>
-       </property>
        <property name="text">
-        <string>Create</string>
+        <string>Create/save</string>
        </property>
       </widget>
      </item>
      <item>
       <widget class="QPushButton" name="delete_2">
-       <property name="styleSheet">
-        <string notr="true">background-color: #becbd1;</string>
-       </property>
        <property name="text">
         <string>Delete</string>
        </property>

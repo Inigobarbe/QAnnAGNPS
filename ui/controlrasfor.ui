@@ -13,9 +13,6 @@
   <property name="windowTitle">
    <string>RASFOR control file</string>
   </property>
-  <property name="styleSheet">
-   <string notr="true">background-color: #87CEEB;</string>
-  </property>
   <layout class="QGridLayout" name="gridLayout">
    <item row="0" column="0">
     <widget class="QLabel" name="label">
@@ -53,14 +50,6 @@
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string>Generate Program Report</string>
      </property>
@@ -73,14 +62,6 @@ QCheckBox::indicator:unchecked {
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="text">
       <string>Depression and Flat Area Raster</string>
@@ -107,14 +88,6 @@ QCheckBox::indicator:unchecked {
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string>Equal Elevation Band Raster</string>
      </property>
@@ -127,14 +100,6 @@ QCheckBox::indicator:unchecked {
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="text">
       <string>ASCII One Value per Record</string>
@@ -149,14 +114,6 @@ QCheckBox::indicator:unchecked {
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string>Flow Vector Aspect Raster</string>
      </property>
@@ -169,14 +126,6 @@ QCheckBox::indicator:unchecked {
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="text">
       <string>ASCII 2-D Array</string>
@@ -191,14 +140,6 @@ QCheckBox::indicator:unchecked {
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string>Terrain Aspect Raster*</string>
      </property>
@@ -211,14 +152,6 @@ QCheckBox::indicator:unchecked {
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="text">
       <string>Arc ASCII Grid</string>
@@ -233,14 +166,6 @@ QCheckBox::indicator:unchecked {
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string>Flow Vector Slope Raster*</string>
      </property>
@@ -254,14 +179,6 @@ QCheckBox::indicator:unchecked {
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string>Idrisi 4.0</string>
      </property>
@@ -274,14 +191,6 @@ QCheckBox::indicator:unchecked {
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="text">
       <string>Hydraulic Slope Raster*</string>
@@ -310,14 +219,6 @@ QCheckBox::indicator:unchecked {
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string>Terrain Slope Raster*</string>
      </property>
@@ -330,14 +231,6 @@ QCheckBox::indicator:unchecked {
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="text">
       <string>Input DEM Elevation Raster</string>
@@ -352,14 +245,6 @@ QCheckBox::indicator:unchecked {
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string>Enhanced Network Raster</string>
      </property>
@@ -372,14 +257,6 @@ QCheckBox::indicator:unchecked {
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="text">
       <string>Initial (Optionally, Smoothed and/or Resampled) Elevation Raster</string>
@@ -394,14 +271,6 @@ QCheckBox::indicator:unchecked {
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string>Aggregated Subwatershed Boundary Line File</string>
      </property>
@@ -414,14 +283,6 @@ QCheckBox::indicator:unchecked {
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="text">
       <string>Depression Analyzed and Filled Raster</string>
@@ -436,14 +297,6 @@ QCheckBox::indicator:unchecked {
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string>Aggregated Subwatershed Area Raster</string>
      </property>
@@ -456,14 +309,6 @@ QCheckBox::indicator:unchecked {
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="text">
       <string>Relief Modified Raster*</string>
@@ -478,14 +323,6 @@ QCheckBox::indicator:unchecked {
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string>Subwatershed Boundary Line File</string>
      </property>
@@ -498,14 +335,6 @@ QCheckBox::indicator:unchecked {
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="text">
       <string>Flow Vector Raster*</string>
@@ -520,14 +349,6 @@ QCheckBox::indicator:unchecked {
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string>Flow Path Distance to Nearest Channel*</string>
      </property>
@@ -540,14 +361,6 @@ QCheckBox::indicator:unchecked {
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="text">
       <string>Flow Path Raster</string>
@@ -562,14 +375,6 @@ QCheckBox::indicator:unchecked {
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string>Flow Path Distance to Watershed Outlet*</string>
      </property>
@@ -582,14 +387,6 @@ QCheckBox::indicator:unchecked {
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="text">
       <string>Indeterminate Area Definition Raster</string>
@@ -604,14 +401,6 @@ QCheckBox::indicator:unchecked {
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string>Flow Path Elevation Drop to Nearest Channel </string>
      </property>
@@ -624,14 +413,6 @@ QCheckBox::indicator:unchecked {
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="text">
       <string>Upstream Catchment Area Raster*</string>
@@ -646,14 +427,6 @@ QCheckBox::indicator:unchecked {
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string>Flow Path Elevation Drop to Watershed Outlet</string>
      </property>
@@ -666,14 +439,6 @@ QCheckBox::indicator:unchecked {
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="text">
       <string>Spatially Variable CSA/MSCL (NTGCOD) Raster</string>
@@ -695,14 +460,6 @@ QCheckBox::indicator:unchecked {
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string>Raster distributed CSA Values Raster</string>
      </property>
@@ -715,14 +472,6 @@ QCheckBox::indicator:unchecked {
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="text">
       <string>Raster distributed MSCL Values Raster</string>
@@ -737,14 +486,6 @@ QCheckBox::indicator:unchecked {
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string>Drainage Channels for Entire DEM</string>
      </property>
@@ -757,14 +498,6 @@ QCheckBox::indicator:unchecked {
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="text">
       <string>Watershed Boundary</string>
@@ -779,14 +512,6 @@ QCheckBox::indicator:unchecked {
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string>Watershed Drainage Network</string>
      </property>
@@ -800,14 +525,6 @@ QCheckBox::indicator:unchecked {
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string>Subwatershed Area Raster*</string>
      </property>
@@ -817,19 +534,13 @@ QCheckBox::indicator:unchecked {
     <layout class="QHBoxLayout" name="horizontalLayout">
      <item>
       <widget class="QPushButton" name="pushButton">
-       <property name="styleSheet">
-        <string notr="true">background-color: #becbd1;</string>
-       </property>
        <property name="text">
-        <string>Create</string>
+        <string>Create/save</string>
        </property>
       </widget>
      </item>
      <item>
       <widget class="QPushButton" name="delete_2">
-       <property name="styleSheet">
-        <string notr="true">background-color: #becbd1;</string>
-       </property>
        <property name="text">
         <string>Delete</string>
        </property>

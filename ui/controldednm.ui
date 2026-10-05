@@ -13,9 +13,6 @@
   <property name="windowTitle">
    <string>DEDNM control file</string>
   </property>
-  <property name="styleSheet">
-   <string notr="true">background-color: #87CEEB;</string>
-  </property>
   <layout class="QGridLayout" name="gridLayout">
    <item row="0" column="0">
     <layout class="QVBoxLayout" name="verticalLayout_9">
@@ -610,14 +607,6 @@
            </item>
            <item>
             <widget class="QCheckBox" name="checkBox">
-             <property name="styleSheet">
-              <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-             </property>
              <property name="text">
               <string>Perform Raster Error Checking</string>
              </property>
@@ -937,14 +926,6 @@ QCheckBox::indicator:unchecked {
                 <bold>true</bold>
                </font>
               </property>
-              <property name="styleSheet">
-               <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-              </property>
               <property name="text">
                <string>Drainage Area Network Table</string>
               </property>
@@ -957,14 +938,6 @@ QCheckBox::indicator:unchecked {
                 <weight>75</weight>
                 <bold>true</bold>
                </font>
-              </property>
-              <property name="styleSheet">
-               <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
               </property>
               <property name="text">
                <string>Subcatchment Area Table</string>
@@ -979,14 +952,6 @@ QCheckBox::indicator:unchecked {
                 <bold>true</bold>
                </font>
               </property>
-              <property name="styleSheet">
-               <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-              </property>
               <property name="text">
                <string>Program Report</string>
               </property>
@@ -1000,14 +965,6 @@ QCheckBox::indicator:unchecked {
                 <bold>true</bold>
                </font>
               </property>
-              <property name="styleSheet">
-               <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-              </property>
               <property name="text">
                <string>Input Data Report</string>
               </property>
@@ -1020,14 +977,6 @@ QCheckBox::indicator:unchecked {
                 <weight>75</weight>
                 <bold>true</bold>
                </font>
-              </property>
-              <property name="styleSheet">
-               <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
               </property>
               <property name="text">
                <string>Subcatchment Window Table</string>
@@ -1065,19 +1014,13 @@ QCheckBox::indicator:unchecked {
        </item>
        <item>
         <widget class="QPushButton" name="pushButton">
-         <property name="styleSheet">
-          <string notr="true">background-color: #becbd1;</string>
-         </property>
          <property name="text">
-          <string>Create</string>
+          <string>Create/save</string>
          </property>
         </widget>
        </item>
        <item>
         <widget class="QPushButton" name="delete_2">
-         <property name="styleSheet">
-          <string notr="true">background-color: #becbd1;</string>
-         </property>
          <property name="text">
           <string>Delete</string>
          </property>

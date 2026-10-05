@@ -6,15 +6,12 @@
    <rect>
     <x>0</x>
     <y>0</y>
-    <width>180</width>
-    <height>157</height>
+    <width>260</width>
+    <height>250</height>
    </rect>
   </property>
   <property name="windowTitle">
    <string>Control files</string>
-  </property>
-  <property name="styleSheet">
-   <string notr="true">background-color: #87CEEB;</string>
   </property>
   <layout class="QGridLayout" name="gridLayout">
    <item row="1" column="0">
@@ -24,9 +21,6 @@
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">background-color: #becbd1;</string>
      </property>
      <property name="text">
       <string>TopAGNPS</string>
@@ -41,9 +35,6 @@
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">background-color: #becbd1;</string>
-     </property>
      <property name="text">
       <string>CONCEPTS</string>
      </property>
@@ -56,9 +47,6 @@
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">background-color: #becbd1;</string>
      </property>
      <property name="text">
       <string>AgWet</string>
@@ -73,9 +61,6 @@
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">background-color: #becbd1;</string>
-     </property>
      <property name="text">
       <string>AgBuf</string>
      </property>
@@ -88,9 +73,6 @@
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">background-color: #becbd1;</string>
      </property>
      <property name="text">
       <string>AgFlow</string>
@@ -105,9 +87,6 @@
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">background-color: #becbd1;</string>
-     </property>
      <property name="text">
       <string>RASFOR</string>
      </property>
@@ -120,9 +99,6 @@
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">background-color: #becbd1;</string>
      </property>
      <property name="text">
       <string>RASPRO</string>
@@ -137,9 +113,6 @@
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">background-color: #becbd1;</string>
-     </property>
      <property name="text">
       <string>DEDNM</string>
      </property>
@@ -152,9 +125,6 @@
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">background-color: #becbd1;</string>
      </property>
      <property name="text">
       <string>POTHOLE</string>
@@ -169,12 +139,100 @@
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">background-color: #becbd1;</string>
-     </property>
      <property name="text">
       <string>PEG</string>
      </property>
+    </widget>
+   </item>
+   <item row="8" column="0" colspan="2">
+    <widget class="QFrame" name="frame_legend">
+     <property name="frameShape">
+      <enum>QFrame::StyledPanel</enum>
+     </property>
+     <layout class="QGridLayout" name="gridLayout_legend">
+      <property name="leftMargin">
+       <number>10</number>
+      </property>
+      <property name="topMargin">
+       <number>8</number>
+      </property>
+      <property name="rightMargin">
+       <number>10</number>
+      </property>
+      <property name="bottomMargin">
+       <number>8</number>
+      </property>
+      <property name="horizontalSpacing">
+       <number>8</number>
+      </property>
+      <property name="verticalSpacing">
+       <number>6</number>
+      </property>
+      <item row="0" column="0">
+       <widget class="QLabel" name="legend_swatch_exists">
+        <property name="minimumSize">
+         <size>
+          <width>14</width>
+          <height>14</height>
+         </size>
+        </property>
+        <property name="maximumSize">
+         <size>
+          <width>14</width>
+          <height>14</height>
+         </size>
+        </property>
+        <property name="styleSheet">
+         <string notr="true">background-color: #2e8b57; border-radius: 4px;</string>
+        </property>
+       </widget>
+      </item>
+      <item row="0" column="1">
+       <widget class="QLabel" name="legend_text_exists">
+        <property name="styleSheet">
+         <string notr="true">color: #55606b;</string>
+        </property>
+        <property name="text">
+         <string>&lt;b&gt;Created&lt;/b&gt; – the control file already exists in the project</string>
+        </property>
+        <property name="wordWrap">
+         <bool>true</bool>
+        </property>
+       </widget>
+      </item>
+      <item row="1" column="0">
+       <widget class="QLabel" name="legend_swatch_missing">
+        <property name="minimumSize">
+         <size>
+          <width>14</width>
+          <height>14</height>
+         </size>
+        </property>
+        <property name="maximumSize">
+         <size>
+          <width>14</width>
+          <height>14</height>
+         </size>
+        </property>
+        <property name="styleSheet">
+         <string notr="true">background-color: #3f6ea5; border-radius: 4px;</string>
+        </property>
+       </widget>
+      </item>
+      <item row="1" column="1">
+       <widget class="QLabel" name="legend_text_missing">
+        <property name="styleSheet">
+         <string notr="true">color: #55606b;</string>
+        </property>
+        <property name="text">
+         <string>&lt;b&gt;Not created&lt;/b&gt; – click to create it</string>
+        </property>
+        <property name="wordWrap">
+         <bool>true</bool>
+        </property>
+       </widget>
+      </item>
+     </layout>
     </widget>
    </item>
   </layout>

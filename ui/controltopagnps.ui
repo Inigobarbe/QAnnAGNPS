@@ -13,9 +13,6 @@
   <property name="windowTitle">
    <string>TopAGNPS control file</string>
   </property>
-  <property name="styleSheet">
-   <string notr="true">background-color: #87CEEB;</string>
-  </property>
   <layout class="QGridLayout" name="gridLayout">
    <item row="0" column="0">
     <widget class="QLabel" name="label">
@@ -37,14 +34,6 @@
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="alignment">
       <set>Qt::AlignCenter</set>
@@ -71,14 +60,6 @@ QCheckBox::indicator:unchecked {
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="text">
       <string/>
@@ -137,14 +118,6 @@ QCheckBox::indicator:unchecked {
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="alignment">
       <set>Qt::AlignCenter</set>
@@ -227,14 +200,6 @@ QCheckBox::indicator:unchecked {
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string/>
      </property>
@@ -263,14 +228,6 @@ QCheckBox::indicator:unchecked {
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="text">
       <string/>
@@ -327,14 +284,6 @@ QCheckBox::indicator:unchecked {
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string/>
      </property>
@@ -363,14 +312,6 @@ QCheckBox::indicator:unchecked {
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="text">
       <string/>
@@ -426,14 +367,6 @@ QCheckBox::indicator:unchecked {
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="text">
       <string/>
@@ -522,14 +455,6 @@ QCheckBox::indicator:unchecked {
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string/>
      </property>
@@ -616,14 +541,6 @@ QCheckBox::indicator:unchecked {
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="text">
       <string/>
@@ -794,19 +711,13 @@ QCheckBox::indicator:unchecked {
    </item>
    <item row="9" column="4" colspan="2">
     <widget class="QPushButton" name="pushButton">
-     <property name="styleSheet">
-      <string notr="true">background-color: #becbd1;</string>
-     </property>
      <property name="text">
-      <string>Create</string>
+      <string>Create/save</string>
      </property>
     </widget>
    </item>
    <item row="9" column="6">
     <widget class="QPushButton" name="delete_2">
-     <property name="styleSheet">
-      <string notr="true">background-color: #becbd1;</string>
-     </property>
      <property name="text">
       <string>Delete</string>
      </property>

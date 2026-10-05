@@ -23,14 +23,15 @@
 from qgis.PyQt.QtCore import QSettings, QTranslator, QCoreApplication, Qt
 from qgis.PyQt.QtWidgets import QFrame,QTableWidgetItem,QProgressDialog,QLabel, QLineEdit, QMessageBox,QRadioButton,QCheckBox,QSizePolicy,QSpacerItem
 from qgis.PyQt.QtGui import QIcon
-from qgis.PyQt.QtWidgets import QFileDialog
+from qgis.PyQt.QtWidgets import QFileDialog, QCompleter
+from qgis.PyQt.QtCore import QStringListModel
 #QAction vive en QtGui en Qt6 (QGIS 4) y en QtWidgets en Qt5 (QGIS 3)
 try:
     from qgis.PyQt.QtGui import QAction
 except ImportError:
     from qgis.PyQt.QtWidgets import QAction
 from qgis.core import QgsProject
-from qgis.PyQt.QtCore import QObject, QThread, pyqtSignal, QSize, QThreadPool
+from qgis.PyQt.QtCore import QObject, QThread, pyqtSignal, QSize, QThreadPool, QEvent, QTimer
 from qgis.PyQt import QtWidgets,QtGui, uic
 from qgis.utils import iface
 from qgis.core import *
@@ -181,6 +182,35 @@ CARPETA_GUARDAR_PROYECTOS = os.path.join(os.path.expanduser("~"), "QAnnAGNPS_Pro
 #Module-level (instead of a method of the main class) so it's also reachable from the
 #Sensitivity_Parallelization/Calibration_Parallelization task classes, which run in their own
 #worker objects without access to the main class's instance methods.
+def quitar_forest_grass_vacios(control_file):
+    #En AGBUF.csv las columnas FOREST y GRASS solo se ponen si tienen valor: si están vacías AgBuf da error
+    for columna in list(control_file.columns):
+        if columna.strip().upper() in ("FOREST","GRASS"):
+            valor = control_file[columna].iloc[0]
+            if pd.isna(valor) or str(valor).strip() == "":
+                control_file = control_file.drop(columna, axis = 1)
+    return control_file
+
+
+class MostrarSugerenciasAlClicar(QObject):
+    """Event filter for a QLineEdit with a QCompleter: when the user clicks on it (or tabs into it) while it
+    is empty, the completer popup is shown with every suggestion instead of waiting for the first letter."""
+    def eventFilter(self, obj, event):
+        #Solo con clic o tabulador: si no, al cerrar la lista el foco vuelve al campo y se volvería a abrir sin parar
+        es_clic = event.type() == QEvent.MouseButtonPress
+        es_tab = event.type() == QEvent.FocusIn and event.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason)
+        if (es_clic or es_tab) and obj.text() == "" and obj.completer() is not None:
+            #Se abre después de que Qt termine de procesar el clic/foco, si no el popup se cierra al momento
+            QTimer.singleShot(0, lambda: self.mostrar(obj))
+        return False
+
+    def mostrar(self, line_edit):
+        completer = line_edit.completer()
+        if line_edit.text() == "" and completer.model().rowCount() > 0:
+            completer.setCompletionPrefix("")
+            completer.complete()
+
+
 def clear_folder_contents(folder_path):
     """Method to delete everything already inside a folder (without deleting the folder itself).
     Called once at the very start of a TopAGNPS/AnnAGNPS execution, right before its outputs start
@@ -570,8 +600,13 @@ class qannagnps():
         self.dlg.pb_ann.clicked.connect(lambda: (self.inputs.show(), self.inputs.raise_()))
         #Al seleccionar el MDT que se establezca ya el directorio
         self.dlg.comboBox.currentIndexChanged.connect(self.setDirectory)
-        
-        
+        #Actualizar los desplegables de capas cuando se añaden, quitan o renombran capas con el diálogo abierto
+        layer_tree_root = QgsProject.instance().layerTreeRoot()
+        layer_tree_root.addedChildren.connect(self.actualizar_combos_capas)
+        layer_tree_root.removedChildren.connect(self.actualizar_combos_capas)
+        layer_tree_root.nameChanged.connect(self.actualizar_combos_capas)
+
+
         #Folder of executables
         self.executable_directory  = self.plugin_dir+"\\Executables"  
         
@@ -779,7 +814,10 @@ class qannagnps():
             self.dic_lines_search[i].clicked.connect(lambda _, b=i: self.search_document(b))
             i.textChanged.connect(lambda _, b=i: self.change_colors(b))
             i.textChanged.connect(lambda _, b=i: self.change_icons(b))
-        
+
+        #Tamaños de botones, campos y columnas del diálogo de inputs (necesita self.lines_dialog)
+        self.ajustar_estetica_inputs()
+
         #Se pone la imagen de buscar la carpeta del proyecto y se le da funciones
         self.dlg.button_project.setIcon(QIcon(self.icon_path_search))
         self.dlg.button_project.clicked.connect(self.add_project_folder)
@@ -1005,9 +1043,6 @@ class qannagnps():
         self.dlg.pushButton_6.clicked.connect(self.ejecuciones)
         self.dlg.pushButton_4.clicked.connect(self.ejecuciones)
         
-        #Cuando se cierre o ejecute el diálogo que se guarden los índices de los combobox
-        self.dlg.finished.connect(self.combo_save)
-        
         #Botón para respositorio de github
         self.dlg.pg_github.clicked.connect(self.url_github)
         
@@ -1225,7 +1260,18 @@ class qannagnps():
         #Add project folder if text was changed
         self.dlg.project.textChanged.connect(self.add_project_folder_text_changed)
         self.dlg.name_of_project.textChanged.connect(self.add_project_folder_text_changed)
-        
+
+        #Autocompletar el nombre del proyecto con las carpetas que hay en el working directory
+        self.completer_proyecto = QCompleter(self.dlg)
+        self.completer_proyecto.setModel(QStringListModel(self.completer_proyecto))
+        self.completer_proyecto.setCaseSensitivity(Qt.CaseInsensitive)
+        self.completer_proyecto.setFilterMode(Qt.MatchContains)
+        self.dlg.name_of_project.setCompleter(self.completer_proyecto)
+        #Al hacer clic en el nombre vacío se muestran todas las carpetas, sin tener que escribir nada
+        self.filtro_sugerencias_proyecto = MostrarSugerenciasAlClicar(self.dlg.name_of_project)
+        self.dlg.name_of_project.installEventFilter(self.filtro_sugerencias_proyecto)
+        self.dlg.project.textChanged.connect(self.actualizar_completer_proyecto)
+
         #Number of execution of sensitivity analysis
         self.numero_ejecucion = 1
         
@@ -2863,55 +2909,57 @@ class qannagnps():
         
     def show_existing_control_files(self):
         #Metod to show existing control files
+        #Verde si el control file existe; si no, se deja el estilo del diálogo (modern_panel_stylesheet)
+        verde = "QPushButton { background-color: #2e8b57; color: #ffffff; } QPushButton:hover { background-color: #26734a; }"
         try:
             if os.path.exists(self.direccion+"\\Preprocessing_inputs"+"\TOPAGNPS.csv"):
-                self.cgeneral.pushButton.setStyleSheet("background-color: #66FF66; color: black;")
+                self.cgeneral.pushButton.setStyleSheet(verde)
             else:
-                self.cgeneral.pushButton.setStyleSheet("background-color: #becbd1;")
+                self.cgeneral.pushButton.setStyleSheet("")
                 
             if os.path.exists(self.direccion+"\\Preprocessing_inputs"+"\PEG.csv"):
-                self.cgeneral.pushButton_2.setStyleSheet("background-color: #66FF66; color: black;")
+                self.cgeneral.pushButton_2.setStyleSheet(verde)
             else:
-                self.cgeneral.pushButton_2.setStyleSheet("background-color: #becbd1;")
+                self.cgeneral.pushButton_2.setStyleSheet("")
             
             if os.path.exists(self.direccion+"\\Preprocessing_inputs"+"\AGBUF.csv"):
-                self.cgeneral.pushButton_3.setStyleSheet("background-color: #66FF66; color: black;")
+                self.cgeneral.pushButton_3.setStyleSheet(verde)
             else:
-                self.cgeneral.pushButton_3.setStyleSheet("background-color: #becbd1;")
+                self.cgeneral.pushButton_3.setStyleSheet("")
             
             if os.path.exists(self.direccion+"\\Preprocessing_inputs"+"\AGWET.csv"):
-                self.cgeneral.pushButton_4.setStyleSheet("background-color: #66FF66; color: black;")
+                self.cgeneral.pushButton_4.setStyleSheet(verde)
             else:
-                self.cgeneral.pushButton_4.setStyleSheet("background-color: #becbd1;")
+                self.cgeneral.pushButton_4.setStyleSheet("")
             
             if os.path.exists(self.direccion+"\\Preprocessing_inputs"+"\CONCEPTS.csv"):
-                self.cgeneral.pushButton_5.setStyleSheet("background-color: #66FF66; color: black;")
+                self.cgeneral.pushButton_5.setStyleSheet(verde)
             else:
-                self.cgeneral.pushButton_5.setStyleSheet("background-color: #becbd1;")
+                self.cgeneral.pushButton_5.setStyleSheet("")
             
             if os.path.exists(self.direccion+"\\Preprocessing_inputs"+"\POTHOLE.csv"):
-                self.cgeneral.pushButton_6.setStyleSheet("background-color: #66FF66; color: black;")
+                self.cgeneral.pushButton_6.setStyleSheet(verde)
             else:
-                self.cgeneral.pushButton_6.setStyleSheet("background-color: #becbd1;")
+                self.cgeneral.pushButton_6.setStyleSheet("")
             
             if os.path.exists(self.direccion+"\\Preprocessing_inputs"+"\AGFLOW.csv") or os.path.exists(self.direccion+"\AGFCNT.inp"):
-                self.cgeneral.pushButton_9.setStyleSheet("background-color: #66FF66; color: black;")
+                self.cgeneral.pushButton_9.setStyleSheet(verde)
             else:
-                self.cgeneral.pushButton_9.setStyleSheet("background-color: #becbd1;")
+                self.cgeneral.pushButton_9.setStyleSheet("")
             
             if os.path.exists(self.direccion+"\\Preprocessing_inputs"+"\dednm.inp"):
-                self.cgeneral.pushButton_10.setStyleSheet("background-color: #66FF66; color: black;")
+                self.cgeneral.pushButton_10.setStyleSheet(verde)
             else:
-                self.cgeneral.pushButton_10.setStyleSheet("background-color: #becbd1;")
+                self.cgeneral.pushButton_10.setStyleSheet("")
             
             if os.path.exists(self.direccion+"\\Preprocessing_inputs"+"\\rasfor.inp"):
-                self.cgeneral.pushButton_8.setStyleSheet("background-color: #66FF66; color: black;")
+                self.cgeneral.pushButton_8.setStyleSheet(verde)
             else:
-                self.cgeneral.pushButton_8.setStyleSheet("background-color: #becbd1;")
+                self.cgeneral.pushButton_8.setStyleSheet("")
             if os.path.exists(self.direccion+"\\Preprocessing_inputs"+"\\raspro.inp"):
-                self.cgeneral.pushButton_7.setStyleSheet("background-color: #66FF66; color: black;")
+                self.cgeneral.pushButton_7.setStyleSheet(verde)
             else:
-                self.cgeneral.pushButton_7.setStyleSheet("background-color: #becbd1;")
+                self.cgeneral.pushButton_7.setStyleSheet("")
             
         except:
             pass
@@ -2982,17 +3030,14 @@ class qannagnps():
        
     def instantiate_buffer(self):
         #Metod to select the layer of buffer that is going to be used
-        all_layers = QgsProject.instance().layerTreeRoot().children()
-        layers = [node for node in all_layers if isinstance(node, QgsLayerTreeLayer)]
-        selectedLayerIndex = self.dlg.comboBox_2.currentIndex()-1
-        if selectedLayerIndex>=0:
-            selectedLayer = layers[selectedLayerIndex].layer()
+        selectedLayer = self.capa_seleccionada(self.dlg.comboBox_2)
+        if selectedLayer is not None:
             self.fichero_buf =  selectedLayer.dataProvider().dataSourceUri()
             buf_directory, self.nombre_buf = os.path.split(self.fichero_buf)
-            #Create file if it doesn't exist
-            if not os.path.exists(self.direccion+"\\Preprocessing_inputs"+"\\AGBUF.CSV"):
+            #Create file if it doesn't exist (solo si ya se ha elegido la carpeta de trabajo)
+            if hasattr(self,"direccion") and not os.path.exists(self.direccion+"\\Preprocessing_inputs"+"\\AGBUF.CSV"):
+                self.create_preprocessing_inputs_folder()
                 control_file = pd.DataFrame(data = {"BUFFER":[self.nombre_buf],"VEGETATION":"",
-                                    "FOREST":"","GRASS":"",
                                     "C_THRESHOLD":"","R_THRESHOLD":"",
                                     "UNITS":"","ASC_PATH":"",
                                     "CSV_PATH":""})
@@ -3001,9 +3046,10 @@ class qannagnps():
         #Add name of Buffer to AGBUF.csv if this file exists
         try: #when opening the plugin self.direccion doesnt exist
             if os.path.exists(self.direccion+"\\Preprocessing_inputs"+"\\AGBUF.CSV"):
-                if selectedLayerIndex==-1:self.nombre_buf=""
+                if selectedLayer is None:self.nombre_buf=""
                 topagnps_control_file = pd.read_csv(self.direccion+"\\Preprocessing_inputs"+"\\AGBUF.CSV",encoding = "ISO-8859-1",delimiter=",")
                 topagnps_control_file["BUFFER"].iloc[0]=self.nombre_buf
+                topagnps_control_file = quitar_forest_grass_vacios(topagnps_control_file)
                 topagnps_control_file.to_csv(self.direccion+"\\Preprocessing_inputs"+"\\AGBUF.CSV", index=False, float_format='%.5f')
         except:
             pass
@@ -3011,17 +3057,14 @@ class qannagnps():
         
     def instantiate_vegetation(self):
         #Metod to select the layer of vegetation that is going to be used
-        all_layers = QgsProject.instance().layerTreeRoot().children()
-        layers = [node for node in all_layers if isinstance(node, QgsLayerTreeLayer)]
-        selectedLayerIndex = self.dlg.comboBox_3.currentIndex()-1
-        if selectedLayerIndex>=0:
-            selectedLayer = layers[selectedLayerIndex].layer()
+        selectedLayer = self.capa_seleccionada(self.dlg.comboBox_3)
+        if selectedLayer is not None:
             self.fichero_veg =  selectedLayer.dataProvider().dataSourceUri()
             veg_directory, self.nombre_veg = os.path.split(self.fichero_veg)
-            #Create file if it doesn't exist
-            if not os.path.exists(self.direccion+"\\Preprocessing_inputs"+"\\AGBUF.CSV"):
+            #Create file if it doesn't exist (solo si ya se ha elegido la carpeta de trabajo)
+            if hasattr(self,"direccion") and not os.path.exists(self.direccion+"\\Preprocessing_inputs"+"\\AGBUF.CSV"):
+                self.create_preprocessing_inputs_folder()
                 control_file = pd.DataFrame(data = {"BUFFER":"","VEGETATION":[self.nombre_veg],
-                                    "FOREST":"","GRASS":"",
                                     "C_THRESHOLD":"","R_THRESHOLD":"",
                                     "UNITS":"","ASC_PATH":"",
                                     "CSV_PATH":""})
@@ -3030,9 +3073,10 @@ class qannagnps():
         #Add name of Buffer to AGBUF.csv if this file exists
         try: #when opening the plugin self.direccion doesnt exist
             if os.path.exists(self.direccion+"\\Preprocessing_inputs"+"\\AGBUF.CSV"):
-                if selectedLayerIndex==-1:self.nombre_veg=""
+                if selectedLayer is None:self.nombre_veg=""
                 topagnps_control_file = pd.read_csv(self.direccion+"\\Preprocessing_inputs"+"\\AGBUF.CSV",encoding = "ISO-8859-1",delimiter=",")
                 topagnps_control_file["VEGETATION"].iloc[0]=self.nombre_veg
+                topagnps_control_file = quitar_forest_grass_vacios(topagnps_control_file)
                 topagnps_control_file.to_csv(self.direccion+"\\Preprocessing_inputs"+"\\AGBUF.CSV", index=False, float_format='%.5f')
         except:
             pass
@@ -3040,12 +3084,8 @@ class qannagnps():
                 
     def instantiate_soil(self):
         #Metod to select the layer of soil that is going to be used
-        all_layers = QgsProject.instance().layerTreeRoot().children()
-        layers = [node for node in all_layers if isinstance(node, QgsLayerTreeLayer)]
-        selectedLayerIndex = self.dlg.cbSoil.currentIndex()-1
-        
-        if selectedLayerIndex>=0:
-            selectedLayer = layers[selectedLayerIndex].layer()
+        selectedLayer = self.capa_seleccionada(self.dlg.cbSoil)
+        if selectedLayer is not None:
             self.fichero_soil =  selectedLayer.dataProvider().dataSourceUri()
             try:
                 self.epsg_soil = selectedLayer.crs().authid().split(":")[1]
@@ -3054,11 +3094,8 @@ class qannagnps():
         
     def instantiate_management(self):
         #Metod to select the layer of management that is going to be used
-        all_layers = QgsProject.instance().layerTreeRoot().children()
-        layers = [node for node in all_layers if isinstance(node, QgsLayerTreeLayer)]
-        selectedLayerIndex = self.dlg.cbMan.currentIndex()-1
-        if selectedLayerIndex>=0:
-            selectedLayer = layers[selectedLayerIndex].layer()
+        selectedLayer = self.capa_seleccionada(self.dlg.cbMan)
+        if selectedLayer is not None:
             self.fichero_manag =  selectedLayer.dataProvider().dataSourceUri()
             try:
                 self.epsg_manag = selectedLayer.crs().authid().split(":")[1]
@@ -3077,6 +3114,17 @@ class qannagnps():
         #Update existing control files
         self.show_existing_control_files()
     
+    def actualizar_completer_proyecto(self):
+        #Pone en el autocompletado del nombre del proyecto las carpetas que hay en el working directory
+        carpeta = self.dlg.project.text().strip()
+        carpetas = []
+        if carpeta:
+            try:
+                carpetas = sorted(entrada.name for entrada in os.scandir(carpeta) if entrada.is_dir())
+            except OSError:
+                pass
+        self.completer_proyecto.model().setStringList(carpetas)
+
     def add_topagnps_input(self,type_input):
         #Metod to add topagnps inputs with pushbutton
         if hasattr(self,"direccion"):
@@ -3098,47 +3146,13 @@ class qannagnps():
                     iface.messageBar().pushMessage("Please select a vector file",level=Qgis.MessageLevel.Warning)
                     return
                     
+            #Al insertar la capa se actualizan solos los desplegables (actualizar_combos_capas) manteniendo lo elegido en los demás
             QgsProject.instance().addMapLayer(layer, False)
             root = QgsProject.instance().layerTreeRoot()
             root.insertLayer(0, layer)
-            #QgsProject.instance().addMapLayer(layer)
-            
-            
-            #Se obtienen las capas que hay en el canvas
-            all_layers = QgsProject.instance().layerTreeRoot().children()
-            layers = [node for node in all_layers if isinstance(node, QgsLayerTreeLayer)]
-            project_layers=[layer.name() for layer in layers]
-            project_layers.insert(0,"")
-            
-            
-            #Se actualizan las capas
-            
-            #Si se actualiza la capa de suelo, no se quiere que se cambien las columnas de manejo, y viceversa. 
-            if type_input == "soil":
-                self.dlg.cbMan.currentIndexChanged.disconnect(self.cambios_manejo)
-            
-            elif type_input == "management":
-                self.dlg.cbSoil.currentIndexChanged.disconnect(self.cambios_suelo)
-            
-            
-            for i in dic.keys():
-                if i!=type_input:
-                    index = dic[i].currentIndex()
-                    if index ==0:index =-1
-                else:index = 0
-                #Clear
-                dic[i].clear()
-                #Add values
-                dic[i].addItems(project_layers)
-                #Se ponen bien los índices
-                dic[i].setCurrentIndex(index+1)              
-            
-            #Se vuelven a conectar
-            if type_input == "soil":
-                self.dlg.cbMan.currentIndexChanged.connect(self.cambios_manejo)
-            
-            elif type_input == "management":
-                self.dlg.cbSoil.currentIndexChanged.connect(self.cambios_suelo)
+
+            #Se elige la capa nueva en su desplegable
+            self.seleccionar_capa_combo(combo, layer.id())
         
         
     def add_project_folder(self):
@@ -4647,19 +4661,6 @@ class qannagnps():
         if self.border == True: self.border =False #esto es para que sepa que en el plugin no están puestos los bordes
         else : self.border =True
         
-    def combo_save(self):
-        #Método para guardar los inputs de los combobox al cerrar el diálogo principal
-        try:
-            self.cdem = [self.dlg.comboBox.itemText(i) for i in range(self.dlg.comboBox.count())][self.dlg.comboBox.currentIndex()]
-            self.cbuffer = [self.dlg.comboBox_2.itemText(i) for i in range(self.dlg.comboBox_2.count())][self.dlg.comboBox_2.currentIndex()]
-            self.cvegetation = [self.dlg.comboBox_3.itemText(i) for i in range(self.dlg.comboBox_3.count())][self.dlg.comboBox_3.currentIndex()]
-            self.csoil =[self.dlg.cbSoil.itemText(i) for i in range(self.dlg.cbSoil.count())][self.dlg.cbSoil.currentIndex()]
-            self.cmangement =[self.dlg.cbMan.itemText(i) for i in range(self.dlg.cbMan.count())][self.dlg.cbMan.currentIndex()]
-            self.csoilc =[self.dlg.cbColumnSoil.itemText(i) for i in range(self.dlg.cbColumnSoil.count())][self.dlg.cbColumnSoil.currentIndex()]
-            self.cmanagementc =[self.dlg.cbColumnMan.itemText(i) for i in range(self.dlg.cbColumnMan.count())][self.dlg.cbColumnMan.currentIndex()]
-        except:
-            pass
-
     def images_dialog(self):
         #Método para poner las imágenes y condiciones de la página inicial
         #Crear función para poner imagenes
@@ -4878,14 +4879,11 @@ class qannagnps():
 
     def setDirectory(self):
         #Método para que cuando se seleccione el DEM ya se tenga en todo el código la dirección y el epsg. También se ponen la dirección de las carpetas en el diálogo de los outputs y se asigna el nombre del dem en Topagnps.csv. 
-        if self.dlg.comboBox.currentIndex() >=1:
+        selectedLayer = self.capa_seleccionada(self.dlg.comboBox)
+        if selectedLayer is not None:
             try:
                 self.epsg = QgsProject.instance().crs().authid()
                 #Se crean las variables con los datos de la capa
-                all_layers = QgsProject.instance().layerTreeRoot().children()
-                layers = [node for node in all_layers if isinstance(node, QgsLayerTreeLayer)]
-                selectedLayerIndex = self.dlg.comboBox.currentIndex()-1
-                selectedLayer = layers[selectedLayerIndex].layer()
                 self.fichero_mdt =  selectedLayer.dataProvider().dataSourceUri()
                 try:
                     self.epsg_dem = selectedLayer.crs().authid().split(":")[1]
@@ -4953,12 +4951,9 @@ class qannagnps():
     def cambios_suelo(self):
         #Función para que aparezca el nombre de las columnas al seleccionar la capa de suelos
         self.dlg.cbColumnSoil.clear()
-        selectedLayerIndex = self.dlg.cbSoil.currentIndex()-1
-        layer_name = self.dlg.cbSoil.currentText()
-        if selectedLayerIndex >=0:
+        selectedLayer = self.capa_seleccionada(self.dlg.cbSoil)
+        if selectedLayer is not None:
             try:
-                layers = [tree_layer.layer() for tree_layer in QgsProject.instance().layerTreeRoot().findLayers()]
-                selectedLayer = next((layer for layer in layers if layer.name() == layer_name), None)
                 fields = selectedLayer.fields()
                 field_names = [field.name() for field in fields]
                 self.dlg.cbColumnSoil.addItems(field_names)
@@ -4969,12 +4964,9 @@ class qannagnps():
     def cambios_manejo(self):
         #Función para que aparezca el nombre de las columnas al seleccionar la capa de usos
         self.dlg.cbColumnMan.clear()
-        selectedLayerIndex = self.dlg.cbMan.currentIndex()-1
-        layer_name = self.dlg.cbMan.currentText()
-        if selectedLayerIndex >=0:
+        selectedLayer = self.capa_seleccionada(self.dlg.cbMan)
+        if selectedLayer is not None:
             try:
-                layers = [tree_layer.layer() for tree_layer in QgsProject.instance().layerTreeRoot().findLayers()]
-                selectedLayer = next((layer for layer in layers if layer.name() == layer_name), None)
                 fields = selectedLayer.fields()
                 field_names = [field.name() for field in fields]
                 self.dlg.cbColumnMan.addItems(field_names)
@@ -4985,17 +4977,15 @@ class qannagnps():
     def buffer_nombre(self):
         #Asignar en el control file de AGBUF el nombre del archivo que se ha seleccionado en el plugin como el buffer
         try:
-            if self.dlg.comboBox_2.currentIndex()>0:
+            selectedLayer = self.capa_seleccionada(self.dlg.comboBox_2)
+            if selectedLayer is not None and hasattr(self,"direccion"):
                 if path.exists(self.direccion+"\\Preprocessing_inputs"+"/AGBUF.csv"):
-                    all_layers = QgsProject.instance().layerTreeRoot().children()
-                    layers = [node for node in all_layers if isinstance(node, QgsLayerTreeLayer)]
-                    selectedLayerIndex = self.dlg.comboBox_2.currentIndex()-1
-                    selectedLayer = layers[selectedLayerIndex].layer()
                     self.fichero_buf =  selectedLayer.dataProvider().dataSourceUri()
                     buffer_directory, self.name_buffer  = os.path.split(self.fichero_buf)
                     control = pd.read_csv(self.direccion+"\\Preprocessing_inputs"+"/AGBUF.csv",encoding = "ISO-8859-1",delimiter=",")
                     nombre_buffer_control = control.columns[[x.lower() for x in control.columns].index("buffer")]#esto es para poner cómo se llama el buffer en el control file
                     control[nombre_buffer_control].iloc[0]=self.name_buffer
+                    control = quitar_forest_grass_vacios(control)
                     control.to_csv(self.direccion+"\\Preprocessing_inputs"+"/AGBUF.csv", index=False, float_format='%.5f')
                     
         except IndexError: #si el error es de que no hay capas en el canvas y se añade desde fichero y es index error entonces pasa, pero si es otro tipo de error entonces no. 
@@ -5006,26 +4996,64 @@ class qannagnps():
     def vegetation_nombre(self):
         #Asignar en el control file de AGBUF el nombre del archivo que se ha seleccionado en el plugin como el vegetation   
         try:
-            if self.dlg.comboBox_3.currentIndex()>0:
+            selectedLayer = self.capa_seleccionada(self.dlg.comboBox_3)
+            if selectedLayer is not None and hasattr(self,"direccion"):
                 if path.exists(self.direccion+"\\Preprocessing_inputs"+"/AGBUF.csv"):
-                    all_layers = QgsProject.instance().layerTreeRoot().children()
-                    layers = [node for node in all_layers if isinstance(node, QgsLayerTreeLayer)]
-                    selectedLayerIndex = self.dlg.comboBox_3.currentIndex()-1
-                    selectedLayer = layers[selectedLayerIndex].layer()
                     self.fichero_veg =  selectedLayer.dataProvider().dataSourceUri()
                     vegetation_directory, self.name_vegetation  = os.path.split(self.fichero_veg)
                     control = pd.read_csv(self.direccion+"\\Preprocessing_inputs"+"/AGBUF.csv",encoding = "ISO-8859-1",delimiter=",")
                     nombre_veg_control = control.columns[[x.lower() for x in control.columns].index("vegetation")]#esto es para poner cómo se llama el vegetation en el control file
                     control[nombre_veg_control].iloc[0]=self.name_vegetation
+                    control = quitar_forest_grass_vacios(control)
                     control.to_csv(self.direccion+"\\Preprocessing_inputs"+"/AGBUF.csv", index=False, float_format='%.5f')
         except IndexError: #si el error es de que no hay capas en el canvas y se añade desde fichero y es index error entonces pasa, pero si es otro tipo de error entonces no. 
             pass
         except Exception as e:
             raise e
 
+    def capa_seleccionada(self, combo):
+        #Devuelve la capa elegida en un desplegable de capas (el id de la capa se guarda como dato de cada elemento), o None si no hay ninguna
+        layer_id = combo.currentData()
+        if not layer_id:
+            return None
+        return QgsProject.instance().mapLayer(layer_id)
+
+    def seleccionar_capa_combo(self, combo, layer_id):
+        #Elige en el desplegable la capa con ese id. Si no está, se queda vacío.
+        indice = combo.findData(layer_id) if layer_id else -1
+        combo.setCurrentIndex(max(indice, 0))
+
+    def actualizar_combos_capas(self, *args):
+        #Rellenar de nuevo los desplegables de capas con las capas del proyecto, manteniendo la capa elegida en cada uno.
+        #DEM, buffer y vegetation solo admiten capas raster; soil y management solo capas vectoriales.
+        capas = [node.layer() for node in QgsProject.instance().layerTreeRoot().findLayers() if node.layer() is not None]
+        rasters = [capa for capa in capas if isinstance(capa, QgsRasterLayer)]
+        vectoriales = [capa for capa in capas if isinstance(capa, QgsVectorLayer)]
+        combos = {self.dlg.comboBox: rasters, self.dlg.comboBox_2: rasters, self.dlg.comboBox_3: rasters,
+                  self.dlg.cbSoil: vectoriales, self.dlg.cbMan: vectoriales}
+        for combo, capas_combo in combos.items():
+            seleccion = combo.currentData()
+            #Se bloquean las señales para no borrar las columnas de suelo/usos ni reescribir los control files al rellenar
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem("", None)
+            for capa in capas_combo:
+                combo.addItem(capa.name(), capa.id())
+            self.seleccionar_capa_combo(combo, seleccion)
+            combo.blockSignals(False)
+            #Si la capa elegida se ha quitado del proyecto, se avisa del cambio para que se actualice lo que depende del desplegable
+            if combo.currentData() != seleccion:
+                combo.currentIndexChanged.emit(combo.currentIndex())
+
     def unload(self):
         """Removes the plugin menu item and icon from QGIS GUI."""
-        for action in self.actions: 
+        layer_tree_root = QgsProject.instance().layerTreeRoot()
+        for signal in (layer_tree_root.addedChildren, layer_tree_root.removedChildren, layer_tree_root.nameChanged):
+            try:
+                signal.disconnect(self.actualizar_combos_capas)
+            except TypeError:
+                pass
+        for action in self.actions:
             self.iface.removePluginVectorMenu(
                 self.tr(u'&QAnnAGNPS'),
                 action)
@@ -5043,50 +5071,10 @@ class qannagnps():
         if self.first_start == True:
             self.first_start = False
             self.dlg = Dialog_Base()
-        # Fetch the currently loaded layers
-        all_layers = QgsProject.instance().layerTreeRoot().children()
-        layers = [node for node in all_layers if isinstance(node, QgsLayerTreeLayer)]
-        self.layers = layers
-        
-        #Hacer que el desplegable de las columnas se quede vacío después de las ejecuciones anteriores
-        self.dlg.comboBox.clear()
-        self.dlg.cbSoil.clear()
-        self.dlg.cbMan.clear()
-        self.dlg.cbColumnSoil.clear()
-        self.dlg.cbColumnMan.clear()
-        self.dlg.comboBox_2.clear()
-        self.dlg.comboBox_3.clear()
-
-        #Añadir al desplegable las capas que están en el proyecto
-        project_layers = [layer.name() for layer in layers]
-        project_layers.insert(0,"")
-        try:
-            self.dlg.comboBox.addItems(project_layers)
-        except:
-            pass
-        try:
-            self.dlg.cbSoil.addItems(project_layers)
-        except:
-            pass
-        self.dlg.cbMan.addItems(project_layers)
-        self.dlg.comboBox_2.addItems(project_layers)
-        self.dlg.comboBox_3.addItems(project_layers)
-        
-        #Ahora se añaden los índices de los comboboxes previamente escogidos
-        def set_index_combo(combo, attribute_name):
-            try:
-                saved = getattr(self, attribute_name)
-                indice = [combo.itemText(i) for i in range(combo.count())].index(saved)
-                combo.setCurrentIndex(indice)
-            except (AttributeError, ValueError):
-                pass
-        set_index_combo(self.dlg.comboBox,"cdem")
-        set_index_combo(self.dlg.comboBox_2,"cbuffer")
-        set_index_combo(self.dlg.comboBox_3,"cvegetation")
-        set_index_combo(self.dlg.cbSoil,"csoil")
-        set_index_combo(self.dlg.cbMan,"cmangement")
-        set_index_combo(self.dlg.cbColumnSoil,"csoilc")
-        set_index_combo(self.dlg.cbColumnMan,"cmanagementc")
+        #Añadir al desplegable las capas que están en el proyecto. Se mantienen las capas y columnas elegidas antes de cerrar el diálogo.
+        self.actualizar_combos_capas()
+        #Actualizar el autocompletado del nombre del proyecto por si se han creado carpetas nuevas
+        self.actualizar_completer_proyecto()
 
         #Mostrar el diálogo principal
         self.dlg.show()
@@ -5137,7 +5125,18 @@ class qannagnps():
             
             #Una vez creada se meten todos los archivos en esa carpeta
             self.create_folder_preprocessing_and_move_files()
-            
+
+            #Quitar FOREST y GRASS vacíos de AGBUF.csv (por si se creó con una versión anterior del plugin), porque AgBuf da error
+            ruta_agbuf = self.direccion+"\\Preprocessing_inputs"+"\\AGBUF.csv"
+            if os.path.exists(ruta_agbuf):
+                try:
+                    agbuf = pd.read_csv(ruta_agbuf,encoding = "ISO-8859-1",delimiter=",")
+                    agbuf_limpio = quitar_forest_grass_vacios(agbuf)
+                    if len(agbuf_limpio.columns) != len(agbuf.columns):
+                        agbuf_limpio.to_csv(ruta_agbuf, index=False, float_format='%.5f')
+                except Exception:
+                    pass
+
             #Se pone el epsg del proyecto
             self.epsg = QgsProject.instance().crs().authid()
             
@@ -5156,7 +5155,44 @@ class qannagnps():
                 iface.messageBar().pushMessage("Error Input data", "Please select a correct FILENAME in TOPAGNPS.CSV" ,level=Qgis.MessageLevel.Warning)
                 self.end_execution = 1
                 return
-            
+
+            #Orden de las comprobaciones: primero las que solo pueden parar la ejecución (outlet, suelo/manejo, DEM en grados)
+            #y al final la conversión del DEM a .asc, para no convertir nada si después se va a parar
+
+            #Si no se va a elegir el outlet en el mapa, TOPAGNPS.CSV tiene que tener las coordenadas del outlet (OUTROW y OUTCOL)
+            if not self.dlg.checkBox_2.isChecked():
+                def valor_vacio(columna):
+                    if columna not in topagnps_control_file.columns:
+                        return True
+                    valor = topagnps_control_file[columna].iloc[0]
+                    return pd.isna(valor) or str(valor).strip() == ""
+                faltan = [columna for columna in ["OUTROW","OUTCOL"] if valor_vacio(columna)]
+                if faltan:
+                    self.warning_message("The outlet of the watershed has not been defined.\n\n"
+                        f"Missing in the TopAGNPS control file: {' and '.join(faltan)}.\n\n"
+                        "Choose one of these options before executing:\n"
+                        "- Write the outlet coordinates (OUTROW and OUTCOL) in the TopAGNPS control file.\n"
+                        "- Or check \"Add Outlet in the map\" to select the outlet by clicking on it in the map.")
+                    self.end_execution = 1
+                    return
+
+            #Si no se ha elegido suelo o manejo, preguntar si se quiere seguir sin asignarlos a las celdas (solo en la primera ronda)
+            if not self.segunda_ronda and not self.comprobar_suelo_manejo():
+                self.end_execution = 1
+                return
+
+            #TopAGNPS solo lee el DEM en formato ASCII grid (.asc) o DEDNM.INP. Si no lo es, se ofrece convertirlo (solo en la primera ronda)
+            if not self.segunda_ronda:
+                #TopAGNPS trabaja en metros (CELLSIZE, UTM): avisar si el DEM está en grados
+                if not self.comprobar_dem_metros(topagnps_control_file):
+                    self.end_execution = 1
+                    return
+                if not self.comprobar_dem_asc(topagnps_control_file):
+                    self.end_execution = 1
+                    return
+                #Se vuelve a leer por si se ha cambiado el FILENAME al convertir el DEM
+                topagnps_control_file = pd.read_csv(self.direccion+"\\Preprocessing_inputs"+"\\TOPAGNPS.CSV",encoding = "ISO-8859-1",delimiter=",")
+
             #Si se ha elegido poner coordenadas automáticamente entonces hay que hacer que TopAGNPS haga sólo DEM elevation preprocessing and full network generation
             if self.dlg.checkBox_2.isChecked() and not self.segunda_ronda:
                 topagnps_control_file = pd.read_csv(fichero("TOPAGNPS.csv"),encoding = "ISO-8859-1",delimiter=",")
@@ -5349,6 +5385,159 @@ class qannagnps():
             
             
         
+    def quitar_capa_reaches_outlet(self):
+        """Method to remove the temporary 'reaches' layer used to click the outlet, and restore the
+        visibility the other layers had before it was added"""
+        layer_id = getattr(self, "capa_reaches_outlet_id", None)
+        if layer_id and QgsProject.instance().mapLayer(layer_id) is not None:
+            QgsProject.instance().removeMapLayer(layer_id)
+        self.capa_reaches_outlet_id = None
+        for nodo, visible in getattr(self, "visibilidad_antes_outlet", []):
+            try:
+                nodo.setItemVisibilityChecked(visible)
+            except RuntimeError: #el nodo se ha borrado mientras tanto
+                pass
+        self.visibilidad_antes_outlet = []
+        iface.mapCanvas().refresh()
+
+    def comprobar_suelo_manejo(self):
+        """Method to check if a soil type and a management have been chosen (a layer or a unique ID). If any
+        is missing, the user is asked whether to continue without assigning it to the cells. Sets
+        self.omitir_suelo / self.omitir_manejo, used by add_soil_and_management_cell. Returns True if the
+        execution can continue."""
+        falta_suelo = self.dlg.lineEdit.text().strip()=="" and self.capa_seleccionada(self.dlg.cbSoil) is None
+        falta_manejo = self.dlg.lineEdit_2.text().strip()=="" and self.capa_seleccionada(self.dlg.cbMan) is None
+        self.omitir_suelo = False
+        self.omitir_manejo = False
+        if not falta_suelo and not falta_manejo:
+            return True
+        if falta_suelo and falta_manejo:
+            que = "No soil type and no management have been selected"
+            columnas = "Soil_ID and Mgmt_Field_ID"
+        elif falta_suelo:
+            que = "No soil type has been selected"
+            columnas = "Soil_ID"
+        else:
+            que = "No management has been selected"
+            columnas = "Mgmt_Field_ID"
+        respuesta = QMessageBox.question(self.dlg,"Soil type and management",
+            f"{que} (neither a layer nor a unique ID).\n\n"
+            f"Therefore, they will not be assigned to the cells ({columnas} in AnnAGNPS_Cell_Data_Section.csv).\n\n"
+            "Do you want to continue?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if respuesta != QMessageBox.Yes:
+            return False
+        self.omitir_suelo = falta_suelo
+        self.omitir_manejo = falta_manejo
+        return True
+
+    def comprobar_dem_metros(self, topagnps_control_file):
+        """Method to warn the user if the DEM is in a geographic CRS (degrees). TopAGNPS works in meters
+        (CELLSIZE, UTM coordinates of the outlet), so a DEM in degrees gives wrong results. Returns True
+        if the execution can continue (DEM in meters, or the user chooses to continue anyway)."""
+        #Con FORMAT = 1 el DEM es DEDNM.INP (un valor por línea), no un raster: no se comprueba
+        if "FORMAT" in topagnps_control_file.columns:
+            formato = topagnps_control_file["FORMAT"].iloc[0]
+            if not pd.isna(formato) and str(formato).strip() in ("1","1.0"):
+                return True
+        nombre_dem = str(topagnps_control_file["FILENAME"].iloc[0]).strip()
+        #CRS de la capa elegida en el desplegable del DEM (o, si no hay, del FILENAME de TOPAGNPS.CSV)
+        capa_dem = self.capa_seleccionada(self.dlg.comboBox)
+        if capa_dem is None:
+            capa_dem = QgsRasterLayer(self.direccion+"\\Preprocessing_inputs"+"\\"+nombre_dem, "dem")
+        if not capa_dem.isValid():
+            return True
+        crs = capa_dem.crs()
+        tam_celda = abs(capa_dem.rasterUnitsPerPixelX())
+        if crs.isValid():
+            if not crs.isGeographic():
+                return True
+            motivo = f"Its coordinate reference system is {crs.authid()} ({crs.description()}), which is in degrees."
+        elif tam_celda < 0.01:
+            #Sin CRS definido: un tamaño de celda tan pequeño casi seguro está en grados
+            motivo = f"It has no coordinate reference system defined and its cell size ({tam_celda}) suggests it is in degrees."
+        else:
+            return True
+
+        respuesta = QMessageBox.question(self.dlg,"DEM in degrees",
+            f"The DEM '{capa_dem.name()}' does not seem to be in meters.\n\n{motivo}\n\n"
+            "TopAGNPS works in meters: the cell size and the outlet coordinates (UTM) would be wrong. "
+            "Reproject the DEM to a projected CRS in meters (e.g. the UTM zone of the watershed) with "
+            "Raster > Projections > Warp (Reproject), select it as the DEM, and execute again.\n\n"
+            "Do you want to continue anyway?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        return respuesta == QMessageBox.Yes
+
+    def comprobar_dem_asc(self, topagnps_control_file):
+        """Method to check that the DEM is in ASCII grid format (.asc), the only raster format TopAGNPS reads
+        (FORMAT = 0). If it isn't, the user is asked to convert it: a new .asc is created in Preprocessing_inputs,
+        added to QGIS and selected as the DEM. Returns True if the execution can continue."""
+        def fichero(nombre):
+            return self.direccion+"\\Preprocessing_inputs"+"\\"+nombre
+        #Con FORMAT = 1 el DEM es DEDNM.INP (un valor por línea), no un raster: no se comprueba
+        if "FORMAT" in topagnps_control_file.columns:
+            formato = topagnps_control_file["FORMAT"].iloc[0]
+            if not pd.isna(formato) and str(formato).strip() in ("1","1.0"):
+                return True
+        nombre_dem = str(topagnps_control_file["FILENAME"].iloc[0]).strip()
+        if os.path.splitext(nombre_dem)[1].lower() == ".asc":
+            return True
+
+        respuesta = QMessageBox.question(self.dlg,"DEM format",
+            f"TopAGNPS can only read the DEM in ASCII grid format (.asc), and the selected DEM is '{nombre_dem}'.\n\n"
+            "Do you want to convert it to .asc? A new raster will be created in the Preprocessing_inputs folder, "
+            "selected as the DEM, and the execution will continue with it.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if respuesta != QMessageBox.Yes:
+            return False
+
+        #Origen: la capa elegida en el desplegable del DEM (o, si no hay, el FILENAME de TOPAGNPS.CSV)
+        capa_dem = self.capa_seleccionada(self.dlg.comboBox)
+        origen = capa_dem.source() if capa_dem is not None else fichero(nombre_dem)
+        nombre_asc = os.path.splitext(os.path.basename(nombre_dem))[0]+".asc"
+        destino = fichero(nombre_asc)
+        try:
+            raster = gdal.Open(origen)
+            if raster is None:
+                raise Exception(f"the DEM '{origen}' could not be opened")
+            geotransform = raster.GetGeoTransform()
+            tam_x, tam_y = abs(geotransform[1]), abs(geotransform[5])
+            #TopAGNPS necesita celdas cuadradas (un único CELLSIZE). FORCE_CELLSIZE hace que GDAL escriba siempre
+            #CELLSIZE: sin él, con celdas casi cuadradas (p. ej. 5 x 5.0000001, por redondeo) escribe DX/DY
+            opciones = {"format":"AAIGrid","bandList":[1],"creationOptions":["FORCE_CELLSIZE=TRUE"]}
+            remuestreado = not math.isclose(tam_x, tam_y, rel_tol=1e-6)
+            if remuestreado:
+                #Celdas claramente rectangulares: se remuestrea a celdas cuadradas del lado menor
+                opciones["xRes"] = opciones["yRes"] = min(tam_x, tam_y)
+            convertido = gdal.Translate(destino, raster, **opciones)
+            if convertido is None:
+                raise Exception("GDAL could not write the .asc file")
+            convertido = None #cierra el fichero
+            raster = None
+            #Comprobar que el .asc tiene CELLSIZE (celdas cuadradas) y no DX/DY
+            with open(destino) as asc:
+                cabecera = [next(asc).split()[0].lower() for _ in range(5)]
+            if "cellsize" not in cabecera:
+                raise Exception("the .asc file was written without square cells (CELLSIZE)")
+        except Exception as e:
+            self.warning_message(f"The DEM could not be converted to .asc:\n\n{e}")
+            return False
+        if remuestreado:
+            iface.messageBar().pushMessage("DEM converted to .asc",f"TopAGNPS needs square cells: the DEM cells ({tam_x:.3f} x {tam_y:.3f}) were resampled to {min(tam_x, tam_y):.3f} x {min(tam_x, tam_y):.3f}",level=Qgis.MessageLevel.Info,duration = 15)
+
+        #Se añade el .asc a QGIS y se elige como DEM (setDirectory actualiza fichero_mdt y FILENAME)
+        capa_asc = QgsRasterLayer(destino, os.path.splitext(nombre_asc)[0])
+        if not capa_asc.isValid():
+            self.warning_message(f"The converted DEM '{destino}' could not be loaded in QGIS")
+            return False
+        QgsProject.instance().addMapLayer(capa_asc)
+        self.seleccionar_capa_combo(self.dlg.comboBox, capa_asc.id())
+        #Por si acaso, se asegura que TOPAGNPS.CSV apunta al nuevo .asc
+        control = pd.read_csv(fichero("TOPAGNPS.CSV"),encoding = "ISO-8859-1",delimiter=",")
+        control["FILENAME"].iloc[0] = nombre_asc
+        control.to_csv(fichero("TOPAGNPS.CSV"), index=False, float_format='%.5f')
+        return True
+
     def add_coordinates_to_topagnps_control_file(self):
         """Method to add coordinates to TOPAGNPS control file"""
         def fichero(nombre):
@@ -5375,21 +5564,24 @@ class qannagnps():
         change_coordinates("NETFUL.asc","NETFUL_epsg.asc")
         layer = QgsRasterLayer(fichero("NETFUL_epsg.asc"),"reaches")
         QgsProject.instance().addMapLayer(layer)
-        #Esto es para que se desactiven el resto de las capas y se pueda ver la capa reaches
+        #Se guarda la capa para quitarla después de clicar el outlet (ver quitar_capa_reaches_outlet)
+        self.capa_reaches_outlet_id = layer.id()
+        #Esto es para que se desactiven el resto de las capas y se pueda ver la capa reaches. Se guarda cómo estaban para restaurarlas después
         root = QgsProject.instance().layerTreeRoot()
+        self.visibilidad_antes_outlet = []
         for child in root.children():
-            if child.name() != "reaches":
-                child.setItemVisibilityChecked(False)
+            if isinstance(child, QgsLayerTreeLayer) and child.layerId() == layer.id():
+                continue
+            self.visibilidad_antes_outlet.append((child, child.itemVisibilityChecked()))
+            child.setItemVisibilityChecked(False)
         iface.mapCanvas().refresh()
         
-        #Close dialog
-        self.dlg.close()
-        
+        #Se oculta el diálogo para que se vea bien el mapa. Vuelve a aparecer al clicar el outlet (ver update)
+        self.dlg.hide()
+        self.iface.messageBar().pushMessage("Select outlet","Click on the map at the outlet of the watershed",level=Qgis.MessageLevel.Info,duration = 15)
+
         #Se ejecuta el método para las coordenadas
         self.set_coordinates()
-        
-        #Open again dialog
-        self.dlg.show()
     
     def add_soil_and_management_cell(self):
         """Method to add soil type and management to cell"""
@@ -5519,8 +5711,8 @@ class qannagnps():
             return diccionario_final,dic_conv
         #Se importa el data frame en el que se muestran las celdas
         annagnps_cell_data = pd.read_csv(fichero("AnnAGNPS_Cell_Data_Section.csv"),encoding = "ISO-8859-1",delimiter=",")
-        #Dar error si no se ha elegido ni capa de suelos ni se ha puesto un suelo único
-        if str(self.dlg.lineEdit.text())=="":
+        #Dar error si no se ha elegido ni capa de suelos ni se ha puesto un suelo único (salvo que el usuario haya aceptado seguir sin suelo, ver comprobar_suelo_manejo)
+        if str(self.dlg.lineEdit.text())=="" and not getattr(self,"omitir_suelo",False):
             if self.dlg.cbSoil.currentIndex()==0:
                 self.end_execution = 1
                 self.warning_message("Error with soil layer\nNo soil layer has been selected")
@@ -5598,8 +5790,8 @@ class qannagnps():
                 annagnps_eg_data.to_csv(eg_path, index=False, float_format='%.5f')
                 
             
-        #Dar error si no se ha elegido ni capa de usos ni se ha puesto un uso único
-        if str(self.dlg.lineEdit_2.text())=="":
+        #Dar error si no se ha elegido ni capa de usos ni se ha puesto un uso único (salvo que el usuario haya aceptado seguir sin manejo, ver comprobar_suelo_manejo)
+        if str(self.dlg.lineEdit_2.text())=="" and not getattr(self,"omitir_manejo",False):
             if self.dlg.cbMan.currentIndex()==0:
                 self.end_execution = 1
                 self.warning_message("Error with soil management\nNo management layer has been selected.")
@@ -6591,7 +6783,14 @@ class qannagnps():
         self.continuar = 1
         self.segunda_ronda = True
         self.ejecucion_condicion = 1
-        
+
+        #Ya se ha clicado el outlet: se quita la capa reaches y vuelve a aparecer el diálogo principal
+        self.quitar_capa_reaches_outlet()
+        self.dlg.show()
+        self.dlg.raise_()
+        self.dlg.activateWindow()
+        QCoreApplication.processEvents()
+
         #Después de haber clicado en la coordenada ejecutar de nuevo esta vez sin pedir coordenadas
         self.ejecucion_completa()
         
@@ -6662,8 +6861,8 @@ class qannagnps():
                                     "C_THRESHOLD":[self.cagbuf.lineEdit_5.text()],"R_THRESHOLD":[self.cagbuf.lineEdit_6.text()],
                                     "UNITS":[self.cagbuf.lineEdit_7.text()],"ASC_PATH":[self.cagbuf.lineEdit_8.text()],
                                     "CSV_PATH":[self.cagbuf.lineEdit_9.text()]})
-        #If Forest keyword is not used, then delete the column
-        if str(self.cagbuf.lineEdit_3.text())=="":control_file.drop("FOREST",axis = 1,inplace = True)
+        #If Forest or Grass keywords are not used, then delete the columns (AgBuf gives an error if they are empty)
+        control_file = quitar_forest_grass_vacios(control_file)
         
         try:
             control_file.to_csv(self.direccion+"\\"+"Preprocessing_inputs\\"+"AgBuf.csv", index=False, float_format='%.5f')
@@ -7833,42 +8032,45 @@ class qannagnps():
             nueva_ruta = Path(self.carpeta_guardar_proyectos+f"\\{name_of_project}\\{nueva_carpeta}") / p.name    
             return str(nueva_ruta)
     
-        all_layers = QgsProject.instance().layerTreeRoot().children()
-        layers = [node for node in all_layers if isinstance(node, QgsLayerTreeLayer)]
-        if self.dlg.comboBox.currentIndex()>0:
-            dem_layer = cambiar_carpeta_base(layers[self.dlg.comboBox.currentIndex() - 1].layer().dataProvider().dataSourceUri(),"Preprocessing_inputs")
-            dem_name = layers[self.dlg.comboBox.currentIndex() - 1].layer().name()
+        dem = self.capa_seleccionada(self.dlg.comboBox)
+        if dem is not None:
+            dem_layer = cambiar_carpeta_base(dem.dataProvider().dataSourceUri(),"Preprocessing_inputs")
+            dem_name = dem.name()
         else:
             dem_layer = ""
             dem_name =""
-        if self.dlg.cbSoil.currentIndex()>0:
-            soil_layer = cambiar_carpeta_base(layers[self.dlg.cbSoil.currentIndex()-1].layer().dataProvider().dataSourceUri(),"Preprocessing_inputs")
-            soil_name = layers[self.dlg.cbSoil.currentIndex()-1].layer().name()
-            soil_column = [field.name() for field in layers[self.dlg.cbSoil.currentIndex()-1].layer().fields()][self.dlg.cbColumnSoil.currentIndex()]
+        soil = self.capa_seleccionada(self.dlg.cbSoil)
+        if soil is not None:
+            soil_layer = cambiar_carpeta_base(soil.dataProvider().dataSourceUri(),"Preprocessing_inputs")
+            soil_name = soil.name()
+            soil_column = [field.name() for field in soil.fields()][self.dlg.cbColumnSoil.currentIndex()]
         else:
             soil_layer = ""
             soil_name = ""
             soil_column = ""
-        if self.dlg.cbMan.currentIndex()>0:
-            use_layer = cambiar_carpeta_base(layers[self.dlg.cbMan.currentIndex()-1].layer().dataProvider().dataSourceUri(),"Preprocessing_inputs")
-            use_name = layers[self.dlg.cbMan.currentIndex()-1].layer().name()
+        use = self.capa_seleccionada(self.dlg.cbMan)
+        if use is not None:
+            use_layer = cambiar_carpeta_base(use.dataProvider().dataSourceUri(),"Preprocessing_inputs")
+            use_name = use.name()
             try:
-                use_column = [field.name() for field in layers[self.dlg.cbMan.currentIndex()-1].layer().fields()][self.dlg.cbColumnMan.currentIndex()]
+                use_column = [field.name() for field in use.fields()][self.dlg.cbColumnMan.currentIndex()]
             except:
                 use_column=""
         else:
             use_layer = ""
             use_name = ""
             use_column = ""
-        if self.dlg.comboBox_2.currentIndex()>0:
-            buffer_layer = cambiar_carpeta_base(layers[self.dlg.comboBox_2.currentIndex()-1].layer().dataProvider().dataSourceUri(),"Preprocessing_inputs")
-            buffer_name = layers[self.dlg.comboBox_2.currentIndex()-1].layer().name()
+        buffer = self.capa_seleccionada(self.dlg.comboBox_2)
+        if buffer is not None:
+            buffer_layer = cambiar_carpeta_base(buffer.dataProvider().dataSourceUri(),"Preprocessing_inputs")
+            buffer_name = buffer.name()
         else:
             buffer_layer = ""
             buffer_name = ""
-        if self.dlg.comboBox_3.currentIndex()>0:
-            vegetation_layer = cambiar_carpeta_base(layers[self.dlg.comboBox_3.currentIndex()-1].layer().dataProvider().dataSourceUri(),"Preprocessing_inputs")
-            vegetation_name = layers[self.dlg.comboBox_3.currentIndex()-1].layer().name()
+        vegetation = self.capa_seleccionada(self.dlg.comboBox_3)
+        if vegetation is not None:
+            vegetation_layer = cambiar_carpeta_base(vegetation.dataProvider().dataSourceUri(),"Preprocessing_inputs")
+            vegetation_name = vegetation.name()
         else:
             vegetation_layer = ""
             vegetation_name = ""
@@ -8255,44 +8457,21 @@ class qannagnps():
                         QgsProject.instance().addMapLayer(layer)
         
         #Se añaden al combobox la lista de las capas que hay en qgis. Sino, por ejemplo, cuando no tengo capas y cargo, no hay ninguna capa que elegir en el combobox. 
-        #Hacer que el desplegable de las columnas se quede vacío después de las cargas anteriores
-        self.dlg.comboBox.clear()
-        self.dlg.cbSoil.clear()
-        self.dlg.cbMan.clear()
+        #Hacer que los desplegables (y las columnas) se queden vacíos después de las cargas anteriores
+        comboboxes = [self.dlg.comboBox,self.dlg.cbSoil,self.dlg.cbMan,self.dlg.comboBox_2,self.dlg.comboBox_3]
+        self.actualizar_combos_capas()
+        for combo in comboboxes:
+            combo.setCurrentIndex(0)
         self.dlg.cbColumnSoil.clear()
         self.dlg.cbColumnMan.clear()
-        self.dlg.comboBox_2.clear()
-        self.dlg.comboBox_3.clear()
-        #Añadir al desplegable las capas que están en el proyecto
-        all_layers = QgsProject.instance().layerTreeRoot().children()
-        l = [node for node in all_layers if isinstance(node, QgsLayerTreeLayer)]
-        combo_lista = [layer.name() for layer in l]
-        combo_lista.insert(0,"")
-        try:
-            self.dlg.comboBox.addItems(combo_lista)
-        except:
-            pass
-        try:
-            self.dlg.cbSoil.addItems(combo_lista)
-        except:
-            pass
-        self.dlg.cbMan.addItems(combo_lista)
-        self.dlg.comboBox_2.addItems(combo_lista)
-        self.dlg.comboBox_3.addItems(combo_lista)
-        
-        #poner los control files
-        
-        #Se añaden las capas a los combobox
-        all_layers = QgsProject.instance().layerTreeRoot().children()
-        layers_l = [node for node in all_layers if isinstance(node, QgsLayerTreeLayer)]
-        sources = [x.layer().source() for x in layers_l]
-        comboboxes = [self.dlg.comboBox,self.dlg.cbSoil,self.dlg.cbMan,self.dlg.comboBox_2,self.dlg.comboBox_3]
-        names = ["dem", "soil","use","buffer","vegetation"]
+
+        #Se eligen en los desplegables las capas del proyecto guardado (buscando la capa por su ruta)
+        capas_qgis = [node.layer() for node in QgsProject.instance().layerTreeRoot().findLayers() if node.layer() is not None]
+        names = ["dem", "soil_layer","use_layer","buffer","vegetation"]
         for i in range(len(comboboxes)):
-            try:
-                comboboxes[i].setCurrentIndex(sources.index(layers[names[i]])+1)
-            except:
-                pass
+            capa = next((c for c in capas_qgis if os.path.normcase(os.path.abspath(c.source())) == os.path.normcase(os.path.abspath(layers[names[i]]))), None)
+            if capa is not None:
+                self.seleccionar_capa_combo(comboboxes[i], capa.id())
                 
         #Se añaden las columnas al combobox
         #Función para devolver información del archivo guardado
@@ -8307,17 +8486,13 @@ class qannagnps():
                 return project_df[project_df.iloc[:,0]==column_name].iloc[0,1]
             
         #Soil
-        try:
-            columns = [field.name() for field in QgsVectorLayer(layers["soil"],"a").fields()]
-            self.dlg.cbColumnSoil.setCurrentIndex(columns.index(retrieve_data("soil_column")))
-        except:
-            pass
+        indice_columna = self.dlg.cbColumnSoil.findText(str(retrieve_data("soil_column")))
+        if indice_columna >= 0:
+            self.dlg.cbColumnSoil.setCurrentIndex(indice_columna)
         #Use
-        try:
-            columns = [field.name() for field in QgsVectorLayer(layers["use"],"a").fields()]
-            self.dlg.cbColumnMan.setCurrentIndex(columns.index(retrieve_data("use_column")))
-        except:
-            pass
+        indice_columna = self.dlg.cbColumnMan.findText(str(retrieve_data("use_column")))
+        if indice_columna >= 0:
+            self.dlg.cbColumnMan.setCurrentIndex(indice_columna)
             
         try:
             #Se añade información de unique soil y unique use
@@ -9507,6 +9682,11 @@ class qannagnps():
             self.dlg_results_sensitivity: ["frame_63","frame_64"],
             self.oat_dialog: ["frame","frame_6"],
             self.dlg_results_oat: ["frame_63","frame_64"],
+            #Selector de control files y diálogos de cada control file
+            self.cgeneral: ["frame_legend"], self.ctopagnps: [], self.cpeg: [], self.cagbuf: [], self.cagwet: [],
+            self.cconcepts: [], self.cpothole: [], self.crasfor: [], self.craspro: [], self.dednm: [], self.agflow: [],
+            #Diálogo de inputs de AnnAGNPS: cada sección es una tarjeta
+            self.inputs: ["frame_2","frame_3","frame_4","frame_5"],
         }
         for dialog,card_frames in dialogs_card_frames.items():
             dialog.setStyleSheet(self.modern_panel_stylesheet(card_frames))
@@ -9514,6 +9694,12 @@ class qannagnps():
                 frame = getattr(dialog,name,None)
                 if frame is not None:
                     self.apply_card_shadow(frame)
+
+        #En el diálogo de inputs y en los control files, los botones solo con icono (sin texto) llevan el estilo claro,
+        #porque sus iconos oscuros (buscar, documento, info...) no se ven sobre el azul de los botones
+        for dialog in [self.inputs,self.ctopagnps,self.cpeg,self.cagbuf,self.cagwet,self.cconcepts,
+                       self.cpothole,self.crasfor,self.craspro,self.dednm,self.agflow]:
+            self.apply_flat_icon_style([boton for boton in dialog.findChildren(QtWidgets.QPushButton) if boton.text().strip()==""])
 
 
     def build_calibration_output_radios(self,plugin_directory,dlg=None,outputs=None):
@@ -9596,18 +9782,20 @@ class qannagnps():
     def modern_panel_stylesheet(self,card_frames):
         """Method that returns the QSS for the modern 'control panel' style, carding the given QFrame object names"""
         frame_selector = ", ".join(f"QFrame#{name}" for name in card_frames)
+        #Sin tarjetas no se pone la regla (un selector vacío invalidaría la hoja de estilo)
+        card_rule = f"""
+            {frame_selector} {{
+                background-color: #ffffff;
+                border: 1px solid #d8dee4;
+                border-radius: 10px;
+            }}""" if card_frames else ""
         return f"""
             QDialog {{
                 background-color: #eef1f4;
             }}
             QLabel {{
                 color: #2c3e50;
-            }}
-            {frame_selector} {{
-                background-color: #ffffff;
-                border: 1px solid #d8dee4;
-                border-radius: 10px;
-            }}
+            }}{card_rule}
             QPushButton {{
                 background-color: #3f6ea5;
                 color: #ffffff;
@@ -9678,6 +9866,9 @@ class qannagnps():
                 color: #2c3e50;
                 background-color: transparent;
             }}
+            QRadioButton:hover, QCheckBox:hover {{
+                color: #3f6ea5;
+            }}
             QRadioButton::indicator, QCheckBox::indicator {{
                 width: 15px;
                 height: 15px;
@@ -9740,6 +9931,37 @@ class qannagnps():
         shadow.setColor(QColor(0,0,0,40))
         frame.setGraphicsEffect(shadow)
 
+
+    def ajustar_estetica_inputs(self):
+        """Method to tidy the layout of the AnnAGNPS inputs dialog (annagnps_inputs.ui): every icon button
+        of the four section grids gets the same fixed size, the file name QLineEdits get the spare width
+        (column stretch + minimum width), and the text buttons (Change / Clear selection) get enough room
+        for modern_panel_stylesheet's padding so they aren't cut."""
+        rejillas = [self.inputs.gridLayout,self.inputs.gridLayout_2,self.inputs.gridLayout_3,self.inputs.gridLayout_4]
+        lineas = set(self.lines_dialog)
+        for rejilla in rejillas:
+            columnas_lineas = set()
+            for indice in range(rejilla.count()):
+                widget = rejilla.itemAt(indice).widget()
+                if widget is None:
+                    continue
+                columna = rejilla.getItemPosition(indice)[1]
+                if widget in lineas:
+                    #Campos de nombre de archivo: más anchos, y se llevan el ancho que sobra
+                    widget.setMinimumWidth(160)
+                    columnas_lineas.add(columna)
+                elif isinstance(widget,QtWidgets.QPushButton) and widget.text().strip()=="":
+                    #Los tres botones de icono de cada archivo, todos iguales
+                    widget.setFixedSize(28,28)
+                    widget.setIconSize(QSize(16,16))
+            for columna in range(rejilla.columnCount()):
+                rejilla.setColumnStretch(columna, 1 if columna in columnas_lineas else 0)
+        #Botones de texto: que el padding del tema no los corte
+        for boton in [self.inputs.change_w,self.inputs.change_g,self.inputs.change_c,self.inputs.change_s,
+                      self.inputs.clear_w,self.inputs.clear_g,self.inputs.clear_c,self.inputs.clear_s]:
+            boton.ensurePolished() #para que sizeHint ya cuente con el padding de la hoja de estilo
+            boton.setMinimumHeight(30)
+            boton.setMinimumWidth(boton.sizeHint().width())
 
     def apply_flat_icon_style(self,buttons):
         """Method to give icon-only utility buttons (no text) a light 'ghost' style - white
@@ -13997,12 +14219,14 @@ class Sensitivity_Parallelization(QgsTask):
         if self.fichero_buf_sensitivity!="nan":
             df = pd.read_csv(self.direccion_sensitivity+f"\\Core_{self.core}"+"\\AGBUF.csv",encoding = "ISO-8859-1",delimiter=",")
             df["BUFFER"].iloc[0] = str(self.nombre_buffer_sensitivity+f"_{round(i[j],2)}"+"."+self.extension_buffer_sensitivity)
+            df = quitar_forest_grass_vacios(df)
             df.to_csv(self.direccion_sensitivity+f"\\Core_{self.core}"+"\\AGBUF.csv", index=False, float_format='%.5f')
         
         #If vegetation exist then change name of vegetation raster
         if self.fichero_veg_sensitivity!="nan":
             df = pd.read_csv(self.direccion_sensitivity+f"\\Core_{self.core}"+"\\AGBUF.csv",encoding = "ISO-8859-1",delimiter=",")
             df["VEGETATION"].iloc[0] = str(self.nombre_vegetation_sensitivity+f"_{round(i[j],2)}"+"."+self.extension_vegetation_sensitivity)
+            df = quitar_forest_grass_vacios(df)
             df.to_csv(self.direccion_sensitivity+f"\\Core_{self.core}"+"\\AGBUF.csv", index=False, float_format='%.5f')
     
     def registrar_numero(self,numero):

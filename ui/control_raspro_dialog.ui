@@ -13,9 +13,6 @@
   <property name="windowTitle">
    <string>RASPRO control file</string>
   </property>
-  <property name="styleSheet">
-   <string notr="true">background-color: #87CEEB;</string>
-  </property>
   <layout class="QGridLayout" name="gridLayout">
    <item row="0" column="0">
     <widget class="QLabel" name="label">
@@ -39,14 +36,6 @@
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string>Program Report</string>
      </property>
@@ -60,14 +49,6 @@ QCheckBox::indicator:unchecked {
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string>Process Network and Subcatchment Data</string>
      </property>
@@ -80,14 +61,6 @@ QCheckBox::indicator:unchecked {
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="text">
       <string>Process Elevation Data</string>
@@ -115,14 +88,6 @@ QCheckBox::indicator:unchecked {
        <bold>true</bold>
       </font>
      </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-     </property>
      <property name="text">
       <string>Comput Local Slope and Aspect Alternatives</string>
      </property>
@@ -137,14 +102,6 @@ QCheckBox::indicator:unchecked {
          <weight>75</weight>
          <bold>true</bold>
         </font>
-       </property>
-       <property name="styleSheet">
-        <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
        </property>
        <property name="text">
         <string>Compute Flow Path Distances</string>
@@ -197,19 +154,13 @@ QCheckBox::indicator:unchecked {
     <layout class="QHBoxLayout" name="horizontalLayout_3">
      <item>
       <widget class="QPushButton" name="pushButton">
-       <property name="styleSheet">
-        <string notr="true">background-color: #becbd1;</string>
-       </property>
        <property name="text">
-        <string>Create</string>
+        <string>Create/save</string>
        </property>
       </widget>
      </item>
      <item>
       <widget class="QPushButton" name="delete_2">
-       <property name="styleSheet">
-        <string notr="true">background-color: #becbd1;</string>
-       </property>
        <property name="text">
         <string>Delete</string>
        </property>

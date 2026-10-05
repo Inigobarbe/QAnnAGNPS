@@ -13,9 +13,6 @@
   <property name="windowTitle">
    <string>AgFlow control file</string>
   </property>
-  <property name="styleSheet">
-   <string notr="true">background-color: #87CEEB;</string>
-  </property>
   <layout class="QGridLayout" name="gridLayout">
    <item row="4" column="0">
     <layout class="QHBoxLayout" name="horizontalLayout_9">
@@ -48,19 +45,13 @@
      </item>
      <item>
       <widget class="QPushButton" name="create_csv">
-       <property name="styleSheet">
-        <string notr="true">background-color: #becbd1;</string>
-       </property>
        <property name="text">
-        <string>Create CSV</string>
+        <string>Create/save CSV</string>
        </property>
       </widget>
      </item>
      <item>
       <widget class="QPushButton" name="delete_2">
-       <property name="styleSheet">
-        <string notr="true">background-color: #becbd1;</string>
-       </property>
        <property name="text">
         <string>Delete CSV</string>
        </property>
@@ -75,14 +66,6 @@
        <weight>75</weight>
        <bold>true</bold>
       </font>
-     </property>
-     <property name="styleSheet">
-      <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
      </property>
      <property name="text">
       <string>Reassign Subareas</string>
@@ -234,14 +217,6 @@ QCheckBox::indicator:unchecked {
            <bold>true</bold>
           </font>
          </property>
-         <property name="styleSheet">
-          <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-         </property>
          <property name="text">
           <string>Use Existing LS-factor File</string>
          </property>
@@ -255,14 +230,6 @@ QCheckBox::indicator:unchecked {
            <bold>true</bold>
           </font>
          </property>
-         <property name="styleSheet">
-          <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-         </property>
          <property name="text">
           <string>Write LS-factor File</string>
          </property>
@@ -275,14 +242,6 @@ QCheckBox::indicator:unchecked {
            <weight>75</weight>
            <bold>true</bold>
           </font>
-         </property>
-         <property name="styleSheet">
-          <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
          </property>
          <property name="text">
           <string>Create New Subwatershed 
@@ -298,14 +257,6 @@ Grid File (subwta.arc)</string>
            <bold>true</bold>
           </font>
          </property>
-         <property name="styleSheet">
-          <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
-         </property>
          <property name="text">
           <string>Create New Subwatershed 
 Grid File (subwta.dat)</string>
@@ -319,14 +270,6 @@ Grid File (subwta.dat)</string>
            <weight>75</weight>
            <bold>true</bold>
           </font>
-         </property>
-         <property name="styleSheet">
-          <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
          </property>
          <property name="text">
           <string>Use File for Temporary Storage 
@@ -353,19 +296,13 @@ Rather than Internal Arrays</string>
        </item>
        <item>
         <widget class="QPushButton" name="create_inp">
-         <property name="styleSheet">
-          <string notr="true">background-color: #becbd1;</string>
-         </property>
          <property name="text">
-          <string>Create INP</string>
+          <string>Create/save INP</string>
          </property>
         </widget>
        </item>
        <item>
         <widget class="QPushButton" name="delete_inp">
-         <property name="styleSheet">
-          <string notr="true">background-color: #becbd1;</string>
-         </property>
          <property name="text">
           <string>Delete INP</string>
          </property>

@@ -630,15 +630,6 @@ QPushButton:hover {
                     <bold>true</bold>
                    </font>
                   </property>
-                  <property name="styleSheet">
-                   <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}
-</string>
-                  </property>
                   <property name="text">
                    <string>Add Outlet in the map</string>
                   </property>
@@ -944,14 +935,6 @@ QCheckBox::indicator:unchecked {
                         <weight>75</weight>
                         <bold>true</bold>
                        </font>
-                      </property>
-                      <property name="styleSheet">
-                       <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
                       </property>
                       <property name="text">
                        <string>Execute TopAGNPS</string>
@@ -1397,14 +1380,6 @@ QPushButton:hover {
                       <weight>75</weight>
                       <bold>true</bold>
                      </font>
-                    </property>
-                    <property name="styleSheet">
-                     <string notr="true">QCheckBox::hover{color:white}
-
-QCheckBox::indicator:unchecked {
-    background-color: white;
-	border: 1px solid black
-}</string>
                     </property>
                     <property name="text">
                      <string>Execute AnnAGNPS</string>
