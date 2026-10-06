@@ -1595,7 +1595,7 @@ class qannagnps():
         if file_path=="" or not os.path.isfile(file_path):
             return None
         try:
-            df_observed = pd.read_csv(file_path,sep=',',header=None)
+            df_observed = pd.read_csv(file_path,sep=",",header=None,encoding=self.obtener_codificacion(file_path))
             df_observed.columns = ['date','value']
             df_observed['date'] = pd.to_datetime(df_observed['date'],format='%d/%m/%Y',errors='coerce')
             df_observed['value'] = pd.to_numeric(df_observed['value'],errors='coerce')
@@ -2068,7 +2068,7 @@ class qannagnps():
         if file_path=="" or not os.path.isfile(file_path):
             return None
         try:
-            df_observed = pd.read_csv(file_path,sep=',',header=None)
+            df_observed = pd.read_csv(file_path,sep=",",header=None,encoding=self.obtener_codificacion(file_path))
             df_observed.columns = ['date','value']
             df_observed['date'] = pd.to_datetime(df_observed['date'],format='%d/%m/%Y',errors='coerce')
             df_observed['value'] = pd.to_numeric(df_observed['value'],errors='coerce')
@@ -2786,7 +2786,7 @@ class qannagnps():
             self.ax_calibration_inputs.set_facecolor(card_color)
 
             file_path = self.dlg_calibration_inputs.lineEdit.text()
-            df = pd.read_csv(file_path, sep=',', header=None)
+            df = pd.read_csv(file_path, sep=',', header=None, encoding=self.obtener_codificacion(file_path))
             if len(df.columns)!=2:
                 self.warning_message("The selected file has not two columns of data. \nThe data must contain two columns, the first one for the date and the second one for the values")
                 return
@@ -10650,7 +10650,7 @@ class qannagnps():
         """Method to check if observed and simulated periods are the same in the calibration"""
         #Obtain observed date
         file_path = self.dlg_calibration_inputs.lineEdit.text()
-        df_observed = pd.read_csv(file_path, sep=',', header=None)
+        df_observed = pd.read_csv(file_path, sep=',', header=None, encoding=self.obtener_codificacion(file_path))
         df_observed.columns = ['date', 'value']
 
 
@@ -10666,7 +10666,7 @@ class qannagnps():
         project_df = pd.read_csv(master_file,encoding = "ISO-8859-1",delimiter=",")
 
         file_path = self.carpeta_guardar_proyectos+f"\\{self.dlg_calibration.project_calibration.currentText()}\\" +r"\\Processing_inputs\\"+project_df[project_df.iloc[:,0]=="Simulation Period Data"].iloc[0,1]
-        df_observed = pd.read_csv(file_path, sep=',')
+        df_observed = pd.read_csv(file_path, sep=',', encoding=self.obtener_codificacion(file_path))
 
 
 
@@ -11238,7 +11238,7 @@ class qannagnps():
 
         #Obtain df of observed
         file_path = self.dlg_calibration_inputs.lineEdit.text()
-        df_observed = pd.read_csv(file_path, sep=',', header=None)
+        df_observed = pd.read_csv(file_path, sep=',', header=None, encoding=self.obtener_codificacion(file_path))
         df_observed.columns = ['date', 'value']
 
 
@@ -12097,7 +12097,7 @@ class qannagnps():
 
         #Obtain df of observed (same file/parsing as calibration)
         file_path = self.dlg_calibration_inputs.lineEdit.text()
-        df_observed = pd.read_csv(file_path, sep=',', header=None)
+        df_observed = pd.read_csv(file_path, sep=',', header=None, encoding=self.obtener_codificacion(file_path))
         df_observed.columns = ['date', 'value']
         df_observed['date'] = pd.to_datetime(df_observed['date'], format='%d/%m/%Y', errors='coerce')
         df_observed['value'] = pd.to_numeric(df_observed['value'], errors='coerce')
