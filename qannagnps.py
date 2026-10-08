@@ -10122,7 +10122,13 @@ class qannagnps():
         if self.check_period_match_observed_simulated_calibration():
             self.warning_message("The observed data cover a period that is not simulated. \nPlease make sure that the observed period falls within the simulation period (Simulation period data).")
             return
-        
+
+        #Check that the selected objective metric can actually be computed with the observed data
+        #(e.g. NSE/KGE with a single observed value divide by zero and give an infinite result,
+        #which makes the Bayesian optimizer crash at the end of the first round)
+        if not self.check_observed_data_metric_compatibility():
+            return
+
         #Close dialogs
         self.dlg_calibration.close()
         self.dlg.close()
@@ -10775,7 +10781,115 @@ class qannagnps():
         
         if start_date_observed<start_date_simulated or end_date_observed>end_date_simulated:
             return True
-        
+
+        return False
+
+
+    def check_observed_data_metric_compatibility(self):
+        """Method to check, before launching the calibration, that the selected objective metric can
+        be computed with the observed data. NSE and KGE divide by the variation of the observed data
+        (sum of squared deviations from the mean / standard deviation), so with a single observed
+        value (or several identical ones) they are infinite/undefined; PBIAS divides by the sum of the
+        observed data, so it fails if that sum is 0. Those infinite values made skopt's optimizer
+        crash in tell() at the end of the first round. If there is a problem, the user is told why
+        and offered to switch to RMSE (which works with any data). Returns True if the calibration
+        can go on, False if it has to be cancelled."""
+        metric = self.dlg_calibration.combo_metric.currentText()
+        if metric == "RMSE":
+            return True
+
+        file_path = self.dlg_calibration_inputs.lineEdit.text()
+        df_observed = self.leer_datos_observados(file_path)
+        df_observed['date'] = pd.to_datetime(df_observed['date'], format='%d/%m/%Y', errors='coerce')
+        df_observed['value'] = pd.to_numeric(df_observed['value'], errors='coerce')
+        df_observed = df_observed.dropna().sort_values('date')
+        n_raw = len(df_observed)
+
+        if n_raw == 0:
+            self.warning_message(
+                "The observed data file does not contain any valid value.\n\n"
+                "Each row must have a date in the format day/month/year (e.g. 15/03/2020) and a numeric value. "
+                "Please check the observed data file and try again.")
+            return False
+
+        #Aggregate the observed data to the time step selected in the "Observed data" window, exactly
+        #as obtain_calibration_metric does, so the check is made on the values actually compared
+        time_step = self.calibration_observed_time_step()
+        is_state = self.calibration_output_source() in {"ephemeral_gully_length","ephemeral_gully_width","ephemeral_gully_count"}
+        if time_step in ("Monthly","Annual"):
+            regla = 'MS' if time_step == "Monthly" else 'YS'
+            if is_state:
+                df_observed = df_observed.set_index('date').resample(regla).last().reset_index().dropna()
+            else:
+                df_observed = df_observed.set_index('date').resample(regla).sum().reset_index()
+        values = df_observed['value'].values.astype(float)
+        n = len(values)
+
+        output_label = self.calibration_output_display_label(self.dlg_calibration)
+        periodo = {"Monthly":"month","Annual":"year"}.get(time_step)
+
+        #Describe the problem with the user's actual data
+        problem = None
+        if metric in ("NSE","KGE") and (n < 2 or np.std(values) == 0):
+            if n == 1 and n_raw == 1:
+                fecha = df_observed['date'].iloc[0].strftime('%d/%m/%Y')
+                problem = (f"The observed data file contains only ONE value ({values[0]:g} on {fecha}).")
+            elif n == 1:
+                problem = (f"The observed data file contains {n_raw} values, but with the \"{time_step}\" time step "
+                           f"selected in the \"Observed data\" window they all fall in the same {periodo}, "
+                           f"so they are grouped into ONE single value.")
+            else:
+                problem = (f"All the {n} observed values compared are identical ({values[0]:g}), "
+                           f"so the observed data have no variation at all.")
+            if metric == "NSE":
+                why = ("NSE compares the model error with how much the observed values vary around their mean. "
+                       "With one value (or identical values) that variation is zero, so NSE requires a division "
+                       "by zero and its result is infinite: the optimizer cannot work with it and the calibration "
+                       "would stop with an error at the end of the first round of executions.")
+            else:
+                why = ("KGE uses the standard deviation of the observed values and the correlation between observed "
+                       "and simulated values. With one value (or identical values) the standard deviation is zero and "
+                       "the correlation cannot be calculated, so KGE is infinite/undefined: the optimizer cannot work "
+                       "with it and the calibration would stop with an error at the end of the first round of executions.")
+        elif metric == "PBIAS" and np.sum(values) == 0:
+            problem = "The sum of all the observed values compared is 0."
+            why = ("PBIAS is the difference between observed and simulated values divided by the sum of the "
+                   "observed values. With that sum equal to 0 it requires a division by zero and its result is "
+                   "infinite: the optimizer cannot work with it and the calibration would stop with an error.")
+
+        if problem is None:
+            return True
+
+        #Suggestions to fix it, adapted to the case
+        suggestions = ["• Use RMSE as objective metric. RMSE is the average size of the difference between observed "
+                       f"and simulated values, in the units of the output ({output_label}), and it works with any "
+                       "number of observed values, even just one."]
+        if n == 1 and n_raw > 1:
+            suggestions.append("• Or select a shorter time step (e.g. Daily) in the \"Observed data\" window, so the "
+                               "observed values are not grouped into one.")
+        elif metric in ("NSE","KGE"):
+            suggestions.append(f"• Or, to keep using {metric}, add more observed values on different dates "
+                               "(and with different values) to the observed data file.")
+
+        mensaje = (f"The objective metric \"{metric}\" cannot be calculated with these observed data "
+                   f"(output to calibrate: {output_label}).\n\n"
+                   f"{problem}\n\n"
+                   f"Why is this a problem? {why}\n\n"
+                   "What can you do?\n" + "\n".join(suggestions) + "\n\n"
+                   "Do you want to switch the objective metric to RMSE and start the calibration now?")
+
+        caja = QMessageBox(self.dlg_calibration)
+        caja.setIcon(QMessageBox.Icon.Warning)
+        caja.setWindowTitle("Objective metric not valid for these observed data")
+        caja.setText(mensaje)
+        boton_rmse = caja.addButton("Switch to RMSE and continue",QMessageBox.ButtonRole.AcceptRole)
+        caja.addButton("Cancel",QMessageBox.ButtonRole.RejectRole)
+        caja.setDefaultButton(boton_rmse)
+        caja.exec()
+
+        if caja.clickedButton() == boton_rmse:
+            self.dlg_calibration.combo_metric.setCurrentText("RMSE")
+            return True
         return False
 
         
@@ -11385,12 +11499,34 @@ class qannagnps():
         time_step = self.calibration_observed_time_step()
         state_sources = {"ephemeral_gully_length","ephemeral_gully_width","ephemeral_gully_count"}
         is_state = source in state_sources
+
+        #The simulated state series (built from Sections.csv) only covers from the first to the last
+        #gully event, so field measurements outside that range had no simulated value to be compared
+        #with and were silently dropped by the merge. Give each observed date its simulated state:
+        #after the last event the state just stays as it was (last value carried forward); before
+        #the first event no gully has formed yet, so total length and active count are 0. Average
+        #width is left undefined there (an average over zero gullies), so those dates stay excluded.
+        if is_state and len(df_observed):
+            fechas = pd.DatetimeIndex(df_observed['date']).union(pd.DatetimeIndex(df_simulated['date']))
+            serie = df_simulated.set_index('date')['value']
+            serie = serie[~serie.index.duplicated(keep='last')].reindex(fechas).ffill()
+            if source != "ephemeral_gully_width":
+                serie = serie.fillna(0)
+            df_simulated = serie.rename('value').rename_axis('date').reset_index()
+
         if time_step == "Monthly":
             df_observed = df_observed.set_index('date').resample('MS').last().reset_index() if is_state else df_observed.set_index('date').resample('MS').sum().reset_index()
             df_simulated = df_simulated.set_index('date').resample('MS').last().reset_index() if is_state else df_simulated.set_index('date').resample('MS').sum().reset_index()
         elif time_step == "Annual":
             df_observed = df_observed.set_index('date').resample('YS').last().reset_index() if is_state else df_observed.set_index('date').resample('YS').sum().reset_index()
             df_simulated = df_simulated.set_index('date').resample('YS').last().reset_index() if is_state else df_simulated.set_index('date').resample('YS').sum().reset_index()
+        #resample() creates a row for EVERY month/year of the range, also the ones without any value
+        #(e.g. months without a field measurement); last() leaves those empty periods as NaN (sum()
+        #turns them into 0, which is right for additive outputs). For state outputs drop them, so only
+        #periods with an actual value are compared - otherwise one NaN makes the whole metric NaN.
+        if is_state:
+            df_observed = df_observed.dropna(subset=['value'])
+            df_simulated = df_simulated.dropna(subset=['value'])
 
         #Calculate objective metric
         if source == "ephemeral_gully":
@@ -11404,18 +11540,44 @@ class qannagnps():
         sim = df_merged['value_simulated'].values
 
         metric = self.dlg_calibration.combo_metric.currentText()
-        metric_value, value_to_minimize = self.compute_calibration_metric(obs,sim,metric)
+        with np.errstate(divide='ignore',invalid='ignore'):
+            metric_value, value_to_minimize = self.compute_calibration_metric(obs,sim,metric)
+
+        #Safety net: an infinite/NaN metric (e.g. no observed date matching a simulated one, a
+        #simulation exactly equal to a single observed value -> 0/0...) must never reach the
+        #optimizer, since skopt's tell() crashes with "Input contains NaN, infinity..." and stops
+        #the whole calibration. Explain it in the error log and give the optimizer the same heavy
+        #penalty as a failed execution, so the calibration keeps going.
+        metric_is_finite = np.isfinite(value_to_minimize)
+        if not metric_is_finite:
+            if len(obs) == 0:
+                reason = ("none of the observed dates matches a date simulated by AnnAGNPS for this output, "
+                          "so there is nothing to compare")
+            else:
+                reason = (f"it was computed with {len(obs)} observed/simulated pair(s) and the formula ended up "
+                          "dividing by zero (e.g. observed values with no variation for NSE/KGE, or observed "
+                          "values adding up to 0 for PBIAS)")
+            self.log_calibration_error(
+                f"Core_{id_carpeta}: the {metric} of this execution could not be calculated (result: {metric_value}) "
+                f"because {reason}. This execution was skipped (the optimizer was told it is a very bad result). "
+                "If this happens in every execution, consider using RMSE as objective metric or reviewing the observed data.")
+            value_to_minimize = CALIBRATION_FAILURE_PENALTY
 
         self.resultados_outputs_calibration.append(value_to_minimize)
 
         data_to_save[metric] = metric_value
 
-        #Save best result
+        #Save best result (a non-finite metric only becomes "best" if there is nothing else yet, and
+        #is replaced by the first finite one, since nothing compares as better than NaN)
         if len(self.resultados)==0:
             self.best_result_calibration = [df_merged,data_to_save]
             self.reserve_best_calibration_core(id_carpeta)
 
-        elif self.metric_is_better(metric_value,self.best_result_calibration[1][metric],metric):
+        elif metric_is_finite and not np.isfinite(self.best_result_calibration[1][metric]):
+            self.best_result_calibration = [df_merged,data_to_save]
+            self.reserve_best_calibration_core(id_carpeta)
+
+        elif metric_is_finite and self.metric_is_better(metric_value,self.best_result_calibration[1][metric],metric):
             self.best_result_calibration = [df_merged,data_to_save]
             self.reserve_best_calibration_core(id_carpeta)
 
