@@ -77,6 +77,7 @@ try:
 except ImportError:
     chardet = None
 import glob
+import re
 import textwrap
 import matplotlib.ticker as ticker
 import traceback
@@ -197,8 +198,8 @@ class MostrarSugerenciasAlClicar(QObject):
     is empty, the completer popup is shown with every suggestion instead of waiting for the first letter."""
     def eventFilter(self, obj, event):
         #Solo con clic o tabulador: si no, al cerrar la lista el foco vuelve al campo y se volvería a abrir sin parar
-        es_clic = event.type() == QEvent.MouseButtonPress
-        es_tab = event.type() == QEvent.FocusIn and event.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason)
+        es_clic = event.type() == QEvent.Type.MouseButtonPress
+        es_tab = event.type() == QEvent.Type.FocusIn and event.reason() in (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason)
         if (es_clic or es_tab) and obj.text() == "" and obj.completer() is not None:
             #Se abre después de que Qt termine de procesar el clic/foco, si no el popup se cierra al momento
             QTimer.singleShot(0, lambda: self.mostrar(obj))
@@ -369,6 +370,17 @@ CALIBRATION_ONLY_OUTPUTS = [
 EPHEMERAL_GULLY_EROSION_OUTPUT = next(o for o in CALIBRATION_OUTPUTS if o[1]=="erosion_ephemeral_gully")
 EPHEMERAL_GULLY_EROSION_COLUMN = EPHEMERAL_GULLY_EROSION_OUTPUT[4]
 EPHEMERAL_GULLY_EROSION_LABEL = EPHEMERAL_GULLY_EROSION_OUTPUT[2]
+
+#Flags of "Global IDs Factors and Flags Data" that each enable one ephemeral gully output file, on
+#top of the "Gully" column of "Output Options - SIM" (Input_Specifications.pdf, fields 26-29):
+#Erosion_Vrfy -> erosion/summary, Hydrograph_Vrfy -> section geometry (AnnAGNPS_SIM_Ephemeral_Gully_
+#Sections.csv, read for length/width/migration rate/count), Repair_Dates_Vrfy -> AnnAGNPS_SIM_
+#Ephemeral_Gully_Repair_Date.csv. They default to T when blank, but a project may set them to F.
+EPHEMERAL_GULLY_VERIFICATION_FLAGS = ["Erosion_Vrfy","Hydrograph_Vrfy","Repair_Dates_Vrfy"]
+
+#Columns used to create those two control files from scratch in a Core_N folder whose project doesn't have them
+GLOBAL_IDS_FACTORS_FLAGS_COLUMNS = ["Hdct_Detachment_Coef_a", "Hdct_Detachment_Exp_Coef_b", "Urban_Repair_Month", "Urban_Repair_Day", "Urban_Repair_Year", "Cropland_Repair_Month", "Cropland_Repair_Day", "Cropland_Repair_Year", "Forest_Repair_Month", "Forest_Repair_Day", "Forest_Repair_Year", "Pasture_Repair_Month", "Pasture_Repair_Day", "Pasture_Repair_Year", "Rangeland_Repair_Month", "Rangeland_Repair_Day", "Rangeland_Repair_Year", "Hdct_Erodibility_Coef_a", "Hdct_Erodibility_Exp_Coef_b", "Width_Nachtergaele", "Width_Hydraulic_Geometry", "Width_Non-submerging_Tailwater", "Width_Woodwards_Equilibrium", "Width_Woodwards_Ultimate", "Width_Wells_Eq.9", "Erosion_Vrfy", "Hydrograph_Vrfy", "Nickpoint_Vrfy", "Repair_Dates_Vrfy", "Sed_Yield_to_Gully_Mouth_Vrfy", "Sed_Yield_to_Rcvg_Reach_Vrfy", "Min_Interception_Evaporation", "Max_Interception_Evaporation", "Detention_Coef_a", "Detention_Coef_b", "RCN_Convergence_Tolerance", "RCN_Max_Iterations", "Avbl_Soil_Moist_Ratio_AMC_II", "Max_Avbl_Sed_Conc_for_Sht_Flw", "Max_Avbl_Sed_Conc_for_Conc_Flw", "AA_Unit_Area_Baseflow", "RCN_Calib_Only", "Calculate_Baseflow", "FAO_ET_Enhancement", "Basal_Crop_Coef_Climate_Adjust", "Wshd_Storm_Type_ID", "Dflt_Geology_ID", "Dflt_Hydraulic_Geom_ID", "Dflt_Init_Soil_Conditions_ID", "Dflt_Crop_RCN_ID", "Dflt_Non-Crop_RCN_ID", "Width_Wells_Eq.8", "Width_Reserved_i", "Width_Reserved_j", "Width_Reserved_k", "Critical_Shear_Stress", "RUSLE2_Flag", "Dflt_RUSLE2_ID", "Input_Units_Code"]
+OUTPUT_OPTIONS_SIM_COLUMNS = ["Cell_Components","Conversion_Units","Sht/Rill_Eros_Sed_Yld","Feedlots","Insitu_N_Inorg","Insitu_N_Org","Insitu_Residue","Insitu_OC","Insitu_P_Inorg","Insitu_P_Org","Insitu_Soil_Moist_Daily","Irrigation","Pesticide_App","Pesticide_Insitu","Gully","Reach_Acc_Mass","Reach_Acc_Ratio","LS_Yld_All_Srcs","Reach_Ld_Nutr","Reserved","Reach_Ld_Sed","Reach_Ld_Wtr","Impound_Routing_A","Reserved","Reach_Routing_Pest","Reach_Routing","Reach_Routing_Wtr","Runoff_Curve_Num","Schd_Oprs","Soil_Part_Distrib","Pond_Release/Yield","Winter_Thermal","Reserved","USLE_Params","Baseflow","Insitu_Soil_Moist_Wsh d_Sum","Wetland_Effects","Pot_ET_Adjust","LS_Rnof_All_Srcs","Riparian_Buffers"]
 
 #The accumulated-volume output - same AnnAGNPS_SIM_Ephemeral_Gully_Summary.csv file/reader as
 #erosion (read_ephemeral_gully_summary), just its sibling column in [m^3] instead of [Mg]
@@ -1264,8 +1276,8 @@ class qannagnps():
         #Autocompletar el nombre del proyecto con las carpetas que hay en el working directory
         self.completer_proyecto = QCompleter(self.dlg)
         self.completer_proyecto.setModel(QStringListModel(self.completer_proyecto))
-        self.completer_proyecto.setCaseSensitivity(Qt.CaseInsensitive)
-        self.completer_proyecto.setFilterMode(Qt.MatchContains)
+        self.completer_proyecto.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.completer_proyecto.setFilterMode(Qt.MatchFlag.MatchContains)
         self.dlg.name_of_project.setCompleter(self.completer_proyecto)
         #Al hacer clic en el nombre vacío se muestran todas las carpetas, sin tener que escribir nada
         self.filtro_sugerencias_proyecto = MostrarSugerenciasAlClicar(self.dlg.name_of_project)
@@ -1595,8 +1607,7 @@ class qannagnps():
         if file_path=="" or not os.path.isfile(file_path):
             return None
         try:
-            df_observed = pd.read_csv(file_path,sep=",",header=None,encoding=self.obtener_codificacion(file_path))
-            df_observed.columns = ['date','value']
+            df_observed = self.leer_datos_observados(file_path)
             df_observed['date'] = pd.to_datetime(df_observed['date'],format='%d/%m/%Y',errors='coerce')
             df_observed['value'] = pd.to_numeric(df_observed['value'],errors='coerce')
             df_observed = df_observed.dropna().sort_values('date')
@@ -2068,8 +2079,7 @@ class qannagnps():
         if file_path=="" or not os.path.isfile(file_path):
             return None
         try:
-            df_observed = pd.read_csv(file_path,sep=",",header=None,encoding=self.obtener_codificacion(file_path))
-            df_observed.columns = ['date','value']
+            df_observed = self.leer_datos_observados(file_path)
             df_observed['date'] = pd.to_datetime(df_observed['date'],format='%d/%m/%Y',errors='coerce')
             df_observed['value'] = pd.to_numeric(df_observed['value'],errors='coerce')
             df_observed = df_observed.dropna().sort_values('date')
@@ -2786,11 +2796,11 @@ class qannagnps():
             self.ax_calibration_inputs.set_facecolor(card_color)
 
             file_path = self.dlg_calibration_inputs.lineEdit.text()
-            df = pd.read_csv(file_path, sep=',', header=None, encoding=self.obtener_codificacion(file_path))
-            if len(df.columns)!=2:
-                self.warning_message("The selected file has not two columns of data. \nThe data must contain two columns, the first one for the date and the second one for the values")
+            try:
+                df = self.leer_datos_observados(file_path)
+            except ValueError as e:
+                self.warning_message(str(e))
                 return
-            df.columns = ['date', 'value']
 
             # 2. Conversión y Limpieza
             df['date'] = pd.to_datetime(df['date'], format='%d/%m/%Y', errors='coerce')
@@ -3189,7 +3199,77 @@ class qannagnps():
             return 'utf-8'
         except UnicodeDecodeError:
             return 'ISO-8859-1'
-    
+
+    def leer_datos_observados(self,file_path):
+        """Method to read an observed data CSV (date in the first column, value in the second) into a
+        DataFrame with 'date' (normalized to dd/mm/yyyy text) and 'value' (text with '.' as decimal
+        separator) columns - callers convert them with pd.to_datetime(format='%d/%m/%Y')/to_numeric.
+        pd.read_csv(sep=',') fails with "Expected 2 fields in line N, saw 3" as soon as a value has a
+        thousands separator ("1,250.5", US locale) or a decimal comma ("12,5", Spanish locale), so each
+        line is split only at its FIRST separator (';', tab or ',') and the rest is the value. Which
+        convention the numbers and dates follow is decided once for the whole file:
+        - Numbers: with both ',' and '.' the last one is the decimal one. With only commas, they are
+          thousands separators if every such value looks like "1,250" / "12,500,000" and the file is
+          not ';'-separated (the usual European CSV); otherwise they are decimal commas.
+        - Dates: yyyy-mm-dd is accepted; for xx/xx/yyyy, mm/dd/yyyy (US) is used if some date has its
+          second part >12 and none has its first part >12, otherwise dd/mm/yyyy (the documented format)."""
+        with open(file_path,encoding=self.obtener_codificacion(file_path)) as file:
+            lines = [line.strip() for line in file if line.strip()]
+
+        rows = []
+        semicolon_file = False
+        for line in lines:
+            if ';' in line:
+                separator = ';'
+                semicolon_file = True
+            elif '\t' in line:
+                separator = '\t'
+            elif ',' in line:
+                separator = ','
+            else:
+                continue
+            date, _, value = line.partition(separator)
+            value = value.strip().strip('"').rstrip(',;\t ').strip('"').strip()
+            rows.append([date.strip().strip('"'),value])
+
+        if not rows:
+            raise ValueError("The selected file has not two columns of data. \nThe data must contain two columns, the first one for the date and the second one for the values")
+
+        #Numbers
+        comma_only = [v for _,v in rows if ',' in v and '.' not in v]
+        commas_are_thousands = (not semicolon_file and len(comma_only)>0 and
+                                all(re.fullmatch(r'-?\d{1,3}(,\d{3})+',v) for v in comma_only))
+        for row in rows:
+            value = row[1]
+            if ',' in value and '.' in value:
+                if value.rfind(',')>value.rfind('.'):
+                    value = value.replace('.','').replace(',','.')
+                else:
+                    value = value.replace(',','')
+            elif ',' in value:
+                value = value.replace(',','') if commas_are_thousands else value.replace(',','.')
+            row[1] = value
+
+        #Dates
+        parsed = []
+        for date,_ in rows:
+            parts = re.split(r'[/\-.]',date.split(' ')[0])
+            parsed.append([int(p) for p in parts] if len(parts)==3 and all(p.isdigit() for p in parts) else None)
+        first_over_12 = any(p and p[2]>31 and p[0]>12 for p in parsed)
+        second_over_12 = any(p and p[2]>31 and p[1]>12 for p in parsed)
+        month_first = second_over_12 and not first_over_12
+        for row,p in zip(rows,parsed):
+            if p is None:
+                continue
+            if p[0]>31: #yyyy-mm-dd
+                year,month,day = p
+            elif month_first:
+                month,day,year = p
+            else:
+                day,month,year = p
+            row[0] = f"{day:02d}/{month:02d}/{year}"
+        return pd.DataFrame(rows,columns=['date','value'])
+
     def instantiate_table(self):
         #Metod to instantiate the dialog for the inputs of annagnps in a table
         #Counter of number of table inputs. If they are removed we dont substract value. Its just to have diferente attributes names.
@@ -5424,8 +5504,8 @@ class qannagnps():
             f"{que} (neither a layer nor a unique ID).\n\n"
             f"Therefore, they will not be assigned to the cells ({columnas} in AnnAGNPS_Cell_Data_Section.csv).\n\n"
             "Do you want to continue?",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if respuesta != QMessageBox.Yes:
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        if respuesta != QMessageBox.StandardButton.Yes:
             return False
         self.omitir_suelo = falta_suelo
         self.omitir_manejo = falta_manejo
@@ -5465,8 +5545,8 @@ class qannagnps():
             "Reproject the DEM to a projected CRS in meters (e.g. the UTM zone of the watershed) with "
             "Raster > Projections > Warp (Reproject), select it as the DEM, and execute again.\n\n"
             "Do you want to continue anyway?",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        return respuesta == QMessageBox.Yes
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        return respuesta == QMessageBox.StandardButton.Yes
 
     def comprobar_dem_asc(self, topagnps_control_file):
         """Method to check that the DEM is in ASCII grid format (.asc), the only raster format TopAGNPS reads
@@ -5487,8 +5567,8 @@ class qannagnps():
             f"TopAGNPS can only read the DEM in ASCII grid format (.asc), and the selected DEM is '{nombre_dem}'.\n\n"
             "Do you want to convert it to .asc? A new raster will be created in the Preprocessing_inputs folder, "
             "selected as the DEM, and the execution will continue with it.",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
-        if respuesta != QMessageBox.Yes:
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes)
+        if respuesta != QMessageBox.StandardButton.Yes:
             return False
 
         #Origen: la capa elegida en el desplegable del DEM (o, si no hay, el FILENAME de TOPAGNPS.CSV)
@@ -9519,7 +9599,12 @@ class qannagnps():
                 data = pd.read_csv(file,encoding = "ISO-8859-1",delimiter=",")
                 # Eliminar espacios al inicio y final de los nombres de columnas
                 data.columns = data.columns.str.strip()
-                data[column].iloc[0] = "T"
+                #A control file from an older AnnAGNPS version may not have this column at all - then
+                #AnnAGNPS uses its default (T for every flag set here), so leave the file untouched
+                if column not in data.columns:
+                    return
+                data[column] = data[column].astype(object)
+                data.loc[data.index[0],column] = "T"
                 data.to_csv(file, index=False, float_format='%.5f')
                 
             else:
@@ -9569,7 +9654,8 @@ class qannagnps():
                         or self.sensitivity_dialog.gully_width.isChecked() or self.sensitivity_dialog.gully_count.isChecked()):
                     #poner aqui que se ponga el input units code de AnnAGNPSID, y que si en AnnAGNPSID no hay entonces se pone el 0 qu es el por defecto
                     columns = ["Hdct_Detachment_Coef_a", "Hdct_Detachment_Exp_Coef_b", "Urban_Repair_Month", "Urban_Repair_Day", "Urban_Repair_Year", "Cropland_Repair_Month", "Cropland_Repair_Day", "Cropland_Repair_Year", "Forest_Repair_Month", "Forest_Repair_Day", "Forest_Repair_Year", "Pasture_Repair_Month", "Pasture_Repair_Day", "Pasture_Repair_Year", "Rangeland_Repair_Month", "Rangeland_Repair_Day", "Rangeland_Repair_Year", "Hdct_Erodibility_Coef_a", "Hdct_Erodibility_Exp_Coef_b", "Width_Nachtergaele", "Width_Hydraulic_Geometry", "Width_Non-submerging_Tailwater", "Width_Woodwards_Equilibrium", "Width_Woodwards_Ultimate", "Width_Wells_Eq.9", "Erosion_Vrfy", "Hydrograph_Vrfy", "Nickpoint_Vrfy", "Repair_Dates_Vrfy", "Sed_Yield_to_Gully_Mouth_Vrfy", "Sed_Yield_to_Rcvg_Reach_Vrfy", "Min_Interception_Evaporation", "Max_Interception_Evaporation", "Detention_Coef_a", "Detention_Coef_b", "RCN_Convergence_Tolerance", "RCN_Max_Iterations", "Avbl_Soil_Moist_Ratio_AMC_II", "Max_Avbl_Sed_Conc_for_Sht_Flw", "Max_Avbl_Sed_Conc_for_Conc_Flw", "AA_Unit_Area_Baseflow", "RCN_Calib_Only", "Calculate_Baseflow", "FAO_ET_Enhancement", "Basal_Crop_Coef_Climate_Adjust", "Wshd_Storm_Type_ID", "Dflt_Geology_ID", "Dflt_Hydraulic_Geom_ID", "Dflt_Init_Soil_Conditions_ID", "Dflt_Crop_RCN_ID", "Dflt_Non-Crop_RCN_ID", "Width_Wells_Eq.8", "Width_Reserved_i", "Width_Reserved_j", "Width_Reserved_k", "Critical_Shear_Stress", "RUSLE2_Flag", "Dflt_RUSLE2_ID", "Input_Units_Code"]
-                    modify_input("Global IDs Factors and Flags Data","Erosion_Vrfy",columns,"global_factors")
+                    for flag in EPHEMERAL_GULLY_VERIFICATION_FLAGS:
+                        modify_input("Global IDs Factors and Flags Data",flag,columns,"global_factors")
                     select_input_code()
                     columns = ["Cell_Components","Conversion_Units","Sht/Rill_Eros_Sed_Yld","Feedlots","Insitu_N_Inorg","Insitu_N_Org","Insitu_Residue","Insitu_OC","Insitu_P_Inorg","Insitu_P_Org","Insitu_Soil_Moist_Daily","Irrigation","Pesticide_App","Pesticide_Insitu","Gully","Reach_Acc_Mass","Reach_Acc_Ratio","LS_Yld_All_Srcs","Reach_Ld_Nutr","Reserved","Reach_Ld_Sed","Reach_Ld_Wtr","Impound_Routing_A","Reserved","Reach_Routing_Pest","Reach_Routing","Reach_Routing_Wtr","Runoff_Curve_Num","Schd_Oprs","Soil_Part_Distrib","Pond_Release/Yield","Winter_Thermal","Reserved","USLE_Params","Baseflow","Insitu_Soil_Moist_Wsh d_Sum","Wetland_Effects","Pot_ET_Adjust","LS_Rnof_All_Srcs","Riparian_Buffers"]
                     modify_input("Output Options - SIM","Gully",columns,"out_sim")
@@ -9603,7 +9689,8 @@ class qannagnps():
                 if (self.oat_dialog.ephemeral.isChecked() or self.oat_dialog.gully_length.isChecked()
                         or self.oat_dialog.gully_width.isChecked() or self.oat_dialog.gully_count.isChecked()):
                     columns = ["Hdct_Detachment_Coef_a", "Hdct_Detachment_Exp_Coef_b", "Urban_Repair_Month", "Urban_Repair_Day", "Urban_Repair_Year", "Cropland_Repair_Month", "Cropland_Repair_Day", "Cropland_Repair_Year", "Forest_Repair_Month", "Forest_Repair_Day", "Forest_Repair_Year", "Pasture_Repair_Month", "Pasture_Repair_Day", "Pasture_Repair_Year", "Rangeland_Repair_Month", "Rangeland_Repair_Day", "Rangeland_Repair_Year", "Hdct_Erodibility_Coef_a", "Hdct_Erodibility_Exp_Coef_b", "Width_Nachtergaele", "Width_Hydraulic_Geometry", "Width_Non-submerging_Tailwater", "Width_Woodwards_Equilibrium", "Width_Woodwards_Ultimate", "Width_Wells_Eq.9", "Erosion_Vrfy", "Hydrograph_Vrfy", "Nickpoint_Vrfy", "Repair_Dates_Vrfy", "Sed_Yield_to_Gully_Mouth_Vrfy", "Sed_Yield_to_Rcvg_Reach_Vrfy", "Min_Interception_Evaporation", "Max_Interception_Evaporation", "Detention_Coef_a", "Detention_Coef_b", "RCN_Convergence_Tolerance", "RCN_Max_Iterations", "Avbl_Soil_Moist_Ratio_AMC_II", "Max_Avbl_Sed_Conc_for_Sht_Flw", "Max_Avbl_Sed_Conc_for_Conc_Flw", "AA_Unit_Area_Baseflow", "RCN_Calib_Only", "Calculate_Baseflow", "FAO_ET_Enhancement", "Basal_Crop_Coef_Climate_Adjust", "Wshd_Storm_Type_ID", "Dflt_Geology_ID", "Dflt_Hydraulic_Geom_ID", "Dflt_Init_Soil_Conditions_ID", "Dflt_Crop_RCN_ID", "Dflt_Non-Crop_RCN_ID", "Width_Wells_Eq.8", "Width_Reserved_i", "Width_Reserved_j", "Width_Reserved_k", "Critical_Shear_Stress", "RUSLE2_Flag", "Dflt_RUSLE2_ID", "Input_Units_Code"]
-                    modify_input("Global IDs Factors and Flags Data","Erosion_Vrfy",columns,"global_factors")
+                    for flag in EPHEMERAL_GULLY_VERIFICATION_FLAGS:
+                        modify_input("Global IDs Factors and Flags Data",flag,columns,"global_factors")
                     select_input_code()
                     columns = ["Cell_Components","Conversion_Units","Sht/Rill_Eros_Sed_Yld","Feedlots","Insitu_N_Inorg","Insitu_N_Org","Insitu_Residue","Insitu_OC","Insitu_P_Inorg","Insitu_P_Org","Insitu_Soil_Moist_Daily","Irrigation","Pesticide_App","Pesticide_Insitu","Gully","Reach_Acc_Mass","Reach_Acc_Ratio","LS_Yld_All_Srcs","Reach_Ld_Nutr","Reserved","Reach_Ld_Sed","Reach_Ld_Wtr","Impound_Routing_A","Reserved","Reach_Routing_Pest","Reach_Routing","Reach_Routing_Wtr","Runoff_Curve_Num","Schd_Oprs","Soil_Part_Distrib","Pond_Release/Yield","Winter_Thermal","Reserved","USLE_Params","Baseflow","Insitu_Soil_Moist_Wsh d_Sum","Wetland_Effects","Pot_ET_Adjust","LS_Rnof_All_Srcs","Riparian_Buffers"]
                     modify_input("Output Options - SIM","Gully",columns,"out_sim")
@@ -9625,9 +9712,18 @@ class qannagnps():
             #único fichero (AnnAGNPS_TBL_Gaging_Station_Data_Hyd.csv), así que basta con activar
             #este output, sea cual sea el que se vaya a usar como objetivo de la calibración o del
             #análisis de identificabilidad.
+            dlg = self.dlg_identifiability if information == "Identifiability_analysis" else self.dlg_calibration
+            ephemeral_gully_output = self.calibration_output_source(dlg) != "gaging_station"
             for core in range(1,self.number_cores+1):
                 columns = ["CCHE1D", "CONCEPTS_XML", "Gaging_Station_Hyd", "REMM", "Gaging_Station_Evt"]
                 modify_input("Output Options - TBL","Gaging_Station_Hyd",columns,"out_tbl")
+
+                #Ephemeral gully outputs: same as in "Sensitivity_analysis" above
+                if ephemeral_gully_output:
+                    for flag in EPHEMERAL_GULLY_VERIFICATION_FLAGS:
+                        modify_input("Global IDs Factors and Flags Data",flag,GLOBAL_IDS_FACTORS_FLAGS_COLUMNS,"global_factors")
+                    select_input_code()
+                    modify_input("Output Options - SIM","Gully",OUTPUT_OPTIONS_SIM_COLUMNS,"out_sim")
 
 
     def setup_calibration_ui_enhancements(self):
@@ -10650,8 +10746,7 @@ class qannagnps():
         """Method to check if observed and simulated periods are the same in the calibration"""
         #Obtain observed date
         file_path = self.dlg_calibration_inputs.lineEdit.text()
-        df_observed = pd.read_csv(file_path, sep=',', header=None, encoding=self.obtener_codificacion(file_path))
-        df_observed.columns = ['date', 'value']
+        df_observed = self.leer_datos_observados(file_path)
 
 
         df_observed['date'] = pd.to_datetime(df_observed['date'], format='%d/%m/%Y', errors='coerce')
@@ -10726,11 +10821,18 @@ class qannagnps():
 
     def calibration_output_required_message(self,dlg=None):
         """Method to obtain the message explaining which control-file setting is required for the output selected to calibrate"""
-        if self.calibration_output_source(dlg) == "gaging_station":
+        source = self.calibration_output_source(dlg)
+        if source == "gaging_station":
             return ("AnnAGNPS_TBL_Gaging_Station_Data_Hyd output not found. \n"
                     "The column 'Gaging_Station_Hyd' in the project's 'Output Options - TBL' control file must be set to T.")
-        return ("AnnAGNPS_SIM_Ephemeral_Gully_Summary output not found. \n"
-                "Every column in the project's 'Output Options - SIM' control file must be set to T.")
+        if source == "ephemeral_gully":
+            output_file, flag = "AnnAGNPS_SIM_Ephemeral_Gully_Summary", "Erosion_Vrfy"
+        else:
+            output_file, flag = "AnnAGNPS_SIM_Ephemeral_Gully_Sections", "Hydrograph_Vrfy"
+        return (f"{output_file} output not found. \n"
+                "Every column in the project's 'Output Options - SIM' control file must be set to T, and "
+                f"'{flag}' in 'Global IDs Factors and Flags Data' must be T (or blank). If they already are, "
+                "check that the project actually has ephemeral gullies and that AnnAGNPS finished without errors.")
 
 
     def check_calibration_output_prerequisites(self,dlg=None,project=None):
@@ -11238,8 +11340,7 @@ class qannagnps():
 
         #Obtain df of observed
         file_path = self.dlg_calibration_inputs.lineEdit.text()
-        df_observed = pd.read_csv(file_path, sep=',', header=None, encoding=self.obtener_codificacion(file_path))
-        df_observed.columns = ['date', 'value']
+        df_observed = self.leer_datos_observados(file_path)
 
 
         df_observed['date'] = pd.to_datetime(df_observed['date'], format='%d/%m/%Y', errors='coerce')
@@ -12097,8 +12198,7 @@ class qannagnps():
 
         #Obtain df of observed (same file/parsing as calibration)
         file_path = self.dlg_calibration_inputs.lineEdit.text()
-        df_observed = pd.read_csv(file_path, sep=',', header=None, encoding=self.obtener_codificacion(file_path))
-        df_observed.columns = ['date', 'value']
+        df_observed = self.leer_datos_observados(file_path)
         df_observed['date'] = pd.to_datetime(df_observed['date'], format='%d/%m/%Y', errors='coerce')
         df_observed['value'] = pd.to_numeric(df_observed['value'], errors='coerce')
         df_observed = df_observed.dropna().sort_values('date')
