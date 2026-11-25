@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <!-- Resultados de calibración: gráfico 1:1 (simulado frente a observado) con los puntos junto a la diagonal -->
+  <path d="M4 3 V28 H29" fill="none" stroke="#5b6b7b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M6 26 L28 4" stroke="#a9b4bf" stroke-width="1.8"/>
+  <g fill="#e69138"><circle cx="10" cy="19" r="3"/><circle cx="17.5" cy="16" r="3"/><circle cx="23" cy="8" r="3"/></g>
+</svg>

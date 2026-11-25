@@ -237,17 +237,6 @@
           <layout class="QHBoxLayout" name="horizontalLayout_add">
            <item>
             <widget class="QPushButton" name="add">
-             <property name="styleSheet">
-              <string notr="true">QPushButton {
-    background-color: #3f6ea5;
-    color: white;
-    border-radius: 6px;
-    padding: 6px 14px;
-}
-QPushButton:hover {
-    background-color: #335a89;
-}</string>
-             </property>
              <property name="text">
               <string>Add</string>
              </property>
@@ -255,17 +244,6 @@ QPushButton:hover {
            </item>
            <item>
             <widget class="QPushButton" name="delete_row">
-             <property name="styleSheet">
-              <string notr="true">QPushButton {
-    background-color: #becbd1;
-    color: black;
-    border-radius: 6px;
-    padding: 6px 14px;
-}
-QPushButton:hover {
-    color: white;
-}</string>
-             </property>
              <property name="text">
               <string>Delete</string>
              </property>
@@ -738,9 +716,6 @@ QPushButton:hover {
                 <width>100</width>
                 <height>16777215</height>
                </size>
-              </property>
-              <property name="styleSheet">
-               <string notr="true">background-color: #becbd1;</string>
               </property>
               <property name="text">
                <string>Run</string>

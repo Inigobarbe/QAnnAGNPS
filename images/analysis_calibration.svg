@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <!-- Calibración: ajustar la curva simulada (azul) a los datos observados (naranja) -->
+  <path d="M4 3 V28 H29" fill="none" stroke="#5b6b7b" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M6 24 C10 24 11 9 15 9 C19 9 19 20 23 20 C26 20 26 14 28 13" fill="none" stroke="#0066ff" stroke-width="2" stroke-linecap="round"/>
+  <g fill="#e69138"><circle cx="8.5" cy="21" r="1.9"/><circle cx="14" cy="10.5" r="1.9"/><circle cx="18.5" cy="14" r="1.9"/><circle cx="23" cy="21.5" r="1.9"/><circle cx="27" cy="14.5" r="1.9"/></g>
+</svg>

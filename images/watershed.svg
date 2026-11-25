@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <!-- Cuenca: contorno de la divisoria, red de drenaje y punto de salida (outlet) -->
+  <path d="M16 29 C11 27 4.5 24 3.5 17 C2.8 11.5 6 5.5 11 4 C14 3 15.5 5 18 3.8 C22.5 2 28 6 28.6 12 C29.2 18 25 25.5 16 29 z"
+        fill="#d9eccf" stroke="#4f7f3a" stroke-width="1.5" stroke-linejoin="round"/>
+  <path d="M16 28 L16 19 L10 12 L8 8.5 M10 12 L6.5 14 M16 19 L21.5 12.5 L22.5 7.5 M21.5 12.5 L25.5 13 M16 19 L15.5 9"
+        fill="none" stroke="#0066ff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="16" cy="28" r="2.2" fill="#e04b3a" stroke="#ffffff" stroke-width="0.8"/>
+</svg>

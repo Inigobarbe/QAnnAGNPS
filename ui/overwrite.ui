@@ -49,9 +49,6 @@
          <bold>true</bold>
         </font>
        </property>
-       <property name="styleSheet">
-        <string notr="true">background-color: #becbd1;</string>
-       </property>
        <property name="text">
         <string>Yes</string>
        </property>
@@ -70,9 +67,6 @@
          <weight>75</weight>
          <bold>true</bold>
         </font>
-       </property>
-       <property name="styleSheet">
-        <string notr="true">background-color: #becbd1;</string>
        </property>
        <property name="text">
         <string>No</string>

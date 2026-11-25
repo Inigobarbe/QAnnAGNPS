@@ -1,0 +1,11 @@
+Application_ID,Name_ID,Application_Rate,Depth,Mixing_Code,Input_Units_Code
+PfallCorn,PfallCorn,78.,,,0
+NpreplCn,NpreplCn,139.,,,0
+NPplantCn,NPplantCn,74.,,,0
+NsideCorn,NsideCorn,151.,,,0
+PfallBeans,PfallBeans,32.,,,0
+PplantBean,PplantBean,0.1725,,,0
+NPfallWht,NPfallWht,90.,,,0
+NSprWht,NSprWht,86.,,,0
+PspringAlf,PspringAlf,30.,,,0
+PsummerAlf,PsummerAlf,25.,,,0

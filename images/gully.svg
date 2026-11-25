@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <!-- Cárcava efímera: ladera con un canal excavado por el agua -->
+  <path d="M2 9 L30 17 L30 29 L2 29 z" fill="#e8cfa8" stroke="#8b5a2b" stroke-width="1.4" stroke-linejoin="round"/>
+  <path d="M2 9 L30 17" stroke="#6aa84f" stroke-width="2.2" stroke-linecap="round"/>
+  <path d="M8 10.8 C11 14 13 13.5 15.5 18 C17.5 21.5 19.5 22 22 28.5 L25.5 28.5 C23.5 21 21 19.5 19.5 16.5 C17.8 13.2 15 13 12.6 12.1 z"
+        fill="#a8743f" stroke="#6b4423" stroke-width="1.1" stroke-linejoin="round"/>
+  <path d="M11 12.3 C13.5 14 15.5 15.5 17 18.5 C18.8 22 20.5 24 23.4 28.2" fill="none" stroke="#0066ff" stroke-width="1.5" stroke-linecap="round"/>
+</svg>

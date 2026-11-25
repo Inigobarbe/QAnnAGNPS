@@ -1,0 +1,29 @@
+Data Section ID,File Name
+AnnAGNPS ID,.\simulation\annaid.csv
+Cell Data,.\watershed\AnnAGNPS_Cell_Data_Section.csv
+Crop Data,.\general\cropdata.csv
+Crop Growth Data,.\general\crop_growth.csv
+Ephemeral Gully Data,.\watershed\AnnAGNPS_Ephemeral_Gully_Data_Section.csv
+Fertilizer Application Data,.\general\fertapp.csv
+Fertilizer Reference Data,.\general\fertref.csv
+Global IDs Factors and Flags Data,.\simulation\globfac.csv
+Hydraulic Geometry Data,.\general\hydgeom.csv
+Management Field Data,.\general\manfield.csv
+Management Operation Data,.\general\manoper.csv
+Management Schedule Data,.\general\mansched.csv
+Non-Crop Data,.\general\non_crop.csv
+Reach Data,.\watershed\AnnAGNPS_Reach_Data_Section.csv
+Riparian Buffer Data,.\general\AnnAGNPS_Riparian_Buffer_Data_Section_AgBuf.csv
+Runoff Curve Number Data,.\general\Runoff_Curve_Number_Data_Input_Editor_v5.5_Format.csv
+Simulation Period Data,.\simulation\sim_period.csv
+Soil Data,.\general\AnnAGNPS_Combined_Group_1_Soil_Data.csv
+Soil Layer Data,.\general\AnnAGNPS_Combined_Group_1_Soil_Layers_Data.csv
+Strip Crop Data,.\general\strip_crop.csv
+Tile Drain Data,.\general\tiledat.csv
+Watershed Data,.\watershed\watershed_data.csv
+Output Options - Global,.\simulation\outopts_global.csv
+Output Options - AA,.\simulation\outopts_aa.csv
+Output Options - TBL,.\simulation\outopts_tbl.csv
+CLIMATE DATA - STATION,.\climate\climate_station.csv
+CLIMATE DATA - DAILY,.\climate\climate_daily.csv
+Wetland Data,.\watershed\AnnAGNPS_Wetland_Data_Section.csv

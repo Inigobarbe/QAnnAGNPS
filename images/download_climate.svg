@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <!-- Descargar clima: nube con lluvia y una flecha de descarga -->
+  <path d="M7 19 a5 5 0 0 1 1-9.9 a7 7 0 0 1 13.2-1.6 a5.5 5.5 0 0 1 1.8 10.7 Z" fill="#87aade"/>
+  <path d="M9 22 l-1.5 4 M14 22 l-1.5 4 M19 22 l-1.5 4" stroke="#0066ff" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="25" cy="24" r="6.5" fill="#0066ff"/>
+  <path d="M25 20.2 V27.2 M22 24.4 L25 27.4 L28 24.4" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

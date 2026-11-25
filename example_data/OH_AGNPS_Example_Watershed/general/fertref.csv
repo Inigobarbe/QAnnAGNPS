@@ -1,0 +1,11 @@
+Reference_ID,Nitrite,Nitrate,Inorganic_N,Organic_N,Ammonia,Mineral_Ammonia,Elemental_P,Soluble_P,Inorganic_P,Organic_P,Organic_Matter,Consistency_Code
+PfallCorn,,,0.,0.0,,,,,0.44,0.0,0.,
+NpreplCn,,,1.0,0.0,,,,,0.0,0.,0.,
+NPplantCn,,,.46,0.,,,,,0.238,0.,0.,
+NsideCorn,,,1.,0.,,,,,0.,0.,0.,
+PfallBeans,,,0.,0.,,,,,0.44,0.,0.,
+PplantBean,,,0.,0.,,,,,0.44,0.,0.,
+NPfallWht,,,.29,0.,,,,,0.313,0.,0.,
+NSprWht,,,1.0,0.,,,,,0.,0.,0.,
+PspringAlf,,,0.,0.,,,,,0.44,0.,0.,
+PsummerAlf,,,0.,0.,,,,,0.44,0.,0.,

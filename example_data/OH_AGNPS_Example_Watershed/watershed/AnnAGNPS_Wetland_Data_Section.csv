@@ -1,0 +1,5 @@
+Wetland_ID,Reach_ID,Wetland_Area,Initial_Water_Depth,Min_Water_Depth,Max_Water_Depth,Water_Temperature,Potential_Daily_Infiltration,Weir_Coef,Weir_Width,Weir_Height,Soluble_N_Conc,Nitrate-N_Loss_Rate,Nitrate-N_Loss_Rate_Coef,Temperature_Coef,barrier_Exp,Input_Units_Code
+1,37,0.264,,,,,,,,0.100,,,,,,1
+2,36,0.328,,,,,,,,0.100,,,,,,1
+3,3,0.305,,,,,,,,0.050,,,,,,1
+4,12,2.678,,,,,,,,0.010,,,,,,1

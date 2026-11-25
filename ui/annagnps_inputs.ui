@@ -233,6 +233,9 @@
                </item>
                <item row="3" column="0">
                 <widget class="QCheckBox" name="checkBox">
+                 <property name="toolTip">
+                  <string>Use the file created by TopAGNPS in the Preprocessing tab (Preprocessing_outputs folder)</string>
+                 </property>
                  <property name="text">
                   <string/>
                  </property>
@@ -429,6 +432,9 @@
                </item>
                <item row="5" column="0">
                 <widget class="QCheckBox" name="checkBox_2">
+                 <property name="toolTip">
+                  <string>Use the file created by TopAGNPS in the Preprocessing tab (Preprocessing_outputs folder)</string>
+                 </property>
                  <property name="text">
                   <string/>
                  </property>
@@ -564,6 +570,9 @@
                </item>
                <item row="13" column="0">
                 <widget class="QCheckBox" name="checkBox_5">
+                 <property name="toolTip">
+                  <string>Use the file created by TopAGNPS in the Preprocessing tab (Preprocessing_outputs folder)</string>
+                 </property>
                  <property name="text">
                   <string/>
                  </property>
@@ -952,6 +961,9 @@
                </item>
                <item row="10" column="0">
                 <widget class="QCheckBox" name="checkBox_3">
+                 <property name="toolTip">
+                  <string>Use the file created by TopAGNPS in the Preprocessing tab (Preprocessing_outputs folder)</string>
+                 </property>
                  <property name="text">
                   <string/>
                  </property>
@@ -1330,7 +1342,7 @@ Pond Schedule</string>
                   </font>
                  </property>
                  <property name="text">
-                  <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;Management operation &lt;span style=&quot; color:#c0392b;&quot;&gt;*&lt;/span&gt;&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
+                  <string>Management operation</string>
                  </property>
                 </widget>
                </item>
@@ -1776,6 +1788,9 @@ Pond Schedule</string>
                </item>
                <item row="7" column="5">
                 <widget class="QCheckBox" name="checkBox_4">
+                 <property name="toolTip">
+                  <string>Use the file created by TopAGNPS in the Preprocessing tab (Preprocessing_outputs folder)</string>
+                 </property>
                  <property name="text">
                   <string/>
                  </property>
@@ -2309,7 +2324,7 @@ Pond Schedule</string>
                   </font>
                  </property>
                  <property name="text">
-                  <string>Daily Climate</string>
+                  <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;Daily Climate &lt;span style=&quot; color:#c0392b;&quot;&gt;*&lt;/span&gt;&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
                  </property>
                 </widget>
                </item>
@@ -2344,7 +2359,7 @@ Pond Schedule</string>
                   </font>
                  </property>
                  <property name="text">
-                  <string>Climate Station</string>
+                  <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;Climate Station &lt;span style=&quot; color:#c0392b;&quot;&gt;*&lt;/span&gt;&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
                  </property>
                 </widget>
                </item>

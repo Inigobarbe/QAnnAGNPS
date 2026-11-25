@@ -45,9 +45,6 @@
    </item>
    <item row="0" column="0" colspan="3">
     <widget class="QTabWidget" name="tabWidget">
-     <property name="styleSheet">
-      <string notr="true">Qpushbutton{background-color: #87CEEB;}</string>
-     </property>
      <property name="currentIndex">
       <number>0</number>
      </property>
@@ -215,9 +212,6 @@
                 <weight>75</weight>
                 <bold>true</bold>
                </font>
-              </property>
-              <property name="styleSheet">
-               <string notr="true">background-color: #99ff99;</string>
               </property>
               <property name="text">
                <string>Runoff</string>
@@ -444,7 +438,7 @@
                     </font>
                    </property>
                    <property name="text">
-                    <string>Add cells and dates</string>
+                    <string>Reset cells and dates</string>
                    </property>
                   </widget>
                  </item>
@@ -555,7 +549,7 @@
                     </font>
                    </property>
                    <property name="text">
-                    <string>Celll ID</string>
+                    <string>Cell ID</string>
                    </property>
                   </widget>
                  </item>

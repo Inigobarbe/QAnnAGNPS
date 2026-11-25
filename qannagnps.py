@@ -20,11 +20,11 @@
 """
 
     
-from qgis.PyQt.QtCore import QSettings, QTranslator, QCoreApplication, Qt
+from qgis.PyQt.QtCore import QSettings, QTranslator, QCoreApplication, Qt, QLocale
 from qgis.PyQt.QtWidgets import QFrame,QTableWidgetItem,QProgressDialog,QLabel, QLineEdit, QMessageBox,QRadioButton,QCheckBox,QSizePolicy,QSpacerItem
 from qgis.PyQt.QtGui import QIcon, QRegularExpressionValidator
 from qgis.PyQt.QtCore import QRegularExpression
-from qgis.PyQt.QtWidgets import QFileDialog, QCompleter, QComboBox
+from qgis.PyQt.QtWidgets import QFileDialog, QCompleter, QComboBox, QToolTip
 from qgis.PyQt.QtCore import QStringListModel
 #QAction vive en QtGui en Qt6 (QGIS 4) y en QtWidgets en Qt5 (QGIS 3)
 try:
@@ -32,7 +32,7 @@ try:
 except ImportError:
     from qgis.PyQt.QtWidgets import QAction
 from qgis.core import QgsProject
-from qgis.PyQt.QtCore import QObject, QThread, pyqtSignal, QSize, QThreadPool, QEvent, QTimer
+from qgis.PyQt.QtCore import QObject, QThread, pyqtSignal, QSize, QThreadPool, QEvent, QTimer, QEventLoop
 from qgis.PyQt import QtWidgets,QtGui, uic
 from qgis.utils import iface
 from qgis.core import *
@@ -50,13 +50,18 @@ import numpy as np
 import pandas as pd
 import math
 from datetime import datetime
+from datetime import date as fecha_calendario
+from qgis.PyQt.QtCore import QDate
 import shutil
+import tempfile
 from os import path, remove
 import time
 from osgeo import gdal, gdalconst
 import math
 import processing
 import csv
+import filecmp
+import zipfile
 import json
 import html
 #matplotlib elige la versión de Qt según la variable de entorno QT_API. Si en el equipo vale p.ej.
@@ -98,6 +103,25 @@ from .libraries.SALib.analyze import fast as fast_analyze
 
 #Dialog files
 from .ui.inputs_dialog import InputsDialog
+#Registro de los 67 ficheros de entrada de AnnAGNPS (procesamiento) y utilidades de lectura de CSV sin Qt
+from .procesamiento_inputs import (ENTRADAS as ENTRADAS_PROCESAMIENTO, ENTRADA_POR_SECCION, CARPETAS_SECCION,
+    ORDEN_MASTER, DEPENDENCIAS as DEPENDENCIAS_PROCESAMIENTO, CAMPOS_PROCESAMIENTO, VALORES_FICHERO_NUEVO,
+    TEXTO_TOPAGNPS, TEXTOS_TOPAGNPS_ANTIGUOS)
+from . import procesamiento_inputs
+from . import importar_clima
+from . import descarga_dem
+from . import descarga_clima
+from . import descarga_usos
+from . import manejo_pac
+from . import vegetacion_buffers
+from . import cultivos
+from . import descarga_suelos
+from . import orden_capas
+from . import editor_rotaciones
+from . import visitas_pasos
+from .visita_guiada import VisitaGuiada
+from . import calendario_manejo
+from . import salidas_annagnps
 from .ui.coordinate_dialog import Coordinate
 from .ui.coordinate_capture_dockwidget import CoordinateCaptureDockWidget
 
@@ -126,7 +150,7 @@ from .ui.calibration import CalibrationDialog
 from .ui.calibration_inputs import calibration_inputs
 from .ui.calibration_results import calibration_results
 from .ui.fiteval_calibration import fiteval_calibration
-from .ui.calibration_progress import CalibrationProgressDialog
+from .ui.calibration_progress import CalibrationProgressDialog, ModelProgressDialog
 from .ui.scenario_analysis import scenario_analysis
 from .ui.ephemeral_gully_analysis import ephemeral_gully_analysis
 from .ui.identifiability import IdentifiabilityDialog
@@ -145,10 +169,12 @@ import webbrowser
 #matplotlib antiguos que no tienen backend_qtagg: en QGIS 4 importa PyQt5, que está bloqueado
 try:
     from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+    from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as BarraGrafico
 except ImportError:
     if QT6:
         raise
     from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+    from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as BarraGrafico
 import threading
 
 qgis_processing_lock = threading.Lock()
@@ -179,6 +205,137 @@ COLUMNAS_PEG = ["Input","CTI_value","Accum_pct","Display_Drainage_Option","Displ
 #Nombre con el que se aparta PEG.csv al desmarcar "Simulate ephemeral gullies" (TopAGNPS ejecuta PEG si
 #existe PEG.csv), para recuperarlo con todas sus opciones al volver a marcarlo
 PEG_DESACTIVADO = "PEG_disabled.csv"
+#Igual con AGBUF.csv al desmarcar "Simulate riparian buffers" (TopAGNPS ejecuta AgBuf si existe AGBUF.csv)
+AGBUF_DESACTIVADO = "AGBUF_disabled.csv"
+
+#Módulos opcionales de TopAGNPS: TopAGNPS ejecuta cada uno en cuanto encuentra su control file en la carpeta, aunque
+#esté vacío (y entonces falla: AgBuf sin BUFFER/VEGETATION busca buffer.asc). El único obligatorio es TOPAGNPS.csv
+#(AgFlow, DEDNM, RASPRO y RASFOR son la parte básica). Antes de ejecutar, los que no tienen datos se apartan con este
+#sufijo (AGBUF.csv -> AGBUF_unused.csv), como PEG.csv al desmarcar las cárcavas, y se recuperan al volver a usarlos.
+#PEG.csv no está: existe solo con "Simulate ephemeral gullies" marcado, y vacío significa usar sus valores por defecto
+CONTROL_FILES_OPCIONALES = ("AGBUF.csv", "AGWET.csv", "CONCEPTS.csv", "POTHOLE.csv")
+SUFIJO_SIN_USAR = "_unused"
+
+def nombre_sin_usar(control):
+    #AGBUF.csv -> AGBUF_unused.csv
+    raiz, extension = os.path.splitext(control)
+    return raiz + SUFIJO_SIN_USAR + extension
+
+def valores_control_file(ruta):
+    """{column in capitals: value as text} of the first row of a control file; {} if it has no data (empty file or
+    only the header), None if it doesn't exist or can't be read"""
+    if not os.path.isfile(ruta):
+        return None
+    try:
+        if os.path.getsize(ruta) == 0:
+            return {}
+        control_file = pd.read_csv(ruta, dtype=str, keep_default_na=False, encoding="ISO-8859-1")
+    except pd.errors.EmptyDataError:
+        return {}
+    except Exception:
+        return None
+    if control_file.empty:
+        return {}
+    return {str(columna).strip().upper(): str(valor).strip() for columna, valor in control_file.iloc[0].items()}
+
+def control_file_sin_datos(carpeta, control):
+    """True when the optional control file exists but its module can't do anything with it: AGBUF.csv without both
+    rasters (AgBuf needs the buffer and the vegetation), the others without any value"""
+    valores = valores_control_file(os.path.join(carpeta, control))
+    if valores is None:
+        return False
+    if control.upper() == "AGBUF.CSV":
+        return not (valores.get("BUFFER") and valores.get("VEGETATION"))
+    return not any(valores.values())
+
+def apartar_control_files_vacios(carpeta):
+    """Sets aside (renames to NAME_unused.csv) the optional control files of carpeta that have no data, so TopAGNPS
+    doesn't run their module. Module-level so the sensitivity/calibration tasks can use it too. Returns their names"""
+    apartados = []
+    for control in CONTROL_FILES_OPCIONALES:
+        if control_file_sin_datos(carpeta, control):
+            os.replace(os.path.join(carpeta, control), os.path.join(carpeta, nombre_sin_usar(control)))
+            apartados.append(control)
+    return apartados
+
+def recuperar_control_file(carpeta, control):
+    #Vuelve a poner el control file apartado por apartar_control_files_vacios (con todas sus opciones), si no hay otro
+    apartado = os.path.join(carpeta, nombre_sin_usar(control))
+    if os.path.isfile(apartado) and not os.path.exists(os.path.join(carpeta, control)):
+        os.replace(apartado, os.path.join(carpeta, control))
+        return True
+    return False
+
+def error_agbuf_rasters(carpeta):
+    """Error message (or None) when AGBUF.csv has only one of its two rasters, or names a raster that isn't in
+    carpeta (where TopAGNPS runs) nor at the path written. With neither raster it isn't an error: AgBuf isn't run"""
+    valores = valores_control_file(os.path.join(carpeta, "AGBUF.csv"))
+    if not valores:
+        return None
+    buffer, vegetacion = valores.get("BUFFER", ""), valores.get("VEGETATION", "")
+    if bool(buffer) != bool(vegetacion):
+        falta = "vegetation" if buffer else "buffer"
+        return ("Error in Riparian buffers (vegetation)\n\nAgBuf needs both the buffer and the vegetation rasters, and "
+                f"the {falta} raster is not selected.\n\nSelect it, or leave both empty so the riparian buffers are not "
+                "calculated.")
+    #El raster puede estar en la carpeta de ejecución, en la ruta escrita o en ASC_PATH
+    carpetas = [carpeta] + ([os.path.join(carpeta, valores["ASC_PATH"])] if valores.get("ASC_PATH") else [])
+    for nombre, texto in (("buffer", buffer), ("vegetation", vegetacion)):
+        if texto and not any(os.path.isfile(os.path.join(c, texto)) for c in carpetas):
+            return (f"Error in Riparian buffers (vegetation)\n\nThe {nombre} raster '{texto}' is not in the "
+                    "Preprocessing_inputs folder of the project.\n\nSelect the layer again in the Preprocessing tab and "
+                    "execute again.")
+    return None
+
+#Salidas de TopAGNPS de la pestaña TopAGNPS Outputs de la ventana Outputs: botón -> (tipo de output_topagnps, texto de
+#la fila, fichero de Preprocessing_outputs que necesita). Con el fichero se sabe qué botones se pueden usar
+SALIDAS_TOPAGNPS = (
+    ("pushButton_11", "Cell_raster", "Cells (raster)", "AnnAGNPS_Cell_IDs.asc"),
+    ("pushButton_13", "Cell_vectorial", "Cells (vector)", "AnnAGNPS_Cell_IDs.asc"),
+    ("pushButton_14", "Boundary_raster", "Watershed boundary (raster)", "BOUND.ASC"),
+    ("pushButton_19", "Boundary_vectorial", "Watershed boundary (vector)", "BOUND.ASC"),
+    ("pushButton_22", "Reaches_raster", "Reaches (raster)", "AnnAGNPS_Reach_IDs.asc"),
+    ("pushButton_20", "Reaches_vectorial", "Reaches (vector)", "AnnAGNPS_Reach_IDs.asc"),
+    ("pushButton_21", "Accumulated", "Accumulated area", "UPAREA.asc"),
+    ("pushButton_23", "Terrain_slope", "Terrain slope", "TSLOPE.ASC"),
+    ("pushButton_24", "Hydraulic", "Hydraulic slope", "HSLOPE.ASC"),
+    ("pushButton_25", "Terrain_aspect", "Terrain aspect", "TASPEC.ASC"),
+    ("pushButton_26", "RUSLE", "RUSLE LS factor", "AgFlow_LS_Factor.asc"),
+    ("pushButton_27", "Longest_raster", "Cell longest flow path (raster)", "AgFlow_Cell_Longest_Flow_Path.asc"),
+    ("pushButton_28", "Longest_vectorial", "Cell longest flow path (vector)", "AgFlow_Cell_Longest_Flow_Path.asc"),
+    ("pushButton_29", "PEG_points", "Ephemeral gully (PEG) points", "PEG_Summary.txt"),
+)
+#Capas que añade "Add main layers": el límite, las celdas y los tramos, en vectorial (se ven sobre el mapa base)
+SALIDAS_TOPAGNPS_PRINCIPALES = ("Boundary_vectorial", "Cell_vectorial", "Reaches_vectorial")
+#Organización de la pestaña TopAGNPS Outputs: grupos (título, icono) con una fila por capa (nombre, qué es, botón del
+#ráster, botón del vectorial). Antes era una lista de 14 filas, con el ráster y el vectorial de una capa en filas distintas
+GRUPOS_SALIDAS_TOPAGNPS = (
+    ("Watershed", "watershed.svg", (
+        ("Watershed boundary", "Outline of the delineated watershed.", "pushButton_14", "pushButton_19"),
+        ("Cells", "Small subwatersheds; each one gets its own soil and management.",
+         "pushButton_11", "pushButton_13"),
+        ("Reaches", "Channel network through which the cells drain to the outlet.", "pushButton_22", "pushButton_20"),
+    )),
+    ("Terrain", "terrain.svg", (
+        ("Accumulated area", "Area that drains to each pixel of the DEM.", "pushButton_21", None),
+        ("Terrain slope", "Steepness of the land surface.", "pushButton_23", None),
+        ("Hydraulic slope", "Slope along the direction in which the water flows.", "pushButton_24", None),
+        ("Terrain aspect", "Direction the slope faces.", "pushButton_25", None),
+    )),
+    ("Erosion and flow paths", "erosion.svg", (
+        ("RUSLE LS factor", "Slope length and steepness factor, used for sheet and rill erosion.",
+         "pushButton_26", None),
+        ("Longest flow path", "Longest path that the water follows inside each cell.", "pushButton_27", "pushButton_28"),
+        ("Ephemeral gully points", "Potential ephemeral gullies found by PEG, if simulated.",
+         None, "pushButton_29"),
+    )),
+)
+
+#Pestañas del diálogo principal (objectName en ui/dialog_base.ui) que se ocultan, para distribuir una versión
+#solo con About, Preprocessing y Processing. Se ocultan (no se quitan), así que todo lo demás sigue igual.
+#Para volver a enseñarlas: PESTANAS_OCULTAS = ()
+#tab_4 = Sensitivity and uncertainty analysis, tab_5 = Calibration, tab_6 = Scenario analysis
+PESTANAS_OCULTAS = ()
 
 #Compatibilidad QGIS 3 / QGIS 4 (Qt6).
 #Tipos de campo para QgsField: QGIS >= 3.38 (y QGIS 4, donde QVariant.Type ya no existe) usa
@@ -195,6 +352,22 @@ try:
     DISTANCE_UNIT_DEGREES = Qgis.DistanceUnit.Degrees
 except AttributeError:
     DISTANCE_UNIT_DEGREES = QgsUnitTypes.DistanceDegrees
+
+#Frecuencias de pandas para agrupar por mes/año: pandas >= 2.2 (QGIS 4 trae pandas 3, que ya no acepta "M"/"Y")
+#usa "ME"/"YE", que las versiones anteriores (QGIS 3.32 trae pandas 2.0) no conocen
+try:
+    pd.tseries.frequencies.to_offset("ME")
+    FREQ_MES, FREQ_ANIO = "ME", "YE"
+except ValueError:
+    FREQ_MES, FREQ_ANIO = "M", "Y"
+
+#Regla del trapecio: np.trapezoid desde numpy 2.0 (np.trapz ya no existe en numpy 2.4, el de QGIS 4)
+integrar_trapecio = getattr(np, "trapezoid", None) or np.trapz
+
+def numero_texto(texto):
+    """float de lo escrito en un campo de texto, aceptando la coma decimal ("0,5"), que es lo que se escribe con
+    el teclado de muchos países; float() solo acepta el punto"""
+    return float(str(texto).strip().replace(",", "."))
 
 #Folder where saved projects live. A module-level constant (instead of only a "self." attribute
 #set in the main class) so the Sensitivity_Parallelization/Calibration_Parallelization task
@@ -293,6 +466,15 @@ def apply_ephemeral_gully_width_equation(processing_inputs, equation_label):
         gullies.to_csv(ruta_eg,index=False,encoding="ISO-8859-1")
 
 
+class AvisoUsuario(Exception):
+    """Something the user has to do or fix before the action can go on (e.g. choose the project first). It can be
+    raised from deep inside the code: the safety net at the end of this module stops the action and shows the
+    message as a normal notice (not as an unexpected error)"""
+    def __init__(self, mensaje, tipo="warning"):
+        super().__init__(mensaje)
+        self.tipo = tipo
+
+
 class MostrarSugerenciasAlClicar(QObject):
     """Event filter for a QLineEdit with a QCompleter: when the user clicks on it (or tabs into it) while it
     is empty, the completer popup is shown with every suggestion instead of waiting for the first letter."""
@@ -310,6 +492,140 @@ class MostrarSugerenciasAlClicar(QObject):
         if line_edit.text() == "" and completer.model().rowCount() > 0:
             completer.setCompletionPrefix("")
             completer.complete()
+
+
+def partir_tooltip(texto, ancho=90):
+    """Tooltip text with line breaks every ~ancho characters (the line breaks it already had are kept). Qt shows a
+    plain text tooltip in a single line, however long it is, so the long ones went across the whole screen"""
+    lineas = []
+    for linea in texto.split("\n"):
+        if len(linea) <= ancho:
+            lineas.append(linea)
+        else:
+            lineas.extend(textwrap.wrap(linea, ancho, break_long_words=False, break_on_hyphens=False) or [""])
+    return "\n".join(lineas)
+
+
+def rueda_a_desplazamiento(widget, event):
+    """Gives the wheel event of widget to the nearest scroll area that contains it (a scrolled tab, a table...), so
+    the page scrolls instead of the value of the drop-down list changing. True if some area took it"""
+    padre = widget.parentWidget()
+    while padre is not None:
+        if isinstance(padre, QtWidgets.QAbstractScrollArea):
+            vertical = abs(event.angleDelta().y()) >= abs(event.angleDelta().x())
+            barra = padre.verticalScrollBar() if vertical else padre.horizontalScrollBar()
+            if barra is not None and barra.maximum() > barra.minimum():
+                QCoreApplication.sendEvent(barra, event)
+                return True
+        padre = padre.parentWidget()
+    return False
+
+
+class TooltipsConSaltos(QObject):
+    """Event filter installed on every widget of the plugin's dialogs, and on the widgets added later (ChildPolished):
+    - shows the plain text tooltips with line breaks (partir_tooltip), also the ones that change while the plugin is
+      used (status icons, validation messages...). Rich text tooltips (HTML) are left as they are: Qt already wraps them
+    - the mouse wheel doesn't change drop-down lists (QComboBox, also the layer ones) nor dates (QDateEdit, the
+      simulation period), and changes number fields only after clicking on them: passing over them while scrolling a tab changed their value without
+      noticing it. The wheel scrolls the page instead (rueda_a_desplazamiento). Inside an open list it works as usual"""
+    def instalar(self, widget):
+        widget.installEventFilter(self)
+        for hijo in widget.findChildren(QWidget):
+            hijo.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        tipo = event.type()
+        if tipo == QEvent.Type.ChildPolished:
+            hijo = event.child()
+            if isinstance(hijo, QWidget):
+                self.instalar(hijo)
+        elif tipo == QEvent.Type.Wheel and (isinstance(obj, (QComboBox, QtWidgets.QDateTimeEdit)) or
+                                            (isinstance(obj, QtWidgets.QAbstractSpinBox) and not obj.hasFocus())):
+            #Se consume siempre (aunque no haya nada que desplazar), para que no cambie el valor
+            rueda_a_desplazamiento(obj, event)
+            return True
+        elif tipo == QEvent.Type.ToolTip and isinstance(obj, QWidget):
+            texto = obj.toolTip()
+            if texto and not ("<" in texto and ">" in texto):
+                partido = partir_tooltip(texto)
+                if partido != texto:
+                    QToolTip.showText(event.globalPos(), partido, obj)
+                    return True
+        elif tipo == QEvent.Type.Show and isinstance(obj, QWidget) and obj.windowType() in (Qt.WindowType.Window, Qt.WindowType.Dialog):
+            ajustar_a_pantalla(obj)
+        return False
+
+
+def ajustar_a_pantalla(ventana):
+    """Hace que una ventana quepa en la pantalla en la que está: varias se diseñaron más grandes (hasta 1468x900)
+    que la pantalla de un portátil (1366x768, o menos con el escalado de Windows al 125-150 %), y los botones de
+    abajo (Execute, OK...) quedaban fuera. Solo la achica y la mete dentro, nunca la agranda"""
+    try:
+        pantalla = (ventana.screen() if hasattr(ventana, "screen") else None) or QApplication.primaryScreen()
+        if pantalla is None:
+            return
+        disponible = pantalla.availableGeometry()
+        #Marco de la ventana (barra de título y bordes): antes de mostrarse aún no se sabe, se estima
+        marco = ventana.frameGeometry()
+        borde_x = max(marco.width() - ventana.width(), 16)
+        borde_y = max(marco.height() - ventana.height(), 40)
+        ancho_max = disponible.width() - borde_x
+        alto_max = disponible.height() - borde_y
+        if ventana.width() > ancho_max or ventana.height() > alto_max:
+            ventana.resize(min(ventana.width(), ancho_max), min(ventana.height(), alto_max))
+
+        def meter_dentro():
+            try:
+                if not ventana.isVisible():
+                    return
+                marco = ventana.frameGeometry()
+                x = min(max(marco.left(), disponible.left()), max(disponible.left(), disponible.right() + 1 - marco.width()))
+                y = min(max(marco.top(), disponible.top()), max(disponible.top(), disponible.bottom() + 1 - marco.height()))
+                if (x, y) != (marco.left(), marco.top()):
+                    ventana.move(x, y)
+            except RuntimeError:
+                pass #la ventana ya se ha borrado
+        #La posición la decide el sistema al mostrarla: se corrige justo después
+        QTimer.singleShot(0, meter_dentro)
+    except RuntimeError:
+        pass
+
+
+def crs_a_texto(crs):
+    """CRS as text for the project settings file: its authority id (EPSG:25830...) or, for a custom CRS without one,
+    its WKT. Empty if the CRS is not valid (layer without CRS)"""
+    if crs is None or not crs.isValid():
+        return ""
+    return crs.authid() or crs.toWkt()
+
+def crs_desde_texto(texto):
+    """CRS saved with crs_a_texto (authority id or WKT). None if there is none or it isn't valid"""
+    texto = str(texto).strip() if texto is not None else ""
+    if texto in ("", "nan", "None"):
+        return None
+    crs = QgsCoordinateReferenceSystem(texto)
+    if not crs.isValid():
+        crs = QgsCoordinateReferenceSystem.fromWkt(texto)
+    return crs if crs.isValid() else None
+
+
+#Clave de QSettings con el último working directory elegido
+CLAVE_CARPETA_TRABAJO = "QAnnAGNPS/working_directory"
+
+def carpeta_trabajo_por_defecto():
+    """Working directory to show when the plugin starts: the last one chosen (if it still exists) or, the first
+    time, the Documents folder of the user (Windows and macOS both have it), or its home folder if there isn't one"""
+    try:
+        guardada = QSettings().value(CLAVE_CARPETA_TRABAJO, "")
+    except Exception:
+        guardada = ""
+    if guardada and isinstance(guardada, str) and os.path.isdir(guardada):
+        return os.path.normpath(guardada)
+    casa = os.path.expanduser("~")
+    for carpeta in (os.path.join(casa, "Documents"), casa):
+        if os.path.isdir(carpeta):
+            return os.path.normpath(carpeta)
+    return ""
 
 
 class SoltarJsonEnTabla(QObject):
@@ -506,6 +822,16 @@ def ejecutar_modelo(ejecutable, carpeta, fichero_error=None, procesos=None, sali
             return f"{fichero_error} is open in another program\n\nClose it (e.g. in Excel) and execute again:\n{ruta_error}"
         except OSError:
             pass
+    #AnnAGNPS parte cada línea en todas las comas y no entiende comillas: un valor con coma dentro (p. ej. una
+    #descripción "buildings, roads" de un fichero escrito antes de que el plugin las cambiara por ";") lo paraba con
+    #"The number of parameters specified in the header record is (14) but ... (17)". Se arreglan antes de cada ejecución
+    if os.path.basename(ejecutable).lower() == ANNAGNPS_EXECUTABLE.lower():
+        try:
+            for ruta, cambiados in procesamiento_inputs.quitar_comas_inputs(carpeta):
+                QgsMessageLog.logMessage(f"{os.path.basename(ruta)}: {cambiados} value(s) had commas inside, which AnnAGNPS "
+                                         f"can't read; they were replaced by \";\" ({ruta}).", "QAnnAGNPS", Qgis.Info)
+        except Exception as e:
+            QgsMessageLog.logMessage(f"Commas inside the AnnAGNPS input values could not be checked: {e}", "QAnnAGNPS", Qgis.Warning)
     opciones = {"cwd": carpeta}
     if salida_oculta:
         opciones.update(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -516,8 +842,122 @@ def ejecutar_modelo(ejecutable, carpeta, fichero_error=None, procesos=None, sali
                 "If an antivirus is blocking it, add the plugin folder to the antivirus exclusions.")
     if procesos is not None:
         procesos.append(proceso)
-    proceso.communicate()
+    if threading.current_thread() is threading.main_thread() and QApplication.instance() is not None:
+        #Desde la ventana principal (no desde las tareas en paralelo): se espera con una ventana de progreso,
+        #sin congelar QGIS, y se puede parar
+        if esperar_modelo_con_progreso(proceso, ejecutable):
+            raise AvisoUsuario(f"{nombre_modelo(ejecutable)} was stopped. The results of this execution are incomplete: "
+                               "execute again to have them all.", tipo="info")
+    else:
+        proceso.communicate()
     return None
+
+def problema_nombre_carpeta(nombre):
+    """Message if nombre can't be the name of a Windows folder (the project folder), else None"""
+    nombre = nombre or ""
+    malos = sorted(set(c for c in nombre if c in '\\/:*?"<>|'))
+    if malos:
+        return f"The name of the project can't have these characters: {' '.join(malos)}"
+    if nombre.strip() and nombre != nombre.rstrip(" ."):
+        return "The name of the project can't end with a space or a point"
+    reservados = {"CON","PRN","AUX","NUL"} | {f"COM{i}" for i in range(1,10)} | {f"LPT{i}" for i in range(1,10)}
+    if nombre.strip().split(".")[0].upper() in reservados:
+        return f"\"{nombre.strip()}\" is a name reserved by Windows: choose another name for the project"
+    return None
+
+
+#Campos numéricos de los control files DEDNM y AgFlow: (objectName, etiqueta en la ventana, int/float). Sirven para
+#decir QUÉ campo está mal en vez del aviso genérico "Check that all data have been entered correctly."
+CAMPOS_DEDNM = (("lineEdit","UTM Zone",int), ("lineEdit_2","UTM Easting (m)",int), ("lineEdit_3","UTM Northing",int),
+                ("lineEdit_4","DEM Rows",int), ("lineEdit_5","DEM Columns",int), ("lineEdit_6","Minimum Elevation (m)",float),
+                ("lineEdit_7","Maximum Elevation (m)",float), ("lineEdit_8","Indeterminate Elevation Value (m)",float),
+                ("lineEdit_9","DEM Resolution (m)",float), ("lineEdit_10","DEM Orientation (deg)",int),
+                ("lineEdit_11","Outlet Row",int), ("lineEdit_16","Outlet Column",int), ("lineEdit_12","Passes",int),
+                ("lineEdit_13","Center",int), ("lineEdit_15","Cross",int), ("lineEdit_14","Diagonal",int),
+                ("lineEdit_17","CSA (ha)",int), ("lineEdit_18","MSCL (m)",int))
+#En AgFlow se pueden dejar vacíos (se usa el valor por defecto)
+CAMPOS_AGFLOW = (("lineEdit_4","Slope Code",int), ("lineEdit_5","Maximum Drainage Area",float),
+                 ("lineEdit_6","Maximum Profile Length",float), ("lineEdit_7","Maximum Profile Slope",float))
+
+def problema_valor_numerico(texto, tipo, vacio_valido=False):
+    """Message if texto isn't a valid int/float (tipo), else None"""
+    texto = (texto or "").strip()
+    if texto == "":
+        return None if vacio_valido else "it is empty"
+    try:
+        tipo(texto)
+        return None
+    except ValueError:
+        if tipo is int:
+            try:
+                float(texto.replace(",", "."))
+                return f"\"{texto}\" must be a whole number, without decimals"
+            except ValueError:
+                pass
+            return f"\"{texto}\" is not a whole number"
+        if "," in texto:
+            return f"\"{texto}\" is not a number: use a point for decimals, not a comma"
+        return f"\"{texto}\" is not a number"
+
+
+def problema_carpeta_trabajo(ruta):
+    """Message if the working directory typed by the user can't be used, else None. A relative path (e.g. "abc")
+    made the plugin write the project in the folder where QGIS was started"""
+    ruta = (ruta or "").strip()
+    if ruta == "":
+        return None
+    if not os.path.isabs(ruta) or not os.path.splitdrive(ruta)[0]:
+        return ("The working directory must be a full path, e.g. C:\\Users\\me\\Projects. "
+                "Choose it with the search button next to it (About tab).")
+    if not os.path.isdir(os.path.splitdrive(ruta)[0] + "\\"):
+        return f"The drive {os.path.splitdrive(ruta)[0]} of the working directory doesn't exist or is not connected."
+    return None
+
+
+def nombre_modelo(ejecutable):
+    """Name of the model of an executable, for the messages ("TopAGNPS", "AnnAGNPS"...)"""
+    nombre = os.path.basename(ejecutable).lower()
+    if "topagnps" in nombre:
+        return "TopAGNPS"
+    if "annagnps" in nombre:
+        return "AnnAGNPS"
+    if "stead" in nombre:
+        return "STEAD (output tables)"
+    return os.path.basename(ejecutable)
+
+def esperar_modelo_con_progreso(proceso, ejecutable):
+    """Waits for a model process while QGIS keeps working, showing ModelProgressDialog (elapsed time, Stop).
+    The waiting (communicate, which also reads its output if it was captured) runs in a thread and here only
+    the Qt events are processed. Returns True if the user stopped it (then the process is killed)."""
+    hilo = threading.Thread(target=proceso.communicate, daemon=True)
+    hilo.start()
+    hilo.join(0.3) #lo que tarda muy poco (p. ej. STEAD) no llega a enseñar la ventana
+    if not hilo.is_alive():
+        return False
+    ventana = ModelProgressDialog(nombre_modelo(ejecutable), QApplication.activeWindow())
+    ventana.show()
+    inicio = time.time()
+    bucle = QEventLoop()
+    temporizador = QTimer()
+    def comprobar():
+        if ventana.parada_confirmada and proceso.poll() is None:
+            try:
+                proceso.kill()
+            except OSError:
+                pass
+        if not hilo.is_alive():
+            bucle.quit()
+        elif not ventana.parada_confirmada:
+            ventana.set_elapsed(time.time()-inicio)
+    temporizador.timeout.connect(comprobar)
+    temporizador.start(200)
+    bucle.exec()
+    temporizador.stop()
+    hilo.join()
+    ventana.cerrar_permitido = True
+    ventana.close()
+    ventana.deleteLater()
+    return ventana.parada_confirmada
 
 def errores_annagnps(ruta):
     """Returns the first error of an AnnAGNPS_LOG_Error.csv as readable text, or "" if it can't be read. The
@@ -534,6 +974,15 @@ def errores_annagnps(ruta):
     texto = errores[0].split(",", 1)[-1].replace("\"", "").strip()
     if len(errores) > 1:
         texto += f"\n(and {len(errores)-1} more errors in AnnAGNPS_LOG_Error.csv)"
+    #AnnAGNPS no puede escribir un fichero si su ruta completa pasa de unos 255 caracteres, y lo cuenta como
+    #"file not found" (p. ej. ./CSV_Output_Files/UA_RR_Output/AnnAGNPS_AA_Phosphorus_load_UA_RR_Attached_Inorganic_OUTLET.csv,
+    #94 caracteres más la carpeta)
+    carpeta = os.path.abspath(os.path.dirname(ruta))
+    if "file not found" in " ".join(errores).lower() and len(carpeta) + 95 > 250:
+        texto += (f"\n\nThe folder where AnnAGNPS runs has a long path ({len(carpeta)} characters):\n{carpeta}\n"
+                  "AnnAGNPS can't write a file whose full path is longer than about 255 characters, and some of its "
+                  "output files have long names. Choose a working directory with a shorter path (for example "
+                  "C:\\QAnnAGNPS) and execute again.")
     return texto
 
 def errores_topagnps(ruta):
@@ -553,7 +1002,88 @@ def errores_topagnps(ruta):
         #La última línea solo dice que se ha parado la ejecución
         if "ENDING EXECUTION" not in texto.upper():
             mensajes.append(texto)
-    return "\n".join(mensajes if mensajes else lineas)
+    texto = "\n".join(mensajes if mensajes else lineas)
+    #Explicación del error más habitual con DEMs descargados o recortados: la cuenca sigue fuera del DEM
+    if "touches the" in texto and "edge of the DEM" in texto:
+        texto += ("\n\nWhat it means: the watershed that drains to the outlet continues outside the DEM, so TopAGNPS "
+                  "cannot delineate it whole. Choose an outlet further upstream (on a smaller channel), or use a "
+                  "larger DEM that contains the whole watershed (Download DEM, with a larger area or margin).")
+    return texto
+
+#Direcciones de FLOVEC.ASC de TopAGNPS (como el teclado numérico con la fila 1-2-3 arriba): código -> (fila, columna)
+DIRECCIONES_FLOVEC = {1: (-1, -1), 2: (-1, 0), 3: (-1, 1), 4: (0, -1), 6: (0, 1), 7: (1, -1), 8: (1, 0), 9: (1, 1)}
+
+def leer_asc(ruta):
+    """(matriz, cabecera) de un raster ASCII grid (.asc); cabecera con las claves en minúsculas"""
+    cabecera = {}
+    with open(ruta, encoding="ISO-8859-1") as f:
+        for _ in range(6):
+            posicion = f.tell()
+            partes = f.readline().split()
+            if len(partes) != 2 or partes[0][0].isdigit() or partes[0][0] == "-":
+                f.seek(posicion)
+                break
+            cabecera[partes[0].lower()] = float(partes[1])
+        matriz = np.loadtxt(f)
+    return matriz, cabecera
+
+def cuenca_desde_salida(carpeta, x, y, pasadas_snap=2):
+    """Watershed of the outlet (x, y) (in the CRS of the DEM), with the flow directions and stream network of the
+    first TopAGNPS run (FLOVEC.ASC, UPAREA.ASC, NETFUL.ASC of carpeta). Like TopAGNPS, if the point is not on a
+    channel it is moved to the channel cell with the largest upstream area within pasadas_snap cells (OUTSNAP).
+    Returns a dict: mascara (bool matrix of the watershed), fila/columna of the outlet (0-based), cabecera of the
+    rasters, area_km2 and bordes (edges of the DEM the watershed touches: 'north', 'south', 'west', 'east'); None if
+    the point is outside the DEM or no channel is near it"""
+    direcciones, cabecera = leer_asc(os.path.join(carpeta, "FLOVEC.ASC"))
+    red, _ = leer_asc(os.path.join(carpeta, "NETFUL.ASC"))
+    area_arriba, _ = leer_asc(os.path.join(carpeta, "UPAREA.ASC"))
+    direcciones = direcciones.astype(int)
+    filas, columnas = direcciones.shape
+    celda = cabecera["cellsize"]
+    x0 = cabecera.get("xllcorner", cabecera.get("xllcenter", 0) - celda / 2)
+    y0 = cabecera.get("yllcorner", cabecera.get("yllcenter", 0) - celda / 2)
+    fila, columna = int((y0 + filas * celda - y) // celda), int((x - x0) // celda)
+    if not (0 <= fila < filas and 0 <= columna < columnas):
+        return None
+    if red[fila, columna] != 1:
+        mejor = None
+        for f in range(max(fila - pasadas_snap, 0), min(fila + pasadas_snap + 1, filas)):
+            for c in range(max(columna - pasadas_snap, 0), min(columna + pasadas_snap + 1, columnas)):
+                if red[f, c] == 1 and (mejor is None or area_arriba[f, c] > area_arriba[mejor]):
+                    mejor = (f, c)
+        if mejor is None:
+            return None
+        fila, columna = mejor
+    #Celda a la que vierte cada celda (índice plano; -1 si sale del DEM o no tiene dirección)
+    df = np.zeros_like(direcciones)
+    dc = np.zeros_like(direcciones)
+    for codigo, (a, b) in DIRECCIONES_FLOVEC.items():
+        df[direcciones == codigo] = a
+        dc[direcciones == codigo] = b
+    ff, cc = np.indices(direcciones.shape)
+    destino_f, destino_c = ff + df, cc + dc
+    valido = (df != 0) | (dc != 0)
+    valido &= (destino_f >= 0) & (destino_f < filas) & (destino_c >= 0) & (destino_c < columnas)
+    destino = np.where(valido, destino_f * columnas + destino_c, -1).ravel()
+    #Cuenca: celdas desde la salida hacia aguas arriba (las que vierten a una celda de la cuenca)
+    orden = np.argsort(destino, kind="stable")
+    destinos_ordenados = destino[orden]
+    mascara = np.zeros(filas * columnas, dtype=bool)
+    pendientes = [fila * columnas + columna]
+    mascara[pendientes[0]] = True
+    while pendientes:
+        actuales = np.array(pendientes)
+        inicio = np.searchsorted(destinos_ordenados, actuales, side="left")
+        fin = np.searchsorted(destinos_ordenados, actuales, side="right")
+        nuevas = np.concatenate([orden[i:j] for i, j in zip(inicio, fin)]) if len(actuales) else np.array([], int)
+        nuevas = nuevas[~mascara[nuevas]]
+        mascara[nuevas] = True
+        pendientes = list(nuevas)
+    mascara = mascara.reshape(filas, columnas)
+    bordes = [nombre for nombre, toca in (("north", mascara[0].any()), ("south", mascara[-1].any()),
+                                           ("west", mascara[:, 0].any()), ("east", mascara[:, -1].any())) if toca]
+    return {"mascara": mascara, "fila": fila, "columna": columna, "cabecera": cabecera,
+            "area_km2": mascara.sum() * celda * celda / 1e6, "bordes": bordes}
 
 def ficheros_bloqueados(*carpetas, extensiones=(".csv",".txt")):
     """Returns the files (with those extensions) of these folders that can't be written because another
@@ -612,6 +1142,77 @@ def fichero_carcavas(carpeta_control, carpeta_ficheros=None):
             return nombre
     return None
 
+#Manejos que AgWet y AgBuf ponen a las cárcavas que caen dentro de un humedal o de un buffer. Según sus manuales,
+#AnnAGNPS las toma como cárcavas desactivadas (sin erosión), pero AnnAGNPS v6.00 crea para ellas una "pseudo-cell"
+#y falla con 'ID "WETLAND" for Field ID used with Cell "pseudo1" not found' si el manfield no tiene ese Field_ID
+MANEJOS_CARCAVA_DESACTIVADA = ("WETLAND", "BUFFER")
+
+def quitar_carcavas_desactivadas(ruta_carcavas, ruta_manfield):
+    """Removes from ruta_carcavas (the copy of the ephemeral gully file in Processing_inputs) the gullies that AgWet or
+    AgBuf disabled (management field WETLAND or BUFFER), when the management field file doesn't define those IDs.
+    They produce no erosion, so the results are the same, and AnnAGNPS doesn't stop with an error. Returns how many
+    were removed"""
+    if not ruta_carcavas or not os.path.isfile(ruta_carcavas):
+        return 0
+    try:
+        carcavas = pd.read_csv(ruta_carcavas, dtype=str, keep_default_na=False, encoding="ISO-8859-1")
+    except Exception:
+        return 0
+    columna = next((c for c in carcavas.columns if c.strip().lower() in ("mgmt_field_id", "management_field_id")), None)
+    if columna is None:
+        return 0
+    definidos = set()
+    if ruta_manfield and os.path.isfile(ruta_manfield):
+        try:
+            manfield = pd.read_csv(ruta_manfield, dtype=str, keep_default_na=False, encoding="ISO-8859-1")
+            definidos = {str(v).strip().upper() for v in manfield.iloc[:, 0]}
+        except Exception:
+            pass
+    quitar = {m for m in MANEJOS_CARCAVA_DESACTIVADA if m not in definidos}
+    filas = carcavas[columna].str.strip().str.upper().isin(quitar)
+    if not filas.any():
+        return 0
+    carcavas[~filas].to_csv(ruta_carcavas, index=False, encoding="ISO-8859-1")
+    return int(filas.sum())
+
+#Ficheros de riparian buffers que puede generar TopAGNPS, con el fichero de control que hace que se genere cada uno:
+#AgBuf crea los buffers de los tramos (IDs C_x_R_y) y AgWet los de alrededor de los humedales (IDs C_x_W_y). Son
+#buffers distintos, así que si hay los dos se juntan en un fichero (el master de AnnAGNPS admite uno por sección)
+FICHEROS_RIPARIAN = (("Agbuf.csv", "AnnAGNPS_Riparian_Buffer_Data_Section_AgBuf.csv"),
+                     ("AGWET.csv", "AnnAGNPS_Riparian_Buffer_Data_Section_AgWet.csv"))
+FICHERO_RIPARIAN_JUNTOS = "AnnAGNPS_Riparian_Buffer_Data_Section_AgBuf_AgWet.csv"
+
+def fichero_riparian(carpeta_control, carpeta_ficheros=None, combinar=False):
+    """Name of the riparian buffer file AnnAGNPS has to use: the one of AgBuf, the one of AgWet or, if both have
+    been generated (their control files are in carpeta_control and the files in carpeta_ficheros), the two joined in
+    FICHERO_RIPARIAN_JUNTOS, which is written only when combinar is True (when executing). None if there is none."""
+    carpeta_ficheros = carpeta_ficheros or carpeta_control
+    existentes = [nombre for control, nombre in FICHEROS_RIPARIAN
+                  if os.path.exists(os.path.join(carpeta_control, control)) and os.path.exists(os.path.join(carpeta_ficheros, nombre))]
+    if len(existentes) < 2:
+        return existentes[0] if existentes else None
+    destino = os.path.join(carpeta_ficheros, FICHERO_RIPARIAN_JUNTOS)
+    if combinar:
+        #Se juntan como texto (cabecera del primero y filas de los dos, sin repetir Buffer_ID) para no cambiar el
+        #formato de los números ni las columnas vacías
+        lineas, vistos = [], set()
+        for i, nombre in enumerate(existentes):
+            with open(os.path.join(carpeta_ficheros, nombre), encoding="ISO-8859-1") as fichero:
+                filas = [linea.rstrip("\r\n") for linea in fichero]
+            if not filas:
+                continue
+            if not lineas:
+                lineas.append(filas[0])
+            for fila in filas[1:]:
+                identificador = fila.split(",")[0].strip()
+                if fila.strip(", ") and identificador not in vistos:
+                    vistos.add(identificador)
+                    lineas.append(fila)
+        with open(destino, "w", encoding="ISO-8859-1", newline="") as fichero:
+            fichero.write("\n".join(lineas) + "\n")
+        return FICHERO_RIPARIAN_JUNTOS
+    return FICHERO_RIPARIAN_JUNTOS if os.path.exists(destino) else existentes[0]
+
 def es_carcava_buffer_wetland(manejo):
     """True for the gullies added by AgBuf/AgWet, whose management is BUFFER or WETLAND and must be kept."""
     return isinstance(manejo, str) and manejo.strip().upper() in ("BUFFER", "WETLAND")
@@ -642,6 +1243,44 @@ def asignar_carcavas_uniforme(ruta, columna, valor):
     else:
         datos[columna] = str(valor)
     guardar_carcavas(datos, ruta)
+
+def recuadro_celdas(ruta):
+    """(xmin, ymin, xmax, ymax) of the cells with data of the cell raster (AnnAGNPS_Cell_IDs.asc), with a margin of
+    one pixel, or None. Used to keep only the soil/management polygons of the area of the watershed before overlaying
+    them with the cells"""
+    ds = gdal.Open(ruta)
+    if ds is None:
+        return None
+    banda = ds.GetRasterBand(1)
+    matriz = banda.ReadAsArray()
+    nodata = banda.GetNoDataValue()
+    x0, dx, _, y0, _, dy = ds.GetGeoTransform()
+    ds = None
+    validas = matriz > 0 if nodata is None else (matriz != nodata) & (matriz > 0)
+    filas = np.where(validas.any(axis=1))[0]
+    columnas = np.where(validas.any(axis=0))[0]
+    if not len(filas):
+        return None
+    xs = (x0 + (columnas[0] - 1) * dx, x0 + (columnas[-1] + 2) * dx)
+    ys = (y0 + (filas[0] - 1) * dy, y0 + (filas[-1] + 2) * dy)
+    return min(xs), min(ys), max(xs), max(ys)
+
+def centroide_celdas(ruta):
+    """(x, y) of the centre of the watershed: mean of the centres of the pixels with a cell of the cell raster
+    (AnnAGNPS_Cell_IDs.asc), in its CRS, or None"""
+    ds = gdal.Open(ruta)
+    if ds is None:
+        return None
+    banda = ds.GetRasterBand(1)
+    matriz = banda.ReadAsArray()
+    nodata = banda.GetNoDataValue()
+    x0, dx, _, y0, _, dy = ds.GetGeoTransform()
+    ds = None
+    validas = matriz > 0 if nodata is None else (matriz != nodata) & (matriz > 0)
+    filas, columnas = np.nonzero(validas)
+    if not len(filas):
+        return None
+    return x0 + (columnas.mean() + 0.5) * dx, y0 + (filas.mean() + 0.5) * dy
 
 def vectorizar_raster(entrada, salida=None, lineas=False):
     """Turns a raster of IDs into a vector layer with its value in the field "value": polygons (cells,
@@ -900,7 +1539,8 @@ class qannagnps():
         # initialize plugin directory
         self.plugin_dir = os.path.dirname(__file__)
         # initialize locale
-        locale = QSettings().value('locale/userLocale')[0:2]
+        #Sin valor por defecto el complemento no arrancaba en un perfil de QGIS sin 'locale/userLocale'
+        locale = str(QSettings().value('locale/userLocale') or QLocale().name())[0:2]
         locale_path = os.path.join(
             self.plugin_dir,
             'i18n',
@@ -978,6 +1618,15 @@ class qannagnps():
         '''Esto se ejecuta cuando se actualiza el complemento. Me imagino que también en más ocasiones'''
         #Crear variables para hacer referencia a los distintos dialogos
         self.dlg  = Dialog_Base()
+        #Ocultar las pestañas de PESTANAS_OCULTAS (ver arriba)
+        for nombre_pestana in PESTANAS_OCULTAS:
+            pestana = getattr(self.dlg, nombre_pestana, None)
+            indice = self.dlg.tabWidget.indexOf(pestana) if pestana is not None else -1
+            if indice >= 0:
+                try:
+                    self.dlg.tabWidget.setTabVisible(indice, False) #Qt >= 5.15
+                except AttributeError:
+                    self.dlg.tabWidget.removeTab(indice)
         self.inputs = InputsDialog()
         self.cgeneral = ControlGeneralDialog()
         self.ctopagnps = ControlTOPAGNPSDialog()
@@ -1048,8 +1697,11 @@ class qannagnps():
         #Poner el nombre de las columnas al elegir la capa de suelos y usos
         self.dlg.cbSoil.currentIndexChanged.connect(self.cambios_suelo)
         self.dlg.cbMan.currentIndexChanged.connect(self.cambios_manejo)
+        #Al elegir (el usuario) la columna de suelo o de manejo, la capa se etiqueta con ella
+        self.dlg.cbColumnSoil.activated.connect(lambda _=None: self.etiquetar_capa_columna(self.dlg.cbSoil, self.dlg.cbColumnSoil))
+        self.dlg.cbColumnMan.activated.connect(lambda _=None: self.etiquetar_capa_columna(self.dlg.cbMan, self.dlg.cbColumnMan))
         #Para que aparezcan las interfaces donde se pone el nombre de los inputs
-        self.dlg.pb_ann.clicked.connect(lambda: (self.inputs.show(), self.inputs.raise_()))
+        self.dlg.pb_ann.clicked.connect(lambda: self.mostrar_en_dialogo_inputs())
         #Al seleccionar el MDT que se establezca ya el directorio
         self.dlg.comboBox.currentIndexChanged.connect(self.setDirectory)
         #Watershed delineation: CSA, MSCL y coordenadas del outlet. Se escriben en TOPAGNPS.csv al ejecutar
@@ -1070,6 +1722,11 @@ class qannagnps():
         self.dlg.pb_peg_input.clicked.connect(self.buscar_fichero_peg)
         self.dlg.check_peg.toggled.connect(self.cambio_simular_carcavas)
         self.cambio_simular_carcavas(self.dlg.check_peg.isChecked())
+        #"Simulate riparian buffers": activa o no AgBuf. Elegir a mano un raster de buffer o vegetación lo marca
+        self.dlg.check_agbuf.toggled.connect(self.cambio_simular_buffers)
+        self.cambio_simular_buffers(self.dlg.check_agbuf.isChecked())
+        self.dlg.comboBox_2.activated.connect(self.raster_vegetacion_elegido)
+        self.dlg.comboBox_3.activated.connect(self.raster_vegetacion_elegido)
         #Valores por defecto (CSA y MSCL): se ven en gris (placeholder) y se escriben al ejecutar, también
         #antes de haber elegido proyecto
         self.marcar_campos_por_defecto()
@@ -1088,6 +1745,49 @@ class qannagnps():
         
         #Quit the warning advice
         self.dlg_warning_message.ok.clicked.connect(self.dlg_warning_message.close)
+        #Botón para abrir el registro de QGIS en la pestaña del plugin (errores inesperados). Antes el mensaje decía la
+        #ruta del menú en inglés, que no coincide con un QGIS en español
+        self.dlg_warning_message.detalles = QtWidgets.QPushButton("Show details", self.dlg_warning_message)
+        self.dlg_warning_message.detalles.setToolTip("Open the QGIS log, tab \"QAnnAGNPS\", with the technical report of the error")
+        for disposicion in self.dlg_warning_message.findChildren(QtWidgets.QLayout):
+            indice = disposicion.indexOf(self.dlg_warning_message.ok)
+            if indice >= 0:
+                disposicion.insertWidget(indice, self.dlg_warning_message.detalles)
+                break
+        self.dlg_warning_message.detalles.hide()
+        self.dlg_warning_message.detalles.clicked.connect(self.abrir_registro_qgis)
+        #Botón para abrir el fichero con todos los mensajes del modelo cuando TopAGNPS o AnnAGNPS paran con un error
+        #(ver warning_message(..., fichero=...)). El texto lleva el nombre del fichero
+        self.dlg_warning_message.abrir_errores = QtWidgets.QPushButton(self.dlg_warning_message)
+        self.dlg_warning_message.abrir_errores.setIcon(QIcon(os.path.join(self.plugin_dir, "images", "other_files.svg")))
+        self.dlg_warning_message.abrir_errores.setToolTip("Open a copy of the file with all the messages of the model. "
+            "It is a copy, so the file of the project is not left open (that would make the next execution fail)")
+        for disposicion in self.dlg_warning_message.findChildren(QtWidgets.QLayout):
+            indice = disposicion.indexOf(self.dlg_warning_message.ok)
+            if indice >= 0:
+                disposicion.insertWidget(indice, self.dlg_warning_message.abrir_errores)
+                break
+        self.dlg_warning_message.abrir_errores.hide()
+        self.dlg_warning_message.abrir_errores.clicked.connect(self.abrir_fichero_errores)
+        #Botón con la acción siguiente de un aviso (p. ej. "AnnAGNPS outputs" al terminar una ejecución): ver
+        #warning_message(..., accion=(texto, función))
+        self.dlg_warning_message.accion = QtWidgets.QPushButton(self.dlg_warning_message)
+        self.dlg_warning_message.accion.setObjectName("button_warning_action")
+        for disposicion in self.dlg_warning_message.findChildren(QtWidgets.QLayout):
+            indice = disposicion.indexOf(self.dlg_warning_message.ok)
+            if indice >= 0:
+                disposicion.insertWidget(indice, self.dlg_warning_message.accion)
+                break
+        self.dlg_warning_message.accion.hide()
+        self.dlg_warning_message.accion.setIcon(QIcon(":/plugins/qannagnps/images/outputs.svg"))
+        self.apply_flat_icon_style([self.dlg_warning_message.accion])
+        self.funcion_accion_aviso = None
+        def hacer_accion_aviso():
+            funcion = self.funcion_accion_aviso
+            self.dlg_warning_message.close()
+            if funcion:
+                funcion()
+        self.dlg_warning_message.accion.clicked.connect(hacer_accion_aviso)
         
         #Actualizar los control files cuando se le de a uno de los botones
         push_buttons = [self.cgeneral.pushButton,self.cgeneral.pushButton_3,self.cgeneral.pushButton_9,self.cgeneral.pushButton_4,self.cgeneral.pushButton_5,self.cgeneral.pushButton_10,self.cgeneral.pushButton_2,self.cgeneral.pushButton_6,self.cgeneral.pushButton_8,self.cgeneral.pushButton_7]
@@ -1256,23 +1956,19 @@ class qannagnps():
                         
         #Cambiar los colores de los inputs de AnnAGNPS según se hayan elegido o no. También se crean los archivos si es que no estaban creados. 
         #Primero se crean los diccionarios que relacionan el boton de abrir o crear documento con las líneas de texto
-        dic_buttons_watershed = {self.inputs.w22:self.inputs.l_2,self.inputs.w23:self.inputs.l_3,self.inputs.w24:self.inputs.l_4,self.inputs.w25:self.inputs.l_5,self.inputs.w26:self.inputs.l_6,self.inputs.w27:self.inputs.l_7,self.inputs.w28:self.inputs.l_8,self.inputs.w29:self.inputs.l_9,self.inputs.w30:self.inputs.l_10,self.inputs.w31:self.inputs.l_11,self.inputs.w32:self.inputs.l_12,self.inputs.w33:self.inputs.l_13,self.inputs.w34:self.inputs.l_14,self.inputs.w35:self.inputs.l_15,self.inputs.w36:self.inputs.l_16,self.inputs.w37:self.inputs.l_17,self.inputs.w38:self.inputs.l_18,self.inputs.w39:self.inputs.l_19,self.inputs.w40:self.inputs.l_20,self.inputs.w41:self.inputs.l_21,self.inputs.w42:self.inputs.l_22}
-        dic_general = {self.inputs.g24:self.inputs.l_24,self.inputs.g25:self.inputs.l_25,self.inputs.g26:self.inputs.l_26,self.inputs.g27:self.inputs.l_27,self.inputs.g28:self.inputs.l_28,self.inputs.g29:self.inputs.l_29,self.inputs.g30:self.inputs.l_30,self.inputs.g31:self.inputs.l_31,self.inputs.g32:self.inputs.l_32,self.inputs.g33:self.inputs.l_33,self.inputs.g34:self.inputs.l_34,self.inputs.g35:self.inputs.l_35,self.inputs.g36:self.inputs.l_36,self.inputs.g37:self.inputs.l_37,self.inputs.g38:self.inputs.l_38,self.inputs.g39:self.inputs.l_39,self.inputs.g40:self.inputs.l_40,self.inputs.g41:self.inputs.l_41,self.inputs.g42:self.inputs.l_42,self.inputs.g43:self.inputs.l_43,self.inputs.g44:self.inputs.l_44,self.inputs.g45:self.inputs.l_45,self.inputs.g46:self.inputs.l_46}
-        dic_climate = {self.inputs.c6:self.inputs.l_48,self.inputs.c7:self.inputs.l_49,self.inputs.c8:self.inputs.l_50,self.inputs.c9:self.inputs.l_51,self.inputs.c10:self.inputs.l_52}
-        dic_buttons_simulation = {self.inputs.s19:self.inputs.l_54,self.inputs.s20:self.inputs.l_55,self.inputs.s21:self.inputs.l_56,self.inputs.s22:self.inputs.l_57,self.inputs.s23:self.inputs.l_58,self.inputs.s24:self.inputs.l_59,self.inputs.s25:self.inputs.l_60,self.inputs.s26:self.inputs.l_61,self.inputs.s27:self.inputs.l_62,self.inputs.s28:self.inputs.l_63,self.inputs.s29:self.inputs.l_64,self.inputs.s30:self.inputs.l_65,self.inputs.s31:self.inputs.l_66,self.inputs.s32:self.inputs.l_67,self.inputs.s33:self.inputs.l_68,self.inputs.s34:self.inputs.l_69,self.inputs.s35:self.inputs.l_70,self.inputs.s36:self.inputs.l_71}
-        self.dic_botones = {**dic_buttons_watershed,**dic_general,**dic_climate,**dic_buttons_simulation}
+        #Los 67 inputs de AnnAGNPS salen del registro de procesamiento_inputs.py (ENTRADAS_PROCESAMIENTO), en el orden de los
+        #huecos del diálogo de inputs. widget_input devuelve el widget del diálogo de inputs con ese objectName
+        widget_input = lambda nombre_objeto: getattr(self.inputs, nombre_objeto)
+        self.dic_botones = {widget_input(e.abrir): widget_input(e.linea) for e in ENTRADAS_PROCESAMIENTO}
         self.inverted_dict = {value: key for key, value in self.dic_botones.items()} #es el diccionario a la inversa, para que sea más facil luego cambiar los iconos
         
-        #Ahora se crea un diccionario con el nombre de los archivos por cada sección. En el caso de que no haya texto escrito se crearán archivos csv con estos nombres para cada sección. 
-        nombres_archivos = ["aqua_pond.csv", "AnnAGNPS_Cell_Data_Section.csv", "classic_gully.csv","AnnAGNPS_Ephemeral_Gully_Data_Section.csv","feedlot.csv","field_pond.csv","impoundment.csv","point_source.csv","AnnAGNPS_Reach_Data_Section.csv","rice.csv","watershed_data.csv","wetland.csv","out_cells.csv","out_feedlots.csv","out_field_ponds.csv","out_classic_gullies.csv","out_eg.csv","out_impoundments.csv","out_point_sources.csv","out_reaches.csv","out_wetlands.csv","aq_pond_schedule.csv","contour.csv","crop.csv","crop_growth.csv","feedlot_man.csv","fert_app.csv","fert_ref.csv","geology.csv","hyd_geom.csv","irr_app.csv","manfield.csv","manoper.csv","mansched.csv","non_crop.csv","pest_app.csv","pest_ref.csv","reach_nutr.csv","rip_buff.csv","run_curve.csv","soil.csv","soil_layer.csv","strip_crop.csv","tile_drain.csv","climate_station.csv","climate_daily.csv","ei_percentage.csv","storm_type_rfd.csv","storm_type_updrc.csv","annaid.csv","glob_error.csv","glob_id.csv","pest_init.csv","pl_cal.csv","rcn_cal.csv","sim_period.csv","soil_init.csv","rusle2.csv","out_glob.csv","out_csv.csv","out_dp.csv","out_input.csv","out_sim.csv","out_aa.csv","out_ev.csv","out_tbl.csv","out_minmax.csv"]
-        self.dic_boton_archivo = {}
-        for i, clave in enumerate(self.dic_botones.keys()):
-            if i < len(nombres_archivos):
-                self.dic_boton_archivo[clave] = nombres_archivos[i]
+        #Nombre por defecto de cada archivo. En el caso de que no haya texto escrito se crearán archivos csv con estos nombres para cada sección.
+        nombres_archivos = [e.fichero for e in ENTRADAS_PROCESAMIENTO]
+        self.dic_boton_archivo = {widget_input(e.abrir): e.fichero for e in ENTRADAS_PROCESAMIENTO}
 
         #Ahora se cambian los colores de las líneas y el icono de los botones
-        self.lines_dialog = [self.inputs.l_2, self.inputs.l_3, self.inputs.l_4, self.inputs.l_5, self.inputs.l_6, self.inputs.l_7, self.inputs.l_8, self.inputs.l_9, self.inputs.l_10, self.inputs.l_11, self.inputs.l_12, self.inputs.l_13, self.inputs.l_14, self.inputs.l_15, self.inputs.l_16, self.inputs.l_17, self.inputs.l_18, self.inputs.l_19, self.inputs.l_20, self.inputs.l_21, self.inputs.l_22,self.inputs.l_24, self.inputs.l_25, self.inputs.l_26, self.inputs.l_27, self.inputs.l_28, self.inputs.l_29, self.inputs.l_30, self.inputs.l_31, self.inputs.l_32, self.inputs.l_33, self.inputs.l_34, self.inputs.l_35, self.inputs.l_36, self.inputs.l_37, self.inputs.l_38, self.inputs.l_39, self.inputs.l_40, self.inputs.l_41, self.inputs.l_42, self.inputs.l_43, self.inputs.l_44, self.inputs.l_45, self.inputs.l_46, self.inputs.l_48, self.inputs.l_49, self.inputs.l_50, self.inputs.l_51, self.inputs.l_52, self.inputs.l_54, self.inputs.l_55, self.inputs.l_56, self.inputs.l_57, self.inputs.l_58, self.inputs.l_59, self.inputs.l_60, self.inputs.l_61, self.inputs.l_62, self.inputs.l_63, self.inputs.l_64, self.inputs.l_65, self.inputs.l_66, self.inputs.l_67, self.inputs.l_68, self.inputs.l_69, self.inputs.l_70, self.inputs.l_71]
-        self.dic_lines_search = {self.inputs.l_2:self.inputs.w1,self.inputs.l_3:self.inputs.w2,self.inputs.l_4:self.inputs.w3,self.inputs.l_5:self.inputs.w4,self.inputs.l_6:self.inputs.w5,self.inputs.l_7:self.inputs.w6,self.inputs.l_8:self.inputs.w7,self.inputs.l_9:self.inputs.w8,self.inputs.l_10:self.inputs.w9,self.inputs.l_11:self.inputs.w10,self.inputs.l_12:self.inputs.w11,self.inputs.l_13:self.inputs.w12,self.inputs.l_14:self.inputs.w13,self.inputs.l_15:self.inputs.w14,self.inputs.l_16:self.inputs.w15,self.inputs.l_17:self.inputs.w16,self.inputs.l_18:self.inputs.w17,self.inputs.l_19:self.inputs.w18,self.inputs.l_20:self.inputs.w19,self.inputs.l_21:self.inputs.w20,self.inputs.l_22:self.inputs.w21,self.inputs.l_24:self.inputs.g1,self.inputs.l_25:self.inputs.g2,self.inputs.l_26:self.inputs.g3,self.inputs.l_27:self.inputs.g4,self.inputs.l_28:self.inputs.g5,self.inputs.l_29:self.inputs.g6,self.inputs.l_30:self.inputs.g7,self.inputs.l_31:self.inputs.g8,self.inputs.l_32:self.inputs.g9,self.inputs.l_33:self.inputs.g10,self.inputs.l_34:self.inputs.g11,self.inputs.l_35:self.inputs.g12,self.inputs.l_36:self.inputs.g13,self.inputs.l_37:self.inputs.g14,self.inputs.l_38:self.inputs.g15,self.inputs.l_39:self.inputs.g16,self.inputs.l_40:self.inputs.g17,self.inputs.l_41:self.inputs.g18,self.inputs.l_42:self.inputs.g19,self.inputs.l_43:self.inputs.g20,self.inputs.l_44:self.inputs.g21,self.inputs.l_45:self.inputs.g22,self.inputs.l_46:self.inputs.g23,self.inputs.l_48:self.inputs.c1,self.inputs.l_49:self.inputs.c2,self.inputs.l_50:self.inputs.c3,self.inputs.l_51:self.inputs.c4,self.inputs.l_52:self.inputs.c5,self.inputs.l_54:self.inputs.s1,self.inputs.l_55:self.inputs.s2,self.inputs.l_56:self.inputs.s3,self.inputs.l_57:self.inputs.s4,self.inputs.l_58:self.inputs.s5,self.inputs.l_59:self.inputs.s6,self.inputs.l_60:self.inputs.s7,self.inputs.l_61:self.inputs.s8,self.inputs.l_62:self.inputs.s9,self.inputs.l_63:self.inputs.s10,self.inputs.l_64:self.inputs.s11,self.inputs.l_65:self.inputs.s12,self.inputs.l_66:self.inputs.s13,self.inputs.l_67:self.inputs.s14,self.inputs.l_68:self.inputs.s15,self.inputs.l_69:self.inputs.s16,self.inputs.l_70:self.inputs.s17,self.inputs.l_71:self.inputs.s18}
+        self.lines_dialog = [widget_input(e.linea) for e in ENTRADAS_PROCESAMIENTO]
+        self.dic_lines_search = {widget_input(e.linea): widget_input(e.buscar) for e in ENTRADAS_PROCESAMIENTO}
         #Se pone la dirección relativa de los iconos
         icon_relative_path_document = "images/document.svg"
         icon_relative_path_createdocument = "images/create_document.svg"
@@ -1285,10 +1981,10 @@ class qannagnps():
         #Bucle para añadir los iconos y estilos en los inputs de AnnANGPS
         for i in self.lines_dialog:
             if i.text()!="":
-                i.setStyleSheet("QLineEdit { background-color: rgb(196, 240, 119) ; }")
+                i.setStyleSheet("QLineEdit { background-color: #dcf1d4; }")
                 self.inverted_dict[i].setIcon(QIcon(self.icon_path_document))
             else:
-                i.setStyleSheet("QLineEdit { background-color: rgb(250, 159, 160) ; }")
+                i.setStyleSheet("QLineEdit { background-color: #f9dede; }")
                 self.inverted_dict[i].setIcon(QIcon(self.icon_path_createdocument))
             self.dic_lines_search[i].setIcon(QIcon(self.icon_path_search))
             self.dic_lines_search[i].clicked.connect(lambda _, b=i: self.search_document(b))
@@ -1297,6 +1993,8 @@ class qannagnps():
 
         #Tamaños de botones, campos y columnas del diálogo de inputs (necesita self.lines_dialog)
         self.ajustar_estetica_inputs()
+        #Las cuatro tarjetas del diálogo de inputs en pestañas y la explicación de las casillas de TopAGNPS
+        self.organizar_dialogo_inputs()
 
         #Se pone la imagen de buscar la carpeta del proyecto y se le da funciones
         self.dlg.button_project.setIcon(QIcon(self.icon_path_search))
@@ -1336,7 +2034,7 @@ class qannagnps():
         self.output.file_ex.setIcon(QIcon(path_icon))
         
         #Icono de filtro en los outputs
-        path_icon = os.path.join(plugin_directory, "images/filter.svg")
+        path_icon = os.path.join(plugin_directory, "images/refresh.svg")
         self.output.filter_run.setIcon(QIcon(path_icon))
         
         #Abrir los archivos de los inputs de AnnAGNPS cuando se le dé al botón correspondiente. 
@@ -1347,87 +2045,11 @@ class qannagnps():
         self.overwrite.pushButton.clicked.connect(self.overwrite_file)
         self.overwrite.pushButton_2.clicked.connect(self.not_overwrite_file)
         
-        #Hacer que cuando se cree un archivo nuevo aparezca con las columnas ya puestas
-        #Para ello primero en cada sección se ponen las columnas necesarias
-        #WATERSHED
-        apond_col = ["Pond_ID","Cell_ID", "Pond_Area", "Pond_Depth", "Seepage_Rate", "Sediment_Delivery_Ratio", "Relative_Rotation_Year", "Mgmt_Schd_ID", "OC_Calib_Fctr", "N_Calib_Fctr", "P_Calib_Fctr", "Erosion_Calib_Fctr", "Input_Units_Code"]
-        cell_col = ["Cell_ID", "Soil_ID", "Mgmt_Field_ID", "Reach_ID", "Reach_Location_Code", "Cell_Area", "Time_of_Conc", "Avg_Elevation", "RCN_Calib_ID", "Avg_Land_Slope", "Aspect", "RUSLE_ls_Fctr", "RCN_Rtn_Calib_Fctr", "Secondary_Climate_File_ID", "Sheet_Flow_Mannings_n", "Geology_ID", "Conc_Flow_Slope", "Conc_Flow_Length", "Hydraulic_Geom_ID", "Conc_Flow_Hydraulic_Depth", "Conc_Flow_Mannings_n", "Sheet_Flow_Slope", "Sheet_Flow_Length", "Shallow_Conc_Flow_Slope", "Shallow_Conc_Flow_Length", "Delivery_Ratio", "Constant_USLE_C_Fctr", "Constant_USLE_P_Fctr", "All_OC_Calib_Fctr", "All_N_Calib_Fctr", "All_P_Calib_Fctr", "Sheet_and_Rill_Erosion_Calib_Fctr", "Gullies_Erosion_Calib_Fctr", "Input_Units_Code"]
-        classic_gully_col = ["Gully_ID", "Cell_ID", "Reach_ID", "Soil_ID", "Cell_Drainage_Area", "Reach_Drainage_Area", "Headcut_Depth", "Erosion_Coef", "Erosion_exp", "Delivery_Ratio", "Mgmt_Field_ID", "Cell_Drainage_Subarea", "Load_Calib_Fctr", "Rainfall/Runoff_Indicator", "Units_Indicator", "Gully_Location_Code", "OC_Calib_Fctr", "N_Calib_Fctr", "P_Calib_Fctr", "Erosion_Calib_Fctr", "Input_Units_Code"]
-        eg_col = ["Gully_ID", "Cell_ID", "Reach_ID", "Soil_ID", "Drainage_Area_to_Mouth", "Local_Drainage_Area", "Gully_Slope", "Critical_Shear_Stress", "Gully_Location_Code", "Mgmt_Field_ID", "Erosion_Depth", "Cells_Drainage_Subcell", "Hydraulic_Geometry_ID", "Width_Nachtergaele", "Width_Hydraulic_Geometry", "Width_Non-submerging_Tailwater", "Width_Woodwards_Equilibrium", "Width_Woodwards_Ultimate", "Width_Wells_Eq.9", "Delivery_Ratio", "Mannings_n", "Replant_Period", "OC_Calib_Fctr", "N_Calib_Fctr", "P_Calib_Fctr", "Erosion_Calib_Fctr", "Headcut_Migration_Barrier", "Headcut_Dtach/Erod_Coef_a", "Headcut_Dtach/Erod_Exp_Coef_b", "Max_Trapping_Efficiency", "Width_Wells_Eq.8", "Width_reserved_i", "Width_reserved_j", "Width_reserved_k", "Input_Units_Code"]
-        feedlot_col = ["Feedlot_ID", "Feedlot_Mgmt_ID", "Open_Area", "Paved_Ratio", "Roof_Area", "Upslope_Area", "Initial_N", "Initial_P", "Initial_OC", "Delta_N", "Delta_P", "Delta_OC", "Max_N", "Max_P", "Max_OC", "Pack_N", "Pack_P", "Pack_OC", "OC_Calib_Fctr", "N_Calib_Fctr", "P_Calib_Fctr", "Erosion_Calib_Fctr", "Cell_ID", "Cell_Buffer_Length", "Input_Units_Code"]
-        field_pond_col = ["Pond_ID", "Cell_ID", "Pond_Area", "Number_of_Rotation_Years", "Number_of_Gate_Operations", "Delivery_Ratio", "Volume_of_Release_Water", "Drain_Time", "Release_Rate", "Sediment_Conc", "Clay_Content", "Silt_Content", "N_Conc", "P_Conc", "OC_Conc", "Pesticide_Reference_ID", "Pesticide_Conc", "OC_Calib_Fctr", "N_Calib_Fctr", "P_Calib_Fctr", "Erosion_Calib_Fctr", "Input_Units_Code"]
-        impoundment_col = ["Impoundment_ID", "Infiltration", "Seepage", "Permanent_Pool_Depth", "Volume_Coef", "Volume_Exp", "Discharge_Coef", "Discharge_Exp", "Sed_Clean_Out_Depth", "Sed_Clean_Out_Year", "Reach_ID", "Input_Units_Code"]
-        point_source_col =  ["Point_Source_ID", "Cell_ID", "Point_Flow", "Point_N", "Point_P", "Point_OC", "OC_Calib_Fctr", "N_Calib_Fctr", "P_Calib_Fctr", "Erosion_Calib_Fctr", "Input_Units_Code"]
-        reach_col = ["Reach_ID", "Receiving_Reach", "Vegetation_Code", "Elevation", "Slope", "Mannings_n", "Infiltration_Rate", "Hydraulic_Geom_ID", "Length", "Top_Width", "Flow_Depth", "Valley_Width", "Valley_Mannings_n", "Start_Diversion", "Stop_Diversion", "Travel_Time", "Clay_Scour_Code", "Silt_Scour_Code", "Sand_Scour_Code", "Small_Agg_Scour_Code", "Large_Agg_Scour_Code", "Valley_Clay_Scour_Code", "Valley_Silt_Scour_Code", "Valley_Sand_Scour_Code", "Valley_Small_Agg_Scour_Code", "Valley_Large_Agg_Scour_Code", "Delivery_Ratio", "Input_Units_Code"]
-        rice_col = ["RiceWQ_ID", "Cell_ID", "Pesticide_Reference_ID", "Intersected_Area", "Suspended_Sediment_Concentration", "Organic_Carbon_Partition_Coef", "Treated_Area_Filename", "RiceWQ_Loadings_Filename", "Carbon_to_Clay_Ratio"]
-        watershed_col = ["Wshd_Name", "Wshd_Description", "Wshd_Location", "Latitude", "Longitude"]
-        wetland_col =["Wetland_ID", "Reach_ID", "Wetland_Area", "Initial_Water_Depth", "Min_Water_Depth", "Max_Water_Depth", "Water_Temperature", "Potential_Daily_Infiltration", "Weir_Coef", "Weir_Width", "Weir_Height", "Soluble_N_Conc", "Nitrate-N_Loss_Rate", "Nitrate-N_Loss_Rate_Coef", "Temperature_Coef", "Weir_Exp", "Input_Units_Code"]
-        out_cell_col = ["Cell_ID"]
-        out_feedlot_col = ["Feedlot_ID"]
-        out_field_pond_col = ["Field_Pond_ID"]
-        out_classic_gullies_col = ["Classic_Gully_ID"]
-        out_eg_col = ["Ephemeral_Gully_ID"]
-        out_impoundment_col = ["Impoundment_ID"]
-        out_point_source_col = ["Point_Source_ID"]
-        out_reach_col = ["Reach_ID"]
-        out_wet_col = ["Wetland_ID"]
-        dic_bc_watershed = {self.inputs.w22: apond_col, self.inputs.w23: cell_col, self.inputs.w24: classic_gully_col, self.inputs.w25: eg_col, self.inputs.w26: feedlot_col, self.inputs.w27: field_pond_col, self.inputs.w28: impoundment_col, self.inputs.w29: point_source_col, self.inputs.w30: reach_col, self.inputs.w31: rice_col, self.inputs.w32: watershed_col, self.inputs.w33: wetland_col, self.inputs.w34: out_cell_col, self.inputs.w35: out_feedlot_col, self.inputs.w36: out_field_pond_col, self.inputs.w37: out_classic_gullies_col, self.inputs.w38: out_eg_col, self.inputs.w39: out_impoundment_col, self.inputs.w40: out_point_source_col, self.inputs.w41: out_reach_col, self.inputs.w42: out_wet_col}
-        #GENERAL
-        apond_schedule_col = ["Pond_Mgmt_Schd_ID", "Month", "Day", "Year", "Water_Operation_Code", "Aquaculture_ID", "Crop_ID", "Planting_Type_Code", "Gate_Status", "Max_Pool_Depth", "Min_Pool_Depth", "Fill/Release_Vol", "Fill/Drain_Time", "Fill/Release_Rate", "Fill/Drain_All_Code", "Total_Sed_Conc", "Clay_Content", "Silt_Content", "Total_N", "Dissolved_N", "Total_P", "Dissolved_P", "Num_Pest_Apps", "Season_Adjust_Conc", "Sed_Conc_Winter", "Total_N_Winter", "Dissolved_N_Winter", "Total_P_Winter", "Dissolved_P_Winter", "Sed_Conc_Spring", "Total_N_Spring", "Dissolved_N_Spring", "Total_P_Spring", "Dissolved_P_Spring", "Sed_Conc_Summer", "Total_N_Summer", "Dissolved_N_Summer", "Total_P_Summer", "Dissolved_P_Summer", "Sed_Conc_Autumn", "Total_N_Autumn", "Dissolved_N_Autumn", "Total_P_Autumn", "Dissolved_P_Autumn", "Input_Units_Code"]
-        contour_col = ["Contour_ID", "Ridge_Height_Code", "Furrow_Slope", "Disturbed_Cover", "Consolidated_Cover", "Input_Units_Code"]
-        crop_col = ["Crop_ID", "Yield_Units_Harvested", "Residue_Mass_Ratio", "Surface_Decomp", "Sub-surface_Decomp", "USLE_C_Fctr", "Moisture_Depletion", "Residue_Adjust_Amt", "Crop_Residue_30%", "Crop_Residue_60%", "Crop_Residue_90%", "Annual_Crop_Code", "Legume_Code", "Senescence_Code", "Yield_Unit_Name", "Yield_Unit_Mass", "Harvest_C-N_Ratio", "Pre-Harvest_C-N_Ratio", "Harvest_Water", "N_Uptake", "P_Uptake", "Harvest_C-P_Ratio", "Pre-Harvest_C-P_Ratio", "Growth_Time_Ini", "Growth_Time_Dev", "Growth_Time_Mat", "Growth_Time_Sen", "Growth_N_Uptake_Ini", "Growth_N_Uptake_Dev", "Growth_N_Uptake_Mat", "Growth_N_Uptake_Sen", "Growth_P_Uptake_Ini", "Growth_P_Uptake_Dev", "Growth_P_Uptake_Mat", "Growth_P_Uptake_Sen", "Basal_Crop_Coef_Ini", "Basal_Crop_Coef_Dev", "Basal_Crop_Coef_Mid", "Basal_Crop_Coef_End", "Basal_Crop_Coef_Climate_Adjust", "Input_Units_Code"]
-        crop_growth_col = ["Crop_Growth_ID", "Root_Mass", "Canopy_Cover", "Rain_Fall_Height", "Input_Units_Code"]
-        feedlot_man_col =  ["Mgmt_ID", "Month", "Day", "Year", "Pack_Remove_Ratio", "Pack_Start_N", "Pack_Start_P", "Pack_Start_OC", "Pack_Change_N", "Pack_Change_P", "Pack_Change_OC", "Input_Units_Code"]
-        fert_app_col =  ["Application_ID", "Name_ID", "Application_Rate", "Depth", "Mixing_Code", "Input_Units_Code"]
-        fert_ref_col =  ["Reference_ID", "Nitrite", "Nitrate", "Inorganic_N", "Organic_N", "Ammonia", "Mineral_Ammonia", "Elemental_P", "Soluble_P", "Inorganic_P", "Organic_P", "Organic_Matter", "Consistency_Code"]
-        geology_col = ["Geology_ID", "Delay_Time", "Water_Table", "Aquifer_Sat_Hyd_Conduct", "Vadose_Sat_Hyd_Conduct", "Porosity", "Field_Capacity", "Specific_Yield", "Thickness", "Soluble_N", "Soluble_P", "Input_Units_Code"]
-        hydgeom_col = ["Hydraulic_Geom_ID", "Channel_Length_Coef", "Channel_Length_Exp", "Channel_Width_Coef", "Channel_Width_Exp", "Channel_Depth_Coef", "Channel_Depth_Exp", "Valley_Width_Coef", "Valley_Width_Exp"]
-        irr_app_col = ["Application_ID","Season_End_Month", "Season_End_Day", "Season_End_Year", "Method_Code", "Water_Source", "Cycle_Duration", "Amount_Lost", "Application_Rate", "Tailwater_Recovery", "Depletion_Lower_Limit", "Application_Amount", "Area_Fraction", "Interval_Number", "Interval_Days", "Chemical_Multiple", "Sediment_Rate", "Depletion_Upper_Limit", "Input_Units_Code"]
-        manfield_col =["Field_ID", "Landuse_Type_ID", "Mgmt_Schd_ID", "Greg_Yr_for_1st_Yr_of_Rotation", "Percent_Rock_Cover", "Interrill_Erosion_Code", "Random_Roughness", "Terrace_Horizontal_Distance", "Terrace_Grade", "Tile_Drain_ID", "Input_Units_Code"]
-        manoper_col = ["Mgmt_Operation_ID", "Effect_Code_01", "Effect_Code_02", "Effect_Code_03", "Effect_Code_04", "Effect_Code_05", "Residue_Cover_Remaining", "Residue_Weight_Remaining", "Area_Disturbed", "Initial_Random_Roughness", "Final_Random_Roughness", "Operation_Tillage_Depth", "Added_Surface_Residue", "Surface_Decomp", "Subsurface_Decomp", "Surface_Residue_30%", "Surface_Residue_60%", "Surface_Residue_90%", "Input_Units_Code"]
-        mansched_col =["Mgmt_Schd_ID", "Event_Month", "Event_Day", "Event_Year", "Contour_ID", "New_Crop_ID", "Strip_Crop_ID", "New_Non-Crop_ID", "Curve_Number_ID", "Post_Event_Mannings_n", "Post_Event_Surface_Constant", "Operation_Residue_Change", "Fertilizer_Application_ID", "Irrigation_Application_ID", "Mgmt_Operation_ID", "Tile_Drain_Controlled_Status", "Tile_Drain_Controlled_Depth", "Input_Units_Code", "Pest_App_ID_1", "Pest_App_ID_2", "Pest_App_ID_3", "Pest_App_ID_4", "Pest_App_ID_5"]
-        non_crop_col = ["Non-Crop_ID", "Non-Crop_Description", "Annual_Root_Mass", "Annual_Cover_Ratio", "Annual_Rain_Fall_Height", "Surface_Cover_Residue", "USLE_C-Fctr", "Basal_Crop_Coef_Mid", "Growing_Season_Start_Month", "Growing_Season_Start_Day", "Growing_Season_End_Month", "Growing_Season_End_Day", "Basal_Crop_Coef_Climate_Adjust", "Input_Units_Code"]
-        pestapp_col = ["Application_ID", "Reference_ID", "Application_Rate", "Depth", "Mixing_Code", "Foliage_Fraction", "Soil_Fraction", "Input_Units_Code"]
-        pest_ref_col =  ["Pesticide_Reference_ID", "Solubility", "Partition", "Soil_Half-life", "Foliage_Half-life", "Washoff", "Metabolite_ID", "Metabolite_Transformation", "Reach_Half-life"]
-        reach_nutrient_col =  ["N_Half-life", "P_Half-life", "OC_Half-life"]
-        rip_buff_col =  ["Buffer_ID", "Location_ID", "Vegetative_Type", "Buffer_Slope", "Max_Trap_Efficiency", "Eff_Wdth_Thru_Buffer", "Eff_Wdth_Along_Buffer", "Buffer_Location_Code", "Drainage_Area_to_Buffer", "Actual_Trap_Efficiency_Clay", "Actual_Trap_Efficiency_Silt", "Actual_Trap_Efficiency_Sand", "Actual_Trap_Efficiency_Sm_Agg", "Actual_Trap_Efficiency_Lg_Agg", "Fraction_Trapped_Clay", "Fraction_Trapped_Silt", "Fraction_Trapped_Sand", "Fraction_Trapped_Sm_Agg", "Fraction_Trapped_Lg_Agg", "Input_Units_Code"]
-        run_curve_col = ["Curve_Number_ID", "CN_A", "CN_B", "CN_C", "CN_D"]
-        soil_col = ["Soil_ID", "Hydrologic_Soil_Group", "K_Factor", "Albedo", "Time_to_Consolidation", "Impervious_Depth", "Specific_Gravity", "Initial_Soil_Conditions_ID", "Soil_Name", "Soil_Texture", "Number_of_Soil_Layers", "Input_Units_Code"]
-        soil_layer_col = ["Soil_ID", "Layer_Number", "Layer_Depth", "Bulk_Density", "Clay_Ratio", "Silt_Ratio", "Sand_Ratio", "Rock_Ratio", "Very_Fine_Sand_Ratio", "CaCO3_Content", "Saturated_Conductivity", "Field_Capacity", "Wilting_Point", "Volcanic_Code", "Base_Saturation", "Unstable_Aggregate_Ratio", "pH", "Organic_Matter_Ratio", "Organic_N_Ratio", "Inorganic_N_Ratio", "Organic_P_Ratio", "Inorganic_P_Ratio", "Soil_Structure_Code", "Input_Units_Code"]
-        strip_crop_col =  ["Strip_Crop_ID", "P_Factor", "Delivery_Ratio"]
-        tile_drain_col = ["Tile_Drain_ID", "Drain_Rate", "Invert_Depth", "Input_Units_Code"]
-        dic_bc_general =  {self.inputs.g24: apond_schedule_col, self.inputs.g25: contour_col, self.inputs.g26: crop_col, self.inputs.g27: crop_growth_col, self.inputs.g28: feedlot_man_col, self.inputs.g29: fert_app_col, self.inputs.g30: fert_ref_col, self.inputs.g31: geology_col, self.inputs.g32: hydgeom_col, self.inputs.g33: irr_app_col, self.inputs.g34: manfield_col, self.inputs.g35: manoper_col, self.inputs.g36: mansched_col, self.inputs.g37:non_crop_col , self.inputs.g38: pestapp_col , self.inputs.g39: pest_ref_col , self.inputs.g40:reach_nutrient_col , self.inputs.g41: rip_buff_col , self.inputs.g42:run_curve_col , self.inputs.g43:soil_col , self.inputs.g44:soil_layer_col , self.inputs.g45:strip_crop_col ,self.inputs.g46:tile_drain_col}
-        #CLIMATE
-        climate_station_col =  ["Version", "Input_Units_Code", "Climate_Station_Name", "Beginning_Climate_Date", "Ending_Climate_Date", "Latitude", "Longitude", "Elevation", "Temperature_Lapse_Rate", "Precipitation_N", "Global_Storm_Type_ID", "1st_Elevation_Difference", "1st_Elevation_Rain_Factor", "2nd_Elevation_Difference", "2nd_Elevation_Rain_Factor", "2_Yr_24_hr_Precipitation", "Calibration_or_Areal_Correction_Coefficient", "Calibration_or_Areal_Correction_Exponent", "Minimum_Interception_Evaporation", "Maximum_Interception_Evaporation", "Winter_Storm_Type_ID", "Spring_Storm_Type_ID", "Summer_Storm_Type_ID", "Autumn_Storm_Type_ID"]
-        climate_daily_col =["Month", "Day", "Year", "Max_Air_Temperature", "Min_Air_Temperature", "Precip", "Dew_Point", "Sky_Cover", "Wind_Speed", "Wind_Direction", "Solar_Radiation", "Storm_Type_ID", "Potential_ET", "Actual_ET", "Actual_EI", "Input_Units_Code"]
-        ei_per_col = ["EI_Pct_01", "EI_Pct_02", "EI_Pct_03", "EI_Pct_04", "EI_Pct_05", "EI_Pct_06", "EI_Pct_07", "EI_Pct_08", "EI_Pct_09", "EI_Pct_10", "EI_Pct_11", "EI_Pct_12", "EI_Pct_13", "EI_Pct_14", "EI_Pct_15", "EI_Pct_16", "EI_Pct_17", "EI_Pct_18", "EI_Pct_19", "EI_Pct_20", "EI_Pct_21", "EI_Pct_22", "EI_Pct_23", "EI_Pct_24"]
-        storm_type_rfd_col = [""]
-        storm_type_updrc_col = [""]
-        dic_bc_climate = {self.inputs.c6:climate_station_col,self.inputs.c7:climate_daily_col,self.inputs.c8:ei_per_col,self.inputs.c9:storm_type_rfd_col,self.inputs.c10:storm_type_updrc_col}
-        #SIMULATION
-        annaid_col = ["Version","Input_Units","Output_Units","CCHE1D_Output_Units","Screen_Output_Units"]
-        global_error_col = ["Keyword_ID", "Warning_Min", "Warning_Max"]
-        global_ids_col = ["Hdct_Detachment_Coef_a", "Hdct_Detachment_Exp_Coef_b", "Urban_Repair_Month", "Urban_Repair_Day", "Urban_Repair_Year", "Cropland_Repair_Month", "Cropland_Repair_Day", "Cropland_Repair_Year", "Forest_Repair_Month", "Forest_Repair_Day", "Forest_Repair_Year", "Pasture_Repair_Month", "Pasture_Repair_Day", "Pasture_Repair_Year", "Rangeland_Repair_Month", "Rangeland_Repair_Day", "Rangeland_Repair_Year", "Hdct_Erodibility_Coef_a", "Hdct_Erodibility_Exp_Coef_b", "Width_Nachtergaele", "Width_Hydraulic_Geometry", "Width_Non-submerging_Tailwater", "Width_Woodwards_Equilibrium", "Width_Woodwards_Ultimate", "Width_Wells_Eq.9", "Erosion_Vrfy", "Hydrograph_Vrfy", "Nickpoint_Vrfy", "Repair_Dates_Vrfy", "Sed_Yield_to_Gully_Mouth_Vrfy", "Sed_Yield_to_Rcvg_Reach_Vrfy", "Min_Interception_Evaporation", "Max_Interception_Evaporation", "Detention_Coef_a", "Detention_Coef_b", "RCN_Convergence_Tolerance", "RCN_Max_Iterations", "Avbl_Soil_Moist_Ratio_AMC_II", "Max_Avbl_Sed_Conc_for_Sht_Flw", "Max_Avbl_Sed_Conc_for_Conc_Flw", "AA_Unit_Area_Baseflow", "RCN_Calib_Only", "Calculate_Baseflow", "FAO_ET_Enhancement", "Basal_Crop_Coef_Climate_Adjust", "Wshd_Storm_Type_ID", "Dflt_Geology_ID", "Dflt_Hydraulic_Geom_ID", "Dflt_Init_Soil_Conditions_ID", "Dflt_Crop_RCN_ID", "Dflt_Non-Crop_RCN_ID", "Width_Wells_Eq.8", "Width_Reserved_i", "Width_Reserved_j", "Width_Reserved_k", "Critical_Shear_Stress", "RUSLE2_Flag", "Dflt_RUSLE2_ID", "Input_Units_Code"]
-        pesticide_initial_col = ["Initial_Pesticide_ID","Crop_Initial_Amount_1","Crop_Initial_Amount_2","Non-Crop_Initial_Amount_1", "Non-Crop_Initial_Amount_2"]
-        pl_calibration_col = ["OC_All_Sources", "OC_Sheet_and_Rill", "OC_Feedlot", "OC_Point_Source", "OC_Gully", "OC_Pond", "OC_Irrigation", "N_All_Sources", "N_Sheet_and_Rill", "N_Feedlot", "N_Point_Source", "N_Gully", "N_Pond", "N_Irrigation", "P_All_Sources", "P_Sheet_and_Rill", "P_Feedlot", "P_Point_Source", "P_Gully", "P_Pond", "P_Irrigation", "Sediment_All_Sources", "Sediment_Sheet_and_Rill", "Sediment_Feedlot", "Sediment_Point_Source", "Sediment_Gully", "Sediment_Pond", "Sediment_Irrigation"]
-        rcn_col = ["RCN_Calib_ID","Target_AA_Direct_Runoff_Load","RCN_Retention_Fctr","Reach_ID_Site","Reach_Ratio","Avbl_Soil_Moist_AMC_II","Input_Units_Code"]
-        sim_col = ["Simulation_Begin_Month", "Simulation_Begin_Day", "Simulation_Begin_Year", "Simulation_End_Month", "Simulation_End_Day", "Simulation_End_Year", "Rainfall_Fctr", "10-Year_EI", "EI_Number", "Irrigation_Climate_Code", "Soil_Moisture_Steps", "Annual_K_Fctr_Code", "Variable_K_Fctr_Code", "Number_Init_Years", "Init_Method_Code", "Winter_Bouts", "Input_Units_Code"]
-        soil_initial_col = ["Initial_Soil_Conditions_ID", "Inorganic_N_1" ,"Inorganic_N_2", "Inorganic_P_1","Inorganic_P_2", "Soil_Moisture_1","Soil_Moisture_2", "Organic_Matter_1","Organic_Matter_2","Organic_N_1","Organic_N_2", "Organic_P_1","Organic_P_2", "Surface_Residue", "Mannings_n", "Snow_Depth", "Snow_Density", "Surface_Constant", "Input_Units_Code"]
-        rusle2_col = ["RUSLE2_ID","RUSLE2_Filename","RUSLE2_Erosion_Flag"]
-        out_global_col =["Glbl_All_V3_csv", "Glbl_All_V3_dpp", "Glbl_All_V3_npt", "Glbl_All_V3_sim", "Glbl_All_V3_txt", "Log_to_File", "Log_to_Screen", "Warning_File", "V1/2_Output_Files", "Reserved", "Glbl_All_Cells", "Glbl_All_Feedlots", "Glbl_All_Fld_Ponds", "Glbl_All_Gullies", "Glbl_All_Pt_Srcs", "Glbl_All_Reaches", "Glbl_All_Impound", "Glbl_All_Wetlands", "Glbl_All_AA_Nutr", "Glbl_All_AA_Pest", "Reserved", "Reserved", "Glbl_All_AA_Sed", "Glbl_All_AA_Wtr", "Glbl_All_EV_Nutr", "Glbl_All_EV_Pest", "Glbl_All_EV_Sed", "Glbl_All_EV_Wtr", "Reserved", "Reserved", "Glbl_All_V2/3_Mass", "Glbl_All_V2/3_Ratio", "Glbl_All_V2/3_UA", "Reserved", "V2_Concepts", "Reserved", "V2_AA", "V2_EV", "V1_AA", "V1_EV"]
-        out_csv_col =  ["All_Evt_Lds_Cell_to_DS_Rchs", "All_AA", "All_Events", "All_N", "All_OC", "All_Pesticides", "All_P", "All_Sediment", "All_Water", "AA_N_Ld_Cel_to_DS_Rchs", "AA_N_Ld_in_Rchs", "AA_N_Yld_Cel_to_Rcv_Rch", "AA_OC_Ld_Cel_to_DS_Rchs", "AA_OC_Ld_in_Rchs", "AA_OC_Yld_Cel_to_Rc_v_Rch", "AA_Pest_Ld_Cel_to_DS_Rchs", "AA_Pest_Ld_in_Rchs", "AA_Pest_Yld_Cel_to_Rcv_Rch", "AA_P_Ld_Cel_to_DS_Rchs", "AA_P_Ld_in_Rchs", "AA_P_Yld_Cel_to_Rcv_Rch", "AA_BB_Eros_in_Rch", "AA_BB_Ld_in_DS_Rchs", "AA_Eros_in_Cels", "AA_Gly_Yld_Cel_to_Rcv_Rch", "AA_LS_Eros_in_Cels", "AA_LS_Ld_Cels_to_DS_Rchs", "AA_LS_Ld_in_DS_Rchs", "AA_LS_Yld_Cel_to_Rc_v_Rch", "AA_Rill_Eros_in_Cels", "AA_SR_Yld_Cel_to_Rc_v_Rch", "AA_Wtr_Ld_Cel_to_DS_Rchs", "AA_Wtr_Ld_in_DS_Rc_hs", "AA_Wtr_Yld_Cel_to_Rcv_Rch", "N_Evt_Ld_Cel_to_DS_Rchs", "N_Evt_Ld_in_Rchs", "N_Evt_Yld_Cel_to_Rcv_Rch", "OC_Evt_Ld_Cel_to_DS_Rchs", "OC_Evt_Ld_in_Rchs", "OC_Evt_Yld_Cel_to_Rc_v_Rch", "Pest_Evt_Ld_Cel_to_DS_Rchs", "Pest_Evt_Ld_in_Rchs", "Pest_Evt_Yld_Cel_to_Rcv_Rch", "P_Evt_Ld_Cel_to_DS_Rchs", "P_Evt_Ld_in_Rchs", "P_Evt_Yld_Cel_to_Rcv_Rch", "Sed_Evt_BB_Eros_in_Rch", "Sed_Evt_BB_Ld_in_DS_Rchs", "Sed_Evt_Gly_Eros_in_Cels", "Sed_Evt_Gly_Yld_Cel_to_Rcv_Rch", "Sed_Evt_LS_Eros_in_Cels", "Sed_Evt_LS_Ld_Cel_to_DS_Rchs", "Sed_Evt_LS_Ld_in_Rc_hs", "Sed_Evt_LS_Yld_Cel_to_Rcv_Rch", "Sed_Evt_SR_Eros_in_C_els", "Sed_Evt_SR_Yld_Cel_to_Rcv_Rch", "Wtr_Evt_Ld_Cel_to_DS_Rchs", "Wtr_Evt_Ld_in_DS_Rc_hs", "Wtr_Evt_Pk_Disch_in_DS_Rch", "Wtr_Evt_Yld_Cel_to_Rcv_Rch","Wtr_Evt_Baseflow"]
-        out_dpp_col =["Acc_Setup", "Cell_Initial", "Cell_TOC", "Crp_Grwth", "Data_Prep_Pointers", "Weather", "Opr_Rotation", "Pest_Metabolite", "Process_Flag", "Quadrature", "Hydraulic_Geom", "Rch_Routing", "Rch_TOC", "RUSLE_C_Fctr", "RUSLE_C_Fctr_SC", "Canopy_Cover", "Crp_Residue", "Dead_Roots", "PreProc_C_Fctr", "Dom_Contour", "EI_Pcts", "RUSLE_Grwth_Days", "RUSLE_Init_Loc_Oprs", "RUSLE_K_Fctr", "Reserved", "RUSLE_Non-crp_C_Fctr", "RUSLE_Num_SLyr_SR es", "RUSLE_P_Fctr", "RUSLE_P_Fctr_Cntrs", "RUSLE_P_Fctr_Strp", "RUSLE_P_Fctr_Strp_R ot", "RUSLE_Prior_LU", "RUSLE_Res_Coef", "RUSLE_Seg_Res", "RUSLE_Setup_Prd_Seg", "RUSLE_Soil_Moisture", "RUSLE_Surf_Cover", "RUSLE_Surf_Rough", "RUSLE_Unique_Res", "Sed_Part_Distrib", "Seg_EI_Prcp", "Setup_Seg", "Soil_Comp_Surf", "Soil_Comp_Lyrs", "Storm_Types", "Climate_Daily_Wthr", "Eph_Gully_Info", "RUSLE2_Info"]
-        out_inver_col = ["AnnAGNPS_ID","Cell","Climate_Station","Contour","Crop","Feedlot","Fertilizer","Mgmt_Seq","Field_Pond","Glbl_Output_Opts","Gully","Hydraulic_Geom","Impoundment","Irrigation","Landuse_Ref","Reserved","Output_Options","Pesticide","Point_Source","Reach","Runoff_Curve_Num","Simulation_Period","Soil_Actual_Surface","Strip_Crop","Tile_Drain","Mgmt_Field","Mgmt_Sched","Mgmt_Opr","Soil_Actual_Layers","Aquaculture_Pond","Aquaculture_Pond_Mg mt_Schd_A","Glbl_Err/Wrn","Soil_Init_Cond","Pest_Init_Cond","Wetland","Riparian_Buffers","RUSLE2"]
-        out_sim_col = ["Cell_Components","Conversion_Units","Sht/Rill_Eros_Sed_Yld","Feedlots","Insitu_N_Inorg","Insitu_N_Org","Insitu_Residue","Insitu_OC","Insitu_P_Inorg","Insitu_P_Org","Insitu_Soil_Moist_Daily ","Irrigation","Pesticide_App","Pesticide_Insitu","Gully","Reach_Acc_Mass","Reach_Acc_Ratio","LS_Yld_All_Srcs","Reach_Ld_Nutr","Reserved","Reach_Ld_Sed","Reach_Ld_Wtr","Impound_Routing_A","Reserved","Reach_Routing_Pest","Reach_Routing","Reach_Routing_Wtr","Runoff_Curve_Num","Schd_Oprs","Soil_Part_Distrib","Pond_Release/Yield","Winter_Thermal","Reserved","USLE_Params","Baseflow","Insitu_Soil_Moist_Wsh d_Sum","Wetland_Effects","Pot_ET_Adjust","LS_Rnof_All_Srcs","Riparian_Buffers"]
-        out_aa_col = ["Reserved", "Reserved", "Reserved", "Reserved", "Reserved", "Reserved", "AA_Gullies(erosion)", "Reserved", "Reserved", "AA_N_Ld_Mass", "AA_N_Ld_Ratio", "AA_N_Ld_UA", "AA_N_Yld_Mass", "AA_N_Yld_Ratio", "AA_N_Yld_UA", "AA_OC_Ld_Mass", "AA_OC_Ld_Ratio", "AA_OC_Ld_UA", "AA_OC_Yld_Mass", "AA_OC_Yld_Ratio", "AA_OC_Yld_UA", "Reserved", "Reserved", "Reserved", "Reserved", "Reserved", "Reserved", "AA_P_Ld_Mass", "AA_P_Ld_Ratio", "AA_P_Ld_UA", "AA_P_Yld_Mass", "AA_P_Yld_Ratio", "AA_P_Yld_UA", "Reserved", "Reserved", "Reserved", "AA_Sed_Eros_Mass", "AA_Sed_Eros_Ratio", "AA_Sed_Eros_UA", "AA_Sed_Ld_Mass", "AA_Sed_Ld_Ratio", "AA_Sed_Ld_UA", "AA_Sed_Yld_Mass", "AA_Sed_Yld_Ratio", "AA_Sed_Yld_UA", "AA_Wtr_Ld_Mass", "AA_Wtr_Ld_Ratio", "AA_Wtr_Ld_UA", "AA_Wtr_Yld_Mass", "AA_Wtr_Yld_Ratio", "AA_Wtr_Yld_UA"]
-        out_ev_col = ["Reserved","Reserved","Reserved","Reserved","Reserved","Reserved","Reserved","Reserved","Reserved","EV_N_Ld_Mass","EV_N_Ld_Ratio","EV_N_Ld_UA","EV_N_Yld_Mass","EV_N_Yld_Ratio","EV_N_Yld_UA","EV_OC_Ld_Mass","EV_OC_Ld_Ratio","EV_OC_Ld_UA","EV_OC_Yld_Mass","EV_OC_Yld_Ratio","EV_OC_Yld_UA","Reserved","Reserved","Reserved","Reserved","Reserved","Reserved","EV_P_Ld_Mass","EV_P_Ld_Ratio","EV_P_Ld_UA","EV_P_Yld_Mass","EV_P_Yld_Ratio","EV_P_Yld_UA","Reserved","Reserved","Reserved","EV_Sed_Eros_Mass","EV_Sed_Eros_Ratio","EV_Sed_Eros_UA","EV_Sed_Ld_Mass","EV_Sed_Ld_Ratio","EV_Sed_Ld_UA","EV_Sed_Yld_Mass","EV_Sed_Yld_Ratio","EV_Sed_Yld_UA","EV_Wtr_Ld_Mass","EV_Wtr_Ld_Ratio","EV_Wtr_Ld_UA","EV_Wtr_Yld_Mass","EV_Wtr_Yld_Ratio","EV_Wtr_Yld_UA","EV_LS_Rnof_All_Srcs","EV_LS_Yld_All_Srcs","EV_Gullies_Erosion"]
-        out_tbl_col =  ["CCHE1D", "CONCEPTS_XML", "Gaging_Station_Hyd", "REMM", "Gaging_Station_Evt"]
-        out_minmax_col = ["Min_Evt_Date","Max_Evt_Date","Max_Number_Evts","Min_Rnof_Evt","Min_Rnof_Cell","Min_Rnof_Outlet","Min_Subarea_ID","Max_Subarea_ID","Subarea_Units_Positn","Max_Vrfy_File_Access","Max_Vrfy_File_Bytes","Input_Units_Code"]
-        dic_bc_simulation = {self.inputs.s19:annaid_col,self.inputs.s20:global_error_col,self.inputs.s21:global_ids_col,self.inputs.s22:pesticide_initial_col,self.inputs.s23:pl_calibration_col,self.inputs.s24:rcn_col,self.inputs.s25:sim_col,self.inputs.s26:soil_initial_col,self.inputs.s27:rusle2_col,self.inputs.s28:out_global_col,self.inputs.s29:out_csv_col,self.inputs.s30:out_dpp_col,self.inputs.s31:out_inver_col,self.inputs.s32:out_sim_col,self.inputs.s33:out_aa_col,self.inputs.s34:out_ev_col,self.inputs.s35:out_tbl_col,self.inputs.s36:out_minmax_col}
+        #Hacer que cuando se cree un archivo nuevo aparezca con las columnas ya puestas (columnas de cada input en procesamiento_inputs.py)
         #Dictionary csv button - column names
-        self.dic_boton_columnas = {**dic_bc_watershed,**dic_bc_general,**dic_bc_climate,**dic_bc_simulation}
+        self.dic_boton_columnas = {widget_input(e.abrir): e.columnas for e in ENTRADAS_PROCESAMIENTO}
         #Dictionary table - column names
-        self.table_buttons = [self.inputs.wt1 ,  self.inputs.wt2 ,  self.inputs.wt3 ,  self.inputs.wt4 ,  self.inputs.wt5 ,  self.inputs.wt6 ,  self.inputs.wt7 ,  self.inputs.wt8 ,  self.inputs.wt9 ,  self.inputs.wt10 ,  self.inputs.wt11 ,  self.inputs.wt12 ,  self.inputs.wt13 ,  self.inputs.wt14 ,  self.inputs.wt15 ,  self.inputs.wt16 ,  self.inputs.wt17 ,  self.inputs.wt18 ,  self.inputs.wt19 ,  self.inputs.wt20 ,  self.inputs.wt21 , self.inputs.gt1 ,  self.inputs.gt2 ,  self.inputs.gt3 ,  self.inputs.gt4 ,  self.inputs.gt5 ,  self.inputs.gt6 ,  self.inputs.gt7 ,  self.inputs.gt8 ,  self.inputs.gt9 ,  self.inputs.gt10 ,  self.inputs.gt11 ,  self.inputs.gt12 ,  self.inputs.gt13 ,  self.inputs.gt14 ,  self.inputs.gt15 ,  self.inputs.gt16 ,  self.inputs.gt17 ,  self.inputs.gt18 ,  self.inputs.gt19 ,  self.inputs.gt20 ,  self.inputs.gt21 ,  self.inputs.gt22 ,  self.inputs.gt23 , self.inputs.ct1 ,  self.inputs.ct2 ,  self.inputs.ct3 ,  self.inputs.ct4 ,  self.inputs.ct5 , self.inputs.st1 ,  self.inputs.st2 ,  self.inputs.st3 ,  self.inputs.st4 ,  self.inputs.st5 ,  self.inputs.st6 ,  self.inputs.st7 ,  self.inputs.st8 ,  self.inputs.st9 ,  self.inputs.st10 ,  self.inputs.st11 ,  self.inputs.st12 ,  self.inputs.st13 ,  self.inputs.st14 ,  self.inputs.st15 ,  self.inputs.st16 ,  self.inputs.st17 ,  self.inputs.st18 ]
+        self.table_buttons = [widget_input(e.tabla) for e in ENTRADAS_PROCESAMIENTO]
         self.dic_table_button = {}
         for k,i in enumerate(self.dic_boton_columnas.values()):
             self.dic_table_button[self.table_buttons[k]] = i
@@ -1489,12 +2111,32 @@ class qannagnps():
         self.update_saved_projects(update_scenario = False)
         
         #Diccionario que relaciona cada linea de texto con la carpeta
-        self.dic_folder = {self.inputs.l_2:self.inputs.l_1,self.inputs.l_3:self.inputs.l_1,self.inputs.l_4:self.inputs.l_1,self.inputs.l_5:self.inputs.l_1,self.inputs.l_6:self.inputs.l_1,self.inputs.l_7:self.inputs.l_1,self.inputs.l_8:self.inputs.l_1,self.inputs.l_9:self.inputs.l_1,self.inputs.l_10:self.inputs.l_1,self.inputs.l_11:self.inputs.l_1,self.inputs.l_12:self.inputs.l_1,self.inputs.l_13:self.inputs.l_1,self.inputs.l_14:self.inputs.l_1,self.inputs.l_15:self.inputs.l_1,self.inputs.l_16:self.inputs.l_1,self.inputs.l_17:self.inputs.l_1,self.inputs.l_18:self.inputs.l_1,self.inputs.l_19:self.inputs.l_1,self.inputs.l_20:self.inputs.l_1,self.inputs.l_21:self.inputs.l_1,self.inputs.l_22:self.inputs.l_1,self.inputs.l_24:self.inputs.l_23,self.inputs.l_25:self.inputs.l_23,self.inputs.l_26:self.inputs.l_23,self.inputs.l_27:self.inputs.l_23,self.inputs.l_28:self.inputs.l_23,self.inputs.l_29:self.inputs.l_23,self.inputs.l_30:self.inputs.l_23,self.inputs.l_31:self.inputs.l_23,self.inputs.l_32:self.inputs.l_23,self.inputs.l_33:self.inputs.l_23,self.inputs.l_34:self.inputs.l_23,self.inputs.l_35:self.inputs.l_23,self.inputs.l_36:self.inputs.l_23,self.inputs.l_37:self.inputs.l_23,self.inputs.l_38:self.inputs.l_23,self.inputs.l_39:self.inputs.l_23,self.inputs.l_40:self.inputs.l_23,self.inputs.l_41:self.inputs.l_23,self.inputs.l_42:self.inputs.l_23,self.inputs.l_43:self.inputs.l_23,self.inputs.l_44:self.inputs.l_23,self.inputs.l_45:self.inputs.l_23,self.inputs.l_46:self.inputs.l_23,self.inputs.l_48:self.inputs.l_47,self.inputs.l_49:self.inputs.l_47,self.inputs.l_50:self.inputs.l_47,self.inputs.l_51:self.inputs.l_47,self.inputs.l_52:self.inputs.l_47,self.inputs.l_54:self.inputs.l_53,self.inputs.l_55:self.inputs.l_53,self.inputs.l_56:self.inputs.l_53,self.inputs.l_57:self.inputs.l_53,self.inputs.l_58:self.inputs.l_53,self.inputs.l_59:self.inputs.l_53,self.inputs.l_60:self.inputs.l_53,self.inputs.l_61:self.inputs.l_53,self.inputs.l_62:self.inputs.l_53,self.inputs.l_63:self.inputs.l_53,self.inputs.l_64:self.inputs.l_53,self.inputs.l_65:self.inputs.l_53,self.inputs.l_66:self.inputs.l_53,self.inputs.l_67:self.inputs.l_53,self.inputs.l_68:self.inputs.l_53,self.inputs.l_69:self.inputs.l_53,self.inputs.l_70:self.inputs.l_53,self.inputs.l_71:self.inputs.l_53}
+        self.dic_folder = {widget_input(e.linea): widget_input(CARPETAS_SECCION[e.carpeta]) for e in ENTRADAS_PROCESAMIENTO}
+
+        #Ficheros de Processing de cada proyecto: se guardan solos un momento después de cada cambio y se vuelven a poner
+        #al abrir el proyecto (un momento después del último cambio de working directory o nombre, para no hacerlo con
+        #cada letra que se escribe). Ver guardar_ficheros_procesamiento / restaurar_ficheros_procesamiento
+        self.temporizador_guardar_ficheros = QTimer(self.dlg)
+        self.temporizador_guardar_ficheros.setSingleShot(True)
+        self.temporizador_guardar_ficheros.setInterval(400)
+        self.temporizador_guardar_ficheros.timeout.connect(self.guardar_ficheros_procesamiento)
+        self.temporizador_restaurar_ficheros = QTimer(self.dlg)
+        self.temporizador_restaurar_ficheros.setSingleShot(True)
+        self.temporizador_restaurar_ficheros.setInterval(400)
+        self.temporizador_restaurar_ficheros.timeout.connect(self.restaurar_ficheros_procesamiento)
+        campos_proc, casillas_proc = self.campos_ficheros_procesamiento()
+        for campo in campos_proc.values():
+            campo.textChanged.connect(lambda *_: self.temporizador_guardar_ficheros.start())
+        for casilla in casillas_proc.values():
+            casilla.toggled.connect(lambda *_: self.temporizador_guardar_ficheros.start())
         
         #Poner que los inputs que genera topagnps los crea topagnps y que no es necesario decirle la ubicación
         lista = [self.inputs.checkBox,self.inputs.checkBox_2,self.inputs.checkBox_3,self.inputs.checkBox_4,self.inputs.checkBox_5]
         for i in lista:
             i.stateChanged.connect(lambda _,b=i: self.topagnps_provided(b))
+
+        #Tarjetas de la pestaña Processing (vistas de los campos del diálogo de inputs, ver configurar_tarjetas_procesamiento)
+        self.configurar_tarjetas_procesamiento()
         
         #Abrir la documentación de los inptus de AnnAGNPS
         self.inputs.pb_doc.clicked.connect(self.documentation.show)
@@ -1529,7 +2171,7 @@ class qannagnps():
         self.dlg_figure_settings.accept.clicked.connect(self.save_figures)
         self.dlg_figure_settings.accept.clicked.connect(self.dlg_figure_settings.close)
 
-        #Ejecutar si se da a OK
+        #Ejecutar si se da a Execute
         self.dlg.pushButton_6.clicked.connect(self.ejecuciones)
         self.dlg.pushButton_4.clicked.connect(self.ejecuciones)
         
@@ -1560,7 +2202,10 @@ class qannagnps():
         self.output.lineEdit.textChanged.connect(self.output_exist)
         
         #Poner las celdas y las fechas para los filtros
-        self.output.filter_run.clicked.connect(self.identify_cells_dates)
+        #Las celdas y fechas se rellenan solas al elegir la carpeta (rellenar_filtros_output); el botón las vuelve
+        #a poner como al principio (todas las celdas y toda la simulación)
+        self.output.filter_run.clicked.connect(lambda _=False: self.rellenar_filtros_output(forzar=True))
+        self.output.filter_run.setToolTip("Reset the cells and dates to all those of the outputs file")
         
         #Añadir "All cells" a los comboboxes de los outputs
         self.output.run_cell.addItems(["All cells"])
@@ -1658,7 +2303,7 @@ class qannagnps():
         self.dlg_calibration.Simulation.clicked.connect(lambda _,b = "Simulation":self.calibration_inputs(b))
         
         #Add distributions to combobox
-        self.sensitivity_dialog.distributions.addItems(["Uniform","Logaritmic uniform","Triangular","Normal","Lognormal","Normal truncated"])
+        self.sensitivity_dialog.distributions.addItems(["Uniform","Logarithmic uniform","Triangular","Normal","Lognormal","Normal truncated"])
         
         #Button to add information to the sensitivity table and calibration
         self.sensitivity_dialog.add.clicked.connect(self.add_sensitivity_table)
@@ -1699,7 +2344,7 @@ class qannagnps():
         #Identifiability analysis dialog: same parameter-selection/table/row mechanics as
         #calibration (category browsing by Spatial/Watershed/General/Climate/Simulation, reusing
         #the exact same category_inputs_dictionary, plus a search box over self.dic_name_column)
-        self.dlg_identifiability.distributions.addItems(["Uniform","Logaritmic uniform","Normal","Lognormal"])
+        self.dlg_identifiability.distributions.addItems(["Uniform","Logarithmic uniform","Normal","Lognormal"])
         self.dlg_identifiability.add.clicked.connect(self.add_identifiability_table)
         self.dlg_identifiability.delete_row.clicked.connect(self.delete_identifiability_table)
         self.dlg_identifiability.search.textChanged.connect(self.search_identifiability_input)
@@ -1781,10 +2426,2978 @@ class qannagnps():
         
         #Open AnnAGNPS output folder
         self.output.open_folder.clicked.connect(self.open_annagnps_folder)
-    
+
+        #Estilo común de todos los diálogos (al final, con todos los widgets ya creados)
+        self.aplicar_estetica_plugin()
+        #Tooltips de los botones que solo tienen icono (antes de la validación en vivo, que guarda el tooltip de cada campo)
+        self.poner_tooltips_botones()
+        #Campos que se marcan en rojo mientras se escribe si el valor no vale (después del estilo, que se guarda)
+        self.configurar_validacion_en_vivo()
+        #Unidades y rango del parámetro elegido en los campos de mínimo/máximo de los análisis
+        for dlg, campos in ((self.sensitivity_dialog, ("first", "second")), (self.dlg_calibration, ("first", "second")),
+                            (self.dlg_identifiability, ("first", "second")), (self.oat_dialog, ("minimum", "maximum"))):
+            dlg.parameter.textChanged.connect(
+                lambda _=None, d=dlg, c=campos: self.mostrar_unidades_parametro(d, [getattr(d, n) for n in c]))
+
+        #Imagen junto al título de cada sección de Preprocessing y Processing
+        self.iconos_titulos_secciones()
+        #Riparian buffers: qué hace falta para usarlos y guía para preparar los rásters
+        self.ayuda_vegetacion()
+        #Descarga automática del DEM de una zona (descarga_dem.py)
+        self.boton_descarga_dem()
+        #Descarga automática de los usos del suelo de la zona del DEM (descarga_usos.py)
+        self.boton_descarga_usos()
+        #Descarga automática de los suelos de la zona del DEM (descarga_suelos.py)
+        self.boton_descarga_suelos()
+        #Botón junto al título de cada sección: abre la visita de la pestaña en el paso de esa sección
+        self.botones_visita_secciones()
+        #Sin el panel de ayuda de la derecha de cada pestaña: una introducción corta arriba del contenido
+        self.introducciones_pestanas()
+        #Resultados desde donde se ejecuta: un botón junto a Execute en Preprocessing y en Processing (antes solo el botón
+        #Outputs de la barra de QGIS, que no se veía desde aquí)
+        self.botones_resultados()
+        #Ventana Outputs: pestaña TopAGNPS sin el panel de la derecha, con el estado de cada capa y "Add main layers"
+        self.mejorar_ventana_outputs()
+        #Visita guiada: botón "Tour" en cada pestaña y ventana (visita_guiada.py, pasos en visitas_pasos.py)
+        self.crear_botones_visita()
+        #Pestaña About en el orden en que se usa (después de crear sus botones de ejemplo y visita)
+        self.ordenar_about()
+
+        #Tooltips largos con saltos de línea en todas las ventanas del plugin (antes salían en una sola línea)
+        self.filtro_tooltips = TooltipsConSaltos()
+        for ventana in [v for v in vars(self).values() if isinstance(v, QWidget)]:
+            self.filtro_tooltips.instalar(ventana)
+
+        #Working directory: el último elegido o, la primera vez, una carpeta que exista (Documentos del usuario).
+        #Se recuerda al elegirlo con el botón o al terminar de escribirlo
+        self.dlg.project.editingFinished.connect(self.recordar_carpeta_trabajo)
+        if self.dlg.project.text().strip() == "":
+            self.dlg.project.setText(carpeta_trabajo_por_defecto())
+
+    #Ventanas con visita guiada: atributo del plugin -> (función de visitas_pasos con los pasos, nombre en el globo,
+    #elemento junto al que va el botón Tour y si va delante (True) o detrás de él). La ventana principal y la de
+    #resultados (con pestañas) lo llevan en la esquina de sus pestañas
+    VENTANAS_VISITA = {
+        "inputs": ("pasos_inputs", "AnnAGNPS inputs", "pushButton", False),
+        "sensitivity_dialog": ("pasos_sensitivity_dialog", "Sensitivity analysis", "accept", True, "icono"),
+        "oat_dialog": ("pasos_oat_dialog", "One-at-a-time analysis", "accept", True),
+        "dlg_calibration": ("pasos_calibration_dialog", "Calibration", "accept", True),
+        "dlg_identifiability": ("pasos_identifiability_dialog", "Identifiability analysis", "accept", True),
+        "dlg_calibration_inputs": ("pasos_observed", "Observed data", "browse", False),
+        "dlg_results_sensitivity": ("pasos_results_sensitivity", "Sensitivity results", "print_graph_sensitivity", True),
+        "dlg_results_oat": ("pasos_results_oat", "One-at-a-time results", "print_graph", True),
+        "dlg_results_identifiability": ("pasos_results_identifiability", "Identifiability results", "print_graph", True),
+        "dlg_calibration_results": ("pasos_calibration_results", "Calibration results", "print_graph", True),
+        "dlg_fiteval_calibration": ("pasos_fiteval", "Hypothesis testing", "print_graph", True),
+        "dlg_scenario_analysis": ("pasos_scenario_dialog", "Scenario analysis", "button_ephemeral_gully", False),
+        "dlg_ephemeral_gully_analysis": ("pasos_gully_dialog", "Ephemeral gully analysis", "button_info", False),
+    }
+
+    #Introducción de cada pestaña: (pestaña, panel de la derecha que sustituye, tarjeta o contenido de la izquierda,
+    #dónde va el texto, texto). Los paneles ocupaban casi la mitad del ancho con un párrafo largo que repetía la
+    #visita y los tooltips (y alguno ya no era correcto); el texto va ahora arriba, a todo el ancho del contenido
+    ANCHO_MAXIMO_PESTANA = 720
+    INTRODUCCIONES = (
+        ("tab_2", "frame_5", "frame_10", ("inicio", "verticalLayout_watershed"),
+         "TopAGNPS delineates the watershed from your DEM, dividing it into cells and reaches, and gives each cell its "
+         "soil type and land management. Fill the sections from top to bottom and press Execute with <i>Execute TopAGNPS</i> "
+         "ticked."),
+        ("tab_3", "frame", "frame_6", ("inicio", "verticalLayout_14"),
+         "The input files of AnnAGNPS, grouped in cards. Set the required files (*) and press Execute with <i>Execute "
+         "AnnAGNPS</i> ticked; then <i>AnnAGNPS outputs</i>, next to Execute, opens the maps and graphs."),
+        ("tab_4", "frame_7", "frame_2", ("linea", "line_8"),
+         "How much the results of a saved project change when its input parameters change: all of them at once "
+         "(Sobol or Morris, which also give the uncertainty of the outputs) or one at a time. Each analysis runs "
+         "AnnAGNPS many times, in parallel, and has its own results window."),
+        ("tab_5", "frame_12", "frame_11", ("linea", "line_10"),
+         "Finds the parameter values of a saved project that best reproduce your observed data, with a Bayesian "
+         "optimizer (NSE, KGE, RMSE or PBIAS). The identifiability analysis shows beforehand which parameters your "
+         "data can determine."),
+        ("tab_6", "frame_14", "frame_13", ("linea", "line_13"),
+         "Plots an output of several saved projects (scenarios) together, daily, monthly or annually, optionally with "
+         "observed data. It also has an ephemeral gully analysis."),
+    )
+
+    ANCHO_MAXIMO_ABOUT = 880
+
+    def ordenar_about(self):
+        """About tab in the order it is used: what the plugin is, the project (working directory, name and save) next to
+        the saved projects, then the help (Getting Started, tour, example, documentation) in a row, and the links at the
+        bottom. Before, the help was first and the project last, the help card had a truncated label and the cards had
+        different heights. Only the layout and the style change: every widget keeps its objectName"""
+        d = self.dlg
+        pagina = d.tab
+        rejilla = pagina.layout()
+        #Se sacan las piezas de la rejilla de la pestaña
+        cabecera, pie = d.verticalLayout_about_header, d.horizontalLayout_header
+        while rejilla.count():
+            elemento = rejilla.takeAt(0)
+            if elemento.layout() is not None:
+                elemento.layout().setParent(None)
+        #Qué es QAnnAGNPS, bajo el logo
+        lema = QLabel("A QGIS interface for the AnnAGNPS watershed model: delineate the watershed with TopAGNPS, run "
+                      "AnnAGNPS, look at its results, and analyse their sensitivity, calibrate them and compare scenarios.")
+        lema.setObjectName("label_about_tagline")
+        lema.setWordWrap(True)
+        lema.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        lema.setStyleSheet("color: #4a5868; font-size: 11pt; padding: 0 0 4px 0;")
+        cabecera.insertWidget(cabecera.indexOf(d.line_4), lema)
+        #Títulos de las tarjetas
+        d.label_project_card_title.setText("Current project")
+        d.label_26.setText("Saved projects")
+        d.label_doc_card_title.setText("Help and getting started")
+        #Ayuda: una frase y los cuatro botones en una fila (antes, una rejilla con una etiqueta cortada)
+        ayuda = d.gridLayout_5
+        botones_ayuda = [d.button_getting_started, self.boton_visita_completa, self.boton_ejemplo_about,
+                         d.button_technical_documentation]
+        while ayuda.count():
+            ayuda.takeAt(0)
+        for etiqueta in (d.label_doc_title, d.label_help_title):
+            etiqueta.hide()
+        explicacion = QLabel("New to QAnnAGNPS? Read the short guide, follow the tour of the plugin or fill the project "
+                             "with an example watershed ready to run.")
+        explicacion.setObjectName("label_help_intro")
+        explicacion.setWordWrap(True)
+        ayuda.addWidget(explicacion, 0, 0, 1, len(botones_ayuda))
+        d.button_technical_documentation.setText(" AnnAGNPS documentation")
+        d.button_technical_documentation.setToolTip("Open the technical documentation of AnnAGNPS (PDF)")
+        d.button_getting_started.setText(" Getting Started")
+        d.button_getting_started.setIcon(QIcon(os.path.join(self.plugin_directory, "images", "message_info.svg")))
+        for columna, boton in enumerate(botones_ayuda):
+            boton.show()
+            ayuda.addWidget(boton, 1, columna)
+            ayuda.setColumnStretch(columna, 1)
+        self.apply_flat_icon_style(botones_ayuda + [d.pg_github, d.article])
+        #Borrar un proyecto guardado: en claro con borde rojo (antes rojo macizo, tan llamativo como Load)
+        d.pb_delete_project.setStyleSheet(
+            "QPushButton { background-color: #ffffff; color: #b03a2e; border: 1px solid #e3b5b0; border-radius: 6px; "
+            "padding: 6px 14px; } QPushButton:hover { background-color: #fdf2f1; }")
+        #Proyecto actual y proyectos guardados lado a lado, con la misma altura
+        fila_proyectos = QHBoxLayout()
+        fila_proyectos.setSpacing(12)
+        fila_proyectos.addWidget(d.frame_project_card, 3)
+        fila_proyectos.addWidget(d.frame_9, 2)
+        contenido = QVBoxLayout()
+        contenido.setSpacing(12)
+        contenido.addLayout(cabecera)
+        contenido.addLayout(fila_proyectos)
+        contenido.addWidget(d.frame_3)
+        #Las tarjetas tenían un ancho máximo en el .ui (la de ayuda no llegaba a la mitad y cortaba sus botones)
+        #Las dos de proyectos con la altura de la fila (iguales); la de ayuda, solo la de su contenido
+        for tarjeta, vertical in ((d.frame_3, QSizePolicy.Policy.Maximum), (d.frame_9, QSizePolicy.Policy.Preferred),
+                                  (d.frame_project_card, QSizePolicy.Policy.Preferred)):
+            tarjeta.setMinimumWidth(0)
+            tarjeta.setMaximumWidth(16777215)
+            tarjeta.setSizePolicy(QSizePolicy.Policy.Expanding, vertical)
+        #Filas que quedaban de la rejilla antigua de la ayuda (dejaban hueco debajo de los botones)
+        for fila in range(ayuda.rowCount()):
+            ayuda.setRowStretch(fila, 0)
+            ayuda.setRowMinimumHeight(fila, 0)
+        if d.frame_3.layout() is not None:
+            for i in range(d.frame_3.layout().count()):
+                if d.frame_3.layout().itemAt(i).spacerItem() is not None:
+                    d.frame_3.layout().itemAt(i).spacerItem().changeSize(0, 0)
+        contenido.addStretch(1)
+        contenido.addLayout(pie)
+        #Ancho cómodo y centrado
+        centro = QHBoxLayout()
+        centro.addStretch(1)
+        marco = QWidget()
+        marco.setObjectName("widget_about_content")
+        marco.setMaximumWidth(self.ANCHO_MAXIMO_ABOUT)
+        marco.setLayout(contenido)
+        contenido.setContentsMargins(0, 0, 0, 0)
+        centro.addWidget(marco, 20)
+        centro.addStretch(1)
+        rejilla.addLayout(centro, 0, 0)
+
+    def mejorar_ventana_outputs(self):
+        """Outputs window: a size where the folder paths can be read; in the TopAGNPS tab, the help panel on the right
+        replaced by a short introduction, row names without "vectorial", an "Add main layers" button and each layer
+        button enabled only when its file is in the chosen folder (its tooltip says which file it needs)"""
+        o = self.output
+        o.resize(max(o.width(), 980), max(o.height(), 860))
+        o.frame_2.setVisible(False)
+        self.organizar_salidas_annagnps()
+        self.organizar_salidas_topagnps()
+        #Más ancha que las pestañas del diálogo principal: así la descripción de cada capa cabe en una línea
+        o.frame.setMaximumWidth(860)
+        rejilla = o.frame.parentWidget().layout()
+        if isinstance(rejilla, QtWidgets.QGridLayout) and rejilla.indexOf(o.frame) >= 0:
+            fila, columna, filas, columnas = rejilla.getItemPosition(rejilla.indexOf(o.frame))
+            rejilla.removeWidget(o.frame)
+            centro = QHBoxLayout()
+            centro.addStretch(1)
+            centro.addWidget(o.frame, 8)
+            centro.addStretch(1)
+            rejilla.addLayout(centro, fila, columna, filas, columnas)
+        o.lineEdit_2.textChanged.connect(self.actualizar_salidas_topagnps)
+        #Guía de la pestaña AnnAGNPS: título más claro
+        o.label_20.setText("Next step")
+        self.actualizar_salidas_topagnps()
+
+    #Menú de la pestaña AnnAGNPS de la ventana de resultados: (grupo, [(nombre, icono, botón de outputs.ui, qué es)]).
+    #Los botones son los de outputs.ui (misma conexión con change_color_outputs); Overview es nuevo
+    MENU_SALIDAS_ANNAGNPS = (
+        ("", (("Overview", "general.svg", None, "Average annual summary of the whole watershed (AnnAGNPS_AA.csv)"),)),
+        ("Water", (("Runoff", "water.svg", "pushButton_6", "Daily surface runoff of the cells"),)),
+        ("Sediment", (("Total sediment", "erosion.svg", "pushButton_2", "Sediment yield of every source together"),
+                      ("Sheet & rill", "erosion.svg", "pushButton_5", "Sediment yield from sheet and rill erosion"),
+                      ("Gully", "gully.svg", "pushButton_3", "Sediment yield from ephemeral gullies"),
+                      ("Pond", "water.svg", "pushButton_4", "Sediment yield from ponds"))),
+        ("Nutrients", (("Nitrogen", "nutrient.svg", "pushButton_7", "Nitrogen yield (attached and dissolved)"),
+                       ("Phosphorus", "nutrient.svg", "pushButton_10", "Phosphorus yield (attached and dissolved)"),
+                       ("Organic carbon", "nutrient.svg", "pushButton_8", "Organic carbon yield"))),
+    )
+    #Cabecera de la página de cada resultado: (título, explicación)
+    DESCRIPCION_SALIDAS_ANNAGNPS = {
+        "Runoff": ("Runoff", "Daily surface runoff of the cells (mm). For the whole watershed it is the mean of the cells "
+                   "weighted by their area; the graphs also show the water that reaches the soil (rainfall, snowfall, "
+                   "snowmelt and irrigation)."),
+        "Subtotal": ("Total sediment", "Sediment yield of each event (Mg) from every source together: sheet and rill, "
+                     "ephemeral gullies and ponds."),
+        "Sheet & Rill": ("Sheet & rill sediment", "Sediment yield of each event (Mg) from sheet and rill erosion of the "
+                         "cells."),
+        "Gully": ("Gully sediment", "Sediment yield of each event (Mg) from the ephemeral gullies."),
+        "Pond": ("Pond sediment", "Sediment yield of each event (Mg) from the ponds."),
+        "Nitrogen": ("Nitrogen", "Nitrogen yield of each event (kg), attached to the sediment and dissolved."),
+        "Phosphorus": ("Phosphorus", "Phosphorus yield of each event (kg), attached to the sediment and dissolved."),
+        "Carbon": ("Organic carbon", "Organic carbon yield of each event (kg)."),
+    }
+    #Vistas de la página de cada resultado: (botón de outputs.ui, texto, método)
+    VISTAS_SALIDAS_ANNAGNPS = (("pushButton", "Evolution", "output_evolution"), ("pushButton_16", "By month", "output_month"),
+                               ("pushButton_17", "By year", "output_year"), ("pushButton_18", "By season", "output_season"),
+                               ("pushButton_15", "Top 10 days", "output_top"))
+    #Variables del mapa de valores medios anuales: (clave de leer_resumen_aa, campo de la capa, nombre, unidades)
+    CAMPOS_MAPA_RESUMEN = (("sedimento", "sed_yield", "Sediment yield to the stream", "unidad_sed"),
+                           ("erosion", "erosion", "Erosion", "unidad_sed"),
+                           ("escorrentia", "runoff", "Runoff", "agua"),
+                           ("N", "nitrogen", "Nitrogen yield", "N"), ("P", "phosphorus", "Phosphorus yield", "P"),
+                           ("OC", "org_carbon", "Organic carbon yield", "OC"))
+
+    def organizar_salidas_annagnps(self):
+        """AnnAGNPS tab of the results window, rebuilt as a dashboard: the results folder on top; on the left a menu
+        (Overview, Water, Sediment, Nutrients); on the right the average annual summary of the watershed (Overview) or
+        the chosen result, with its filters, its key figures and its graph drawn inside the window (before, a grid of
+        buttons opened each graph in a separate window and the general data needed another button). The widgets of
+        outputs.ui are reused (same objectName and connections); the old layout is hidden"""
+        o = self.output
+        icono = lambda nombre: QIcon(os.path.join(self.plugin_directory, "images", nombre))
+        raiz = QWidget()
+        raiz.setObjectName("panel_resultados_annagnps")
+        principal = QVBoxLayout(raiz)
+        principal.setContentsMargins(12, 10, 12, 10)
+        principal.setSpacing(10)
+
+        #Carpeta de resultados (y lo que falta o el siguiente paso, debajo)
+        barra = QFrame()
+        barra.setObjectName("tarjeta_carpeta_salidas")
+        fila = QHBoxLayout(barra)
+        fila.setContentsMargins(12, 8, 12, 8)
+        fila.setSpacing(8)
+        etiqueta = QLabel("Results folder")
+        etiqueta.setStyleSheet("font-weight: bold;")
+        o.lineEdit.setPlaceholderText("Processing_outputs folder of the project")
+        o.open_folder.setToolTip("Open the folder in the file explorer")
+        o.file_ex.setToolTip("Green: the folder has the files of the chosen result")
+        for w in (etiqueta, o.lineEdit, o.pushButton_12, o.file_ex, o.open_folder):
+            fila.addWidget(w, 1 if w is o.lineEdit else 0)
+        principal.addWidget(barra)
+        o.label_9.setWordWrap(True)
+        o.label_9.setStyleSheet("color: #55606b; padding: 0 4px;")
+        o.label_20.hide()
+
+        cuerpo = QHBoxLayout()
+        cuerpo.setSpacing(12)
+        principal.addLayout(cuerpo, 1)
+
+        #Menú lateral
+        menu = QFrame()
+        menu.setObjectName("menu_resultados_annagnps")
+        menu.setFixedWidth(200)
+        menu.setStyleSheet("""
+            QFrame#menu_resultados_annagnps { background-color: #ffffff; border: 1px solid #d8dee4; border-radius: 10px; }
+            QLabel[grupoMenu="true"] { color: #8a96a3; font-size: 8pt; font-weight: bold; padding: 8px 6px 2px 6px; }
+            QPushButton { background-color: transparent; color: #2c3e50; border: none; border-radius: 7px;
+                          padding: 7px 10px; text-align: left; }
+            QPushButton:hover { background-color: #eef3f9; }
+            QPushButton[navActivo="true"] { background-color: #3f6ea5; color: #ffffff; font-weight: bold; }
+            QPushButton:disabled { color: #a0aab4; background-color: transparent; }
+        """)
+        lista = QVBoxLayout(menu)
+        lista.setContentsMargins(8, 8, 8, 8)
+        lista.setSpacing(2)
+        self.botones_menu_salidas = {}
+        for grupo, entradas in self.MENU_SALIDAS_ANNAGNPS:
+            if grupo:
+                titulo = QLabel(grupo.upper())
+                titulo.setProperty("grupoMenu", True)
+                lista.addWidget(titulo)
+            for nombre, imagen, objeto, ayuda in entradas:
+                if objeto is None:
+                    boton = QtWidgets.QPushButton()
+                    boton.setObjectName("boton_resumen_salidas")
+                    boton.clicked.connect(lambda _=False: self.mostrar_resumen_salidas())
+                    self.boton_resumen_salidas = boton
+                else:
+                    boton = getattr(o, objeto)
+                    boton.clicked.connect(lambda _=False: self.mostrar_detalle_salida())
+                boton.setText("  " + nombre.replace("&", "&&"))
+                boton.setIcon(icono(imagen))
+                boton.setIconSize(QSize(18, 18))
+                boton.setToolTip(ayuda)
+                boton.setCursor(Qt.CursorShape.PointingHandCursor)
+                boton.setMinimumHeight(34)
+                boton.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                lista.addWidget(boton)
+                self.botones_menu_salidas[objeto] = boton
+        lista.addStretch(1)
+        #Logos al pie del menú (debajo de la ventana quitaban altura a los gráficos)
+        logos = QHBoxLayout()
+        logos.setSpacing(6)
+        for etiqueta_logo in (o.upna_label, o.usda_label):
+            etiqueta_logo.setMinimumSize(0, 0)
+            etiqueta_logo.setCursor(Qt.CursorShape.PointingHandCursor)
+            etiqueta_logo.setScaledContents(False)
+            logos.addWidget(etiqueta_logo)
+        logos.addStretch(1)
+        lista.addLayout(logos)
+        cuerpo.addWidget(menu)
+
+        #Páginas: resumen y resultado elegido
+        self.paginas_salidas = QtWidgets.QStackedWidget()
+        self.paginas_salidas.addWidget(self.crear_pagina_resumen_salidas())
+        self.paginas_salidas.addWidget(self.crear_pagina_detalle_salida())
+        cuerpo.addWidget(self.paginas_salidas, 1)
+        #Partes que señala la visita guiada (visitas_pasos.pasos_output las busca como atributos de la ventana)
+        o.menu_resultados = menu
+        o.tarjeta_carpeta_salidas = barra
+
+        #El diseño antiguo se oculta (sus campos de datos generales siguen existiendo: general_output los rellena)
+        rejilla = o.frame_7.parentWidget().layout()
+        rejilla.removeWidget(o.frame_7)
+        o.frame_7.hide()
+        rejilla.addWidget(raiz, 0, 0)
+        rejilla.setContentsMargins(0, 0, 0, 0)
+        for tarjeta in (barra,):
+            self.apply_card_shadow(tarjeta)
+        #Ventana más grande y que se pueda maximizar: los gráficos van dentro
+        o.setWindowFlags(o.windowFlags() | Qt.WindowType.WindowMaximizeButtonHint | Qt.WindowType.WindowMinimizeButtonHint)
+        o.setSizeGripEnabled(True)
+        pantalla = QApplication.primaryScreen().availableGeometry()
+        o.resize(min(1240, int(pantalla.width() * 0.92)), min(860, int(pantalla.height() * 0.92)))
+        o.lineEdit.textChanged.connect(lambda _=None: self.actualizar_pagina_salidas())
+        self.mostrar_resumen_salidas()
+
+    def tarjeta_salidas(self, nombre, titulo=None, margen=14):
+        #Tarjeta blanca de la pestaña AnnAGNPS (con título opcional); devuelve (tarjeta, su layout vertical)
+        tarjeta = QFrame()
+        tarjeta.setObjectName(nombre)
+        tarjeta.setStyleSheet(f"QFrame#{nombre} {{ background-color: #ffffff; border: 1px solid #d8dee4; border-radius: 10px; }}")
+        caja = QVBoxLayout(tarjeta)
+        caja.setContentsMargins(margen, 10, margen, 12)
+        caja.setSpacing(8)
+        if titulo:
+            etiqueta = QLabel(titulo)
+            etiqueta.setStyleSheet("font-size: 11pt; font-weight: bold; color: #2c3e50;")
+            caja.addWidget(etiqueta)
+        self.apply_card_shadow(tarjeta)
+        return tarjeta, caja
+
+    def cifra_salidas(self, titulo, al_pulsar=None):
+        """Cifra destacada (KPI): título pequeño, valor grande y una línea de detalle. Devuelve la tarjeta, con sus
+        etiquetas en .valor y .detalle; al_pulsar (opcional) se llama al hacer clic en ella"""
+        nombre = "cifra_" + re.sub(r"\W", "_", titulo.lower())
+        tarjeta = QFrame()
+        tarjeta.setObjectName(nombre)
+        tarjeta.setStyleSheet(f"QFrame#{nombre} {{ background-color: #ffffff; border: 1px solid #d8dee4; border-radius: 10px; }}"
+                              + (f"QFrame#{nombre}:hover {{ border-color: #3f6ea5; }}" if al_pulsar else ""))
+        tarjeta.setMinimumHeight(92)
+        caja = QVBoxLayout(tarjeta)
+        caja.setContentsMargins(14, 10, 14, 10)
+        caja.setSpacing(2)
+        cabecera = QLabel(titulo.upper())
+        cabecera.setStyleSheet("color: #8a96a3; font-size: 8pt; font-weight: bold;")
+        tarjeta.valor = QLabel("–")
+        tarjeta.valor.setStyleSheet("color: #2c3e50; font-size: 17pt; font-weight: bold;")
+        tarjeta.detalle = QLabel("")
+        tarjeta.detalle.setStyleSheet("color: #6b7785; font-size: 8pt;")
+        tarjeta.detalle.setWordWrap(True)
+        for w in (cabecera, tarjeta.valor, tarjeta.detalle):
+            #Sin ancho mínimo por el texto: en ventanas estrechas las cifras se ajustan en vez de salirse de la página
+            w.setMinimumWidth(1)
+            w.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            caja.addWidget(w)
+        caja.addStretch(1)
+        if al_pulsar is not None:
+            tarjeta.setCursor(Qt.CursorShape.PointingHandCursor)
+            tarjeta.setToolTip("Click to see the details of this result")
+            tarjeta.mousePressEvent = lambda evento, f=al_pulsar: f()
+        self.apply_card_shadow(tarjeta)
+        return tarjeta
+
+    def crear_pagina_resumen_salidas(self):
+        #Página Overview: cifras medias anuales de la cuenca, de dónde viene el sedimento y las celdas críticas
+        o = self.output
+        area = QtWidgets.QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        pagina = QWidget()
+        area.setWidget(pagina)
+        v = QVBoxLayout(pagina)
+        v.setContentsMargins(0, 0, 4, 0)
+        v.setSpacing(12)
+        cabecera = QHBoxLayout()
+        textos = QVBoxLayout()
+        titulo = QLabel("Watershed overview")
+        titulo.setStyleSheet("font-size: 16pt; font-weight: bold; color: #2c3e50;")
+        self.subtitulo_resumen_salidas = QLabel("")
+        self.subtitulo_resumen_salidas.setStyleSheet("color: #6b7785;")
+        self.subtitulo_resumen_salidas.setWordWrap(True)
+        textos.addWidget(titulo)
+        textos.addWidget(self.subtitulo_resumen_salidas)
+        cabecera.addLayout(textos, 1)
+        self.boton_mapa_resumen = QtWidgets.QPushButton(QIcon(os.path.join(self.plugin_directory, "images", "spatial_graph.svg")),
+                                                        " Map of the cells")
+        self.boton_mapa_resumen.setToolTip("Adds to the QGIS map a layer of the cells with their average annual runoff, "
+                                           "erosion, sediment and nutrients, coloured by the variable chosen on the left")
+        self.boton_mapa_resumen.clicked.connect(lambda _=False: self.mapa_resumen_salidas())
+        self.combo_mapa_resumen = QComboBox()
+        self.combo_mapa_resumen.addItems([nombre for _, _, nombre, _ in self.CAMPOS_MAPA_RESUMEN])
+        self.combo_mapa_resumen.setToolTip("Variable that colours the cells on the map")
+        self.boton_fichero_resumen = QtWidgets.QPushButton(QIcon(os.path.join(self.plugin_directory, "images", "table.svg")), " AnnAGNPS_AA.csv")
+        self.boton_fichero_resumen.setToolTip("Open the average annual results file of AnnAGNPS")
+        self.boton_fichero_resumen.setProperty("flatIcon", True)
+        self.boton_fichero_resumen.clicked.connect(lambda _=False: self.abrir_fichero_salidas("AnnAGNPS_AA.csv"))
+        v.addLayout(cabecera)
+        #Acciones debajo del título (a su lado dejaban el subtítulo muy estrecho)
+        acciones = QHBoxLayout()
+        acciones.setSpacing(8)
+        etiqueta_mapa = QLabel("Colour the cells by")
+        etiqueta_mapa.setStyleSheet("color: #6b7785;")
+        for w in (etiqueta_mapa, self.combo_mapa_resumen, self.boton_mapa_resumen):
+            acciones.addWidget(w)
+        acciones.addStretch(1)
+        acciones.addWidget(self.boton_fichero_resumen)
+        v.addLayout(acciones)
+
+        #Mensaje cuando no hay resultados
+        self.vacio_resumen_salidas = QLabel()
+        self.vacio_resumen_salidas.setWordWrap(True)
+        self.vacio_resumen_salidas.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.vacio_resumen_salidas.setStyleSheet("color: #6b7785; font-size: 11pt; padding: 40px; background-color: #ffffff; "
+                                                 "border: 1px dashed #c3ccd4; border-radius: 10px;")
+        v.addWidget(self.vacio_resumen_salidas)
+
+        self.contenido_resumen_salidas = QWidget()
+        c = QVBoxLayout(self.contenido_resumen_salidas)
+        c.setContentsMargins(0, 0, 0, 0)
+        c.setSpacing(12)
+        ir = lambda objeto: (lambda: getattr(o, objeto).click())
+        self.cifras_resumen = {
+            "precipitacion": self.cifra_salidas("Precipitation"),
+            "escorrentia": self.cifra_salidas("Runoff at the outlet", ir("pushButton_6")),
+            "erosion": self.cifra_salidas("Erosion", ir("pushButton_2")),
+            "sedimento": self.cifra_salidas("Sediment at the outlet", ir("pushButton_2")),
+            "N": self.cifra_salidas("Nitrogen at the outlet", ir("pushButton_7")),
+            "P": self.cifra_salidas("Phosphorus at the outlet", ir("pushButton_10")),
+            "OC": self.cifra_salidas("Organic carbon at the outlet", ir("pushButton_8")),
+            "eventos": self.cifra_salidas("Runoff events"),
+        }
+        rejilla = QtWidgets.QGridLayout()
+        rejilla.setSpacing(12)
+        for n, tarjeta in enumerate(self.cifras_resumen.values()):
+            rejilla.addWidget(tarjeta, n // 4, n % 4)
+        c.addLayout(rejilla)
+        graficos = QHBoxLayout()
+        graficos.setSpacing(12)
+        self.lienzos_resumen = {}
+        for clave, titulo_g, ayuda in (("origen", "Where the sediment comes from",
+                                        "Average annual sediment yield to the stream of each source"),
+                                       ("criticas", "Critical cells",
+                                        "The ten cells with the highest sediment yield to the stream per hectare: where "
+                                        "conservation measures are most effective")):
+            tarjeta, caja = self.tarjeta_salidas(f"tarjeta_resumen_{clave}", titulo_g)
+            nota = QLabel(ayuda)
+            nota.setWordWrap(True)
+            nota.setStyleSheet("color: #6b7785; font-size: 8pt;")
+            caja.addWidget(nota)
+            lienzo = FigureCanvas(plt.Figure(figsize=(5, 3.2)))
+            lienzo.setMinimumHeight(250)
+            caja.addWidget(lienzo, 1)
+            self.lienzos_resumen[clave] = lienzo
+            graficos.addWidget(tarjeta, 1)
+        c.addLayout(graficos)
+        v.addWidget(self.contenido_resumen_salidas)
+        v.addStretch(1)
+        return area
+
+    def crear_pagina_detalle_salida(self):
+        #Página de un resultado: cabecera, filtros, cifras (total, media anual, años máximo y mínimo) y gráfico
+        o = self.output
+        pagina = QWidget()
+        v = QVBoxLayout(pagina)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(10)
+        cabecera = QHBoxLayout()
+        textos = QVBoxLayout()
+        textos.setSpacing(2)
+        self.titulo_detalle_salida = QLabel()
+        self.titulo_detalle_salida.setStyleSheet("font-size: 16pt; font-weight: bold; color: #2c3e50;")
+        self.texto_detalle_salida = QLabel()
+        self.texto_detalle_salida.setWordWrap(True)
+        self.texto_detalle_salida.setStyleSheet("color: #6b7785;")
+        textos.addWidget(self.titulo_detalle_salida)
+        textos.addWidget(self.texto_detalle_salida)
+        cabecera.addLayout(textos, 1)
+        o.spatial_run.setText(" Show on map")
+        o.spatial_run.setIcon(QIcon(os.path.join(self.plugin_directory, "images", "spatial_graph.svg")))
+        o.spatial_run.setToolTip("Adds to the QGIS map a layer of the cells with this result for the chosen period: total, "
+                                 "by month, by year and by season")
+        o.spatial_run.setProperty("flatIcon", False)
+        cabecera.addWidget(o.spatial_run, 0, Qt.AlignmentFlag.AlignTop)
+        v.addLayout(cabecera)
+
+        #Filtros
+        filtros, caja = self.tarjeta_salidas("tarjeta_filtros_salida", margen=12)
+        caja.setContentsMargins(12, 8, 12, 8)
+        fila = QHBoxLayout()
+        fila.setSpacing(8)
+        o.run_cell.setMinimumWidth(130)
+        o.run_cell.setToolTip("All cells (the whole watershed) or one cell")
+        #Fechas con calendario. Los campos de texto de siempre (lineEdit_4/5, dd/mm/aaaa) siguen guardando las fechas
+        #(los leen todos los gráficos), ocultos; cada calendario se copia en su campo y al revés
+        self.fechas_salida = []
+        self.temporizador_fechas_salida = QTimer(o)
+        self.temporizador_fechas_salida.setSingleShot(True)
+        self.temporizador_fechas_salida.setInterval(700)
+        self.temporizador_fechas_salida.timeout.connect(lambda: self.refrescar_detalle_salida(solo_si_cambia=True))
+        for campo, ayuda in ((o.lineEdit_4, "First day of the period"), (o.lineEdit_5, "Last day of the period")):
+            calendario = QtWidgets.QDateEdit()
+            calendario.setObjectName("fecha_inicio_salida" if campo is o.lineEdit_4 else "fecha_fin_salida")
+            calendario.setCalendarPopup(True)
+            #En inglés como el resto de la ventana (si no, sale en el idioma de Windows), con la semana desde el lunes
+            calendario.setLocale(QLocale(QLocale.Language.English, QLocale.Country.UnitedKingdom))
+            calendario.setDisplayFormat("dd/MM/yyyy")
+            calendario.setMinimumWidth(120)
+            calendario.setToolTip(ayuda + ": click on the arrow to choose it in a calendar, or type it")
+            calendario.calendarWidget().setGridVisible(False)
+            calendario.calendarWidget().setVerticalHeaderFormat(QtWidgets.QCalendarWidget.VerticalHeaderFormat.NoVerticalHeader)
+            calendario.dateChanged.connect(lambda fecha, c=campo: self.fecha_salida_elegida(c, fecha))
+            campo.textChanged.connect(lambda texto, cal=calendario: self.copiar_fecha_a_calendario(texto, cal))
+            campo.hide()
+            self.fechas_salida.append(calendario)
+        o.fecha_inicio_salida, o.fecha_fin_salida = self.fechas_salida
+        o.run_cell.activated.connect(lambda _=None: self.refrescar_detalle_salida())
+        o.filter_run.setText(" Whole period")
+        o.filter_run.setIcon(QIcon(os.path.join(self.plugin_directory, "images", "refresh.svg")))
+        o.filter_run.setProperty("flatIcon", True)
+        o.filter_run.clicked.connect(lambda _=False: self.refrescar_detalle_salida())
+        imagen = QLabel()
+        imagen.setPixmap(QIcon(os.path.join(self.plugin_directory, "images", "filter.svg")).pixmap(16, 16))
+        for w in (imagen, QLabel("Cell"), o.run_cell, QLabel("  From"), self.fechas_salida[0], QLabel("To"),
+                  self.fechas_salida[1], o.filter_run):
+            fila.addWidget(w)
+        fila.addStretch(1)
+        caja.addLayout(fila)
+        v.addWidget(filtros)
+
+        #Cifras
+        cifras = QHBoxLayout()
+        cifras.setSpacing(12)
+        self.cifras_detalle = {"total": self.cifra_salidas("Total of the period"),
+                               "media": self.cifra_salidas("Average per year"),
+                               "max": self.cifra_salidas("Highest year"),
+                               "min": self.cifra_salidas("Lowest year")}
+        for tarjeta in self.cifras_detalle.values():
+            tarjeta.setMinimumHeight(84)
+            cifras.addWidget(tarjeta, 1)
+        v.addLayout(cifras)
+
+        #Gráfico
+        grafico, caja = self.tarjeta_salidas("tarjeta_grafico_salida", margen=12)
+        barra = QHBoxLayout()
+        barra.setSpacing(4)
+        segmentos = QFrame()
+        segmentos.setObjectName("vistas_salida")
+        segmentos.setStyleSheet("""
+            QFrame#vistas_salida { background-color: #eef1f4; border-radius: 8px; }
+            QPushButton { background-color: transparent; color: #4a5868; border: none; border-radius: 6px; padding: 5px 12px; }
+            QPushButton:hover { background-color: #e1e7ee; }
+            QPushButton[vistaActiva="true"] { background-color: #ffffff; color: #3f6ea5; font-weight: bold; }
+            QPushButton:disabled { color: #a0aab4; background-color: transparent; }
+        """)
+        fila_seg = QHBoxLayout(segmentos)
+        fila_seg.setContentsMargins(3, 3, 3, 3)
+        fila_seg.setSpacing(2)
+        self.botones_vista_salida = {}
+        for objeto, texto, metodo in self.VISTAS_SALIDAS_ANNAGNPS:
+            boton = getattr(o, objeto)
+            boton.setText(texto)
+            boton.setIcon(QIcon())
+            boton.setProperty("flatIcon", False)
+            boton.setCursor(Qt.CursorShape.PointingHandCursor)
+            #Su conexión de siempre (output_*) dibujaba el gráfico sin avisar; ahora se dibuja tras enseñar "Drawing"
+            try:
+                boton.clicked.disconnect(getattr(self, metodo))
+            except (TypeError, RuntimeError):
+                pass
+            boton.pressed.connect(lambda m=metodo: self.marcar_vista_salida(m))
+            boton.clicked.connect(lambda _=False, m=metodo: self.cambiar_vista_salida(m))
+            fila_seg.addWidget(boton)
+            self.botones_vista_salida[metodo] = boton
+        barra.addWidget(segmentos)
+        barra.addStretch(1)
+        self.boton_ventana_grafico = QtWidgets.QPushButton(" Open in window")
+        self.boton_ventana_grafico.setToolTip("Open this graph in its own window, to make it bigger or compare it with others")
+        self.boton_ventana_grafico.clicked.connect(lambda _=False: self.grafico_salida_en_ventana_aparte())
+        self.boton_guardar_grafico = QtWidgets.QPushButton(QIcon(os.path.join(self.plugin_directory, "images", "save.svg")), " Save image")
+        self.boton_guardar_grafico.setToolTip("Save the graph as an image (PNG, JPG or PDF), choosing its resolution")
+        self.boton_guardar_grafico.clicked.connect(lambda _=False: self.guardar_grafico_salida())
+        for boton in (self.boton_ventana_grafico, self.boton_guardar_grafico):
+            boton.setProperty("flatIcon", True)
+            barra.addWidget(boton)
+        caja.addLayout(barra)
+        self.contenedor_grafico_salida = QWidget()
+        self.disposicion_grafico_salida = QVBoxLayout(self.contenedor_grafico_salida)
+        self.disposicion_grafico_salida.setContentsMargins(0, 0, 0, 0)
+        self.aviso_grafico_salida = QLabel()
+        self.aviso_grafico_salida.setWordWrap(True)
+        self.aviso_grafico_salida.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.aviso_grafico_salida.setStyleSheet("color: #6b7785; font-size: 10pt; padding: 30px;")
+        self.disposicion_grafico_salida.addWidget(self.aviso_grafico_salida)
+        #Barra de progreso solo en la zona del gráfico, mientras se leen los resultados o se dibuja
+        self.carga_grafico_salida = QWidget()
+        carga = QVBoxLayout(self.carga_grafico_salida)
+        carga.addStretch(1)
+        self.texto_carga_salida = QLabel()
+        self.texto_carga_salida.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.texto_carga_salida.setStyleSheet("color: #4a5868; font-size: 10pt;")
+        barra_carga = QProgressBar()
+        barra_carga.setRange(0, 0)
+        barra_carga.setTextVisible(False)
+        barra_carga.setFixedSize(260, 6)
+        barra_carga.setStyleSheet("QProgressBar { background-color: #e6ebf0; border: none; border-radius: 3px; }"
+                                  "QProgressBar::chunk { background-color: #3f6ea5; border-radius: 3px; }")
+        carga.addWidget(self.texto_carga_salida)
+        carga.addWidget(barra_carga, 0, Qt.AlignmentFlag.AlignHCenter)
+        carga.addStretch(1)
+        self.carga_grafico_salida.hide()
+        self.disposicion_grafico_salida.addWidget(self.carga_grafico_salida, 1)
+        caja.addWidget(self.contenedor_grafico_salida, 1)
+        v.addWidget(grafico, 1)
+        self.vista_salida = "output_evolution"
+        self.lienzo_salida = None
+        return pagina
+
+    def mostrar_resumen_salidas(self):
+        self.marcar_output_elegido(self.boton_resumen_salidas)
+        self.paginas_salidas.setCurrentIndex(0)
+        self.actualizar_resumen_salidas()
+
+    def mostrar_detalle_salida(self):
+        #Al elegir un resultado del menú (después de change_color_outputs, que cambia self.data_type)
+        self.paginas_salidas.setCurrentIndex(1)
+        self.refrescar_detalle_salida()
+
+    def actualizar_pagina_salidas(self):
+        #Carpeta cambiada: se vuelve a leer lo que se esté viendo
+        if not hasattr(self, "paginas_salidas") or not self.output.isVisible():
+            return
+        self.precargar_salidas()
+        if self.paginas_salidas.currentIndex() == 0:
+            self.actualizar_resumen_salidas()
+        else:
+            self.refrescar_detalle_salida()
+
+    def marcar_vista_salida(self, metodo):
+        self.vista_salida = metodo
+        for nombre, boton in self.botones_vista_salida.items():
+            boton.setProperty("vistaActiva", nombre == metodo)
+            boton.style().unpolish(boton)
+            boton.style().polish(boton)
+
+    def refrescar_detalle_salida(self, solo_si_cambia=False):
+        """Página del resultado elegido: cabecera, cifras y el gráfico de la vista elegida, con la celda y las fechas
+        de los filtros. solo_si_cambia (al terminar de escribir una fecha): nada si las fechas no han cambiado"""
+        o = self.output
+        filtro = (o.run_cell.currentText(), o.lineEdit_4.text(), o.lineEdit_5.text(), self.data_type, o.lineEdit.text())
+        if solo_si_cambia and filtro == getattr(self, "ultimo_filtro_salida", None):
+            return
+        self.ultimo_filtro_salida = filtro
+        titulo, texto = self.DESCRIPCION_SALIDAS_ANNAGNPS.get(self.data_type, (self.data_type, ""))
+        self.titulo_detalle_salida.setText(titulo)
+        self.texto_detalle_salida.setText(texto)
+        self.marcar_vista_salida(self.vista_salida)
+        for tarjeta in self.cifras_detalle.values():
+            tarjeta.valor.setText("–")
+            tarjeta.detalle.setText("")
+        #Cada refresco tiene un número: si el usuario elige otra cosa mientras se lee, lo anterior se descarta
+        self.generacion_salida = getattr(self, "generacion_salida", 0) + 1
+        if not self.file_exist:
+            self.quitar_grafico_salida(o.label_9.text() or "Choose the Processing_outputs folder of the project.")
+            return
+        generacion, tipo, ruta = self.generacion_salida, self.data_type, self.ruta_salida_actual()
+        if salidas_annagnps.en_cache(ruta):
+            self.datos_salida_leidos(generacion, tipo, None)
+            return
+        #Primera vez: el fichero se lee en otro hilo; mientras, la barra de progreso en la zona del gráfico
+        self.mostrar_carga_grafico("Reading the results file…\nOnly the first time: with many cells or years it takes "
+                                   "a few seconds")
+        for tarjeta in self.cifras_detalle.values():
+            tarjeta.valor.setText("…")
+        salidas_annagnps.TareaFondo(lambda: salidas_annagnps.leer_salida(ruta, tipo == "Runoff"),
+                                    lambda _, error: self.datos_salida_leidos(generacion, tipo, error)).lanzar()
+
+    def ruta_salida_actual(self):
+        #Fichero de resultados del tipo elegido
+        nombres = {"Runoff": "AnnAGNPS_SIM_Insitu_Soil_Moisture_Daily_Cell_Data.csv",
+                   "Nitrogen": "AnnAGNPS_EV_Nitrogen_yield_(mass).csv",
+                   "Carbon": "AnnAGNPS_EV_Organic_Carbon_yield_(mass).csv",
+                   "Phosphorus": "AnnAGNPS_EV_Phosphorus_yield_(mass).csv"}
+        return os.path.join(self.output.lineEdit.text(), nombres.get(self.data_type, "AnnAGNPS_EV_Sediment_yield_(mass).csv"))
+
+    def datos_salida_leidos(self, generacion, tipo, error):
+        #Fichero ya en memoria: filtros (si faltaban), cifras y, con la barra de progreso a la vista, el gráfico
+        if generacion != self.generacion_salida or tipo != self.data_type:
+            return
+        if error is not None:
+            QgsMessageLog.logMessage(f"Results of {tipo}: {error}", "QAnnAGNPS", Qgis.Warning)
+            self.quitar_grafico_salida(f"The results file could not be read:\n{error}")
+            return
+        o = self.output
+        if getattr(self, "filtros_salida_pendientes", False) or not o.lineEdit_4.text() or not o.lineEdit_5.text():
+            self.rellenar_filtros_output()
+        self.ultimo_filtro_salida = (o.run_cell.currentText(), o.lineEdit_4.text(), o.lineEdit_5.text(), self.data_type,
+                                     o.lineEdit.text())
+        try:
+            hay_datos = self.cifras_detalle_salida()
+        except Exception as e:
+            QgsMessageLog.logMessage(f"Results of {tipo}: {e}\n{traceback.format_exc()}", "QAnnAGNPS", Qgis.Warning)
+            self.quitar_grafico_salida(f"The results could not be read: {e}")
+            return
+        if hay_datos:
+            self.mostrar_carga_grafico("Drawing the graph…")
+            QTimer.singleShot(60, lambda: self.dibujar_vista_salida(generacion))
+
+    def dibujar_vista_salida(self, generacion):
+        if generacion != self.generacion_salida:
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self.llamar_vista_salida()
+        except AvisoUsuario:
+            raise
+        except Exception as e:
+            QgsMessageLog.logMessage(f"Results of {self.data_type}: {e}\n{traceback.format_exc()}", "QAnnAGNPS", Qgis.Warning)
+            self.quitar_grafico_salida(f"The graph could not be drawn: {e}")
+        finally:
+            QApplication.restoreOverrideCursor()
+            self.error = False
+            #Si la vista no ha dibujado nada (p. ej. avisó de un problema), no se queda la barra de progreso
+            if not self.carga_grafico_salida.isHidden() or (self.lienzo_salida is None and not self.aviso_grafico_salida.text()):
+                self.quitar_grafico_salida("The graph could not be drawn with these filters.")
+
+    def cambiar_vista_salida(self, metodo):
+        #Botones Evolution / By month / ...: se recuerda la vista y se dibuja (si el fichero aún se está leyendo, se
+        #dibujará esta vista al terminar)
+        self.marcar_vista_salida(metodo)
+        if not self.file_exist or not salidas_annagnps.en_cache(self.ruta_salida_actual()):
+            return
+        if self.cifras_detalle["total"].valor.text() in ("–", "…"):
+            #Sin cifras: no hay datos con estos filtros (el aviso ya está en la zona del gráfico)
+            return
+        self.generacion_salida = getattr(self, "generacion_salida", 0) + 1
+        generacion = self.generacion_salida
+        self.mostrar_carga_grafico("Drawing the graph…")
+        QTimer.singleShot(60, lambda: self.dibujar_vista_salida(generacion))
+
+    def mostrar_carga_grafico(self, texto):
+        if self.lienzo_salida is not None:
+            self.disposicion_grafico_salida.removeWidget(self.lienzo_salida)
+            self.lienzo_salida.deleteLater()
+            self.lienzo_salida = None
+        self.aviso_grafico_salida.setText("")
+        self.aviso_grafico_salida.hide()
+        self.texto_carga_salida.setText(texto)
+        self.carga_grafico_salida.show()
+        for boton in (self.boton_ventana_grafico, self.boton_guardar_grafico):
+            boton.setEnabled(False)
+
+    def fecha_salida_elegida(self, campo, fecha):
+        #Fecha elegida en el calendario -> su campo de texto; se redibuja un momento después (escribiendo la fecha a
+        #mano, cada número cambia la fecha: no se redibuja con cada uno)
+        campo.setText(fecha.toString("dd/MM/yyyy"))
+        self.temporizador_fechas_salida.start()
+
+    def copiar_fecha_a_calendario(self, texto, calendario):
+        fecha = QDate.fromString(texto.strip(), "d/M/yyyy")
+        if not fecha.isValid():
+            return
+        calendario.blockSignals(True)
+        if fecha < calendario.minimumDate() or fecha > calendario.maximumDate():
+            calendario.setDateRange(min(fecha, calendario.minimumDate()), max(fecha, calendario.maximumDate()))
+        calendario.setDate(fecha)
+        calendario.blockSignals(False)
+
+    def limites_calendario_salida(self):
+        #Los calendarios solo dejan elegir días del periodo de los resultados
+        inicio, fin = (QDate.fromString(t.strip(), "d/M/yyyy") for t in getattr(self, "fechas_filtro_auto", ("", "")))
+        if not (inicio.isValid() and fin.isValid()) or inicio > fin:
+            return
+        for calendario, campo in zip(self.fechas_salida, (self.output.lineEdit_4, self.output.lineEdit_5)):
+            calendario.blockSignals(True)
+            calendario.setDateRange(inicio, fin)
+            calendario.blockSignals(False)
+            self.copiar_fecha_a_calendario(campo.text(), calendario)
+
+    def precargar_salidas(self):
+        #Lee en segundo plano los ficheros de resultados de la carpeta (primero la escorrentía), para que al elegir un
+        #resultado ya estén en memoria
+        carpeta = self.output.lineEdit.text()
+        if not carpeta or not os.path.isdir(carpeta):
+            return
+        ficheros = [(os.path.join(carpeta, n), n.startswith("AnnAGNPS_SIM")) for n in
+                    ("AnnAGNPS_SIM_Insitu_Soil_Moisture_Daily_Cell_Data.csv", "AnnAGNPS_EV_Sediment_yield_(mass).csv",
+                     "AnnAGNPS_EV_Nitrogen_yield_(mass).csv", "AnnAGNPS_EV_Phosphorus_yield_(mass).csv",
+                     "AnnAGNPS_EV_Organic_Carbon_yield_(mass).csv")]
+        ficheros = [(r, e) for r, e in ficheros if os.path.isfile(r) and not salidas_annagnps.en_cache(r)]
+        if not ficheros or ficheros == getattr(self, "precarga_en_curso", None):
+            return
+        self.precarga_en_curso = ficheros
+        def leer():
+            for ruta, escorrentia in ficheros:
+                try:
+                    salidas_annagnps.leer_salida(ruta, escorrentia)
+                except Exception:
+                    pass        #el error se enseña al elegir ese resultado
+        def fin(_, __):
+            self.precarga_en_curso = None
+        salidas_annagnps.TareaFondo(leer, fin).lanzar()
+
+    def cifras_detalle_salida(self):
+        """Total, media anual y años más alto y más bajo (lo que calculaba "Display general data", ahora sin botón).
+        False (con el aviso en la zona del gráfico) si las fechas no valen o no hay resultados"""
+        o = self.output
+        try:
+            inicio = datetime.strptime(o.lineEdit_4.text().strip(), "%d/%m/%Y")
+            fin = datetime.strptime(o.lineEdit_5.text().strip(), "%d/%m/%Y")
+        except ValueError:
+            self.quitar_grafico_salida("Choose the first and last day of the period.")
+            return False
+        if inicio > fin:
+            self.quitar_grafico_salida("The start date is after the end date: change one of them, or click on Whole period.")
+            return False
+        df = salidas_annagnps.leer_salida(self.ruta_salida_actual(), self.data_type == "Runoff")
+        celda = o.run_cell.currentText()
+        r = salidas_annagnps.cifras_periodo(df, self.data_type, celda, inicio, fin)
+        if r is None:
+            self.quitar_grafico_salida("There are no results for this cell between these dates.\n"
+                                       "Click on Whole period to see the whole simulation.")
+            return False
+        unidad = r["unidad"]
+        def numero(x):
+            x = float(x)
+            return f"{x:,.0f}" if abs(x) >= 1000 else (f"{x:,.1f}" if abs(x) >= 10 else f"{x:,.2f}")
+        c = self.cifras_detalle
+        donde = "the whole watershed" if celda == "All cells" else f"cell {celda}"
+        c["total"].valor.setText(f"{numero(r['total'])} {unidad}")
+        c["total"].detalle.setText(f"{o.lineEdit_4.text()} – {o.lineEdit_5.text()}, {donde}")
+        c["media"].valor.setText(f"{numero(r['media'])} {unidad}")
+        c["media"].detalle.setText("Total divided by the years of the period")
+        c["max"].valor.setText(f"{r['max'][0]}")
+        c["max"].detalle.setText(f"{numero(r['max'][1])} {unidad}")
+        c["min"].valor.setText(f"{r['min'][0]}")
+        c["min"].detalle.setText(f"{numero(r['min'][1])} {unidad}")
+        return True
+
+    def quitar_grafico_salida(self, aviso=""):
+        if self.lienzo_salida is not None:
+            self.disposicion_grafico_salida.removeWidget(self.lienzo_salida)
+            self.lienzo_salida.deleteLater()
+            self.lienzo_salida = None
+        self.carga_grafico_salida.hide()
+        self.aviso_grafico_salida.setText(aviso)
+        self.aviso_grafico_salida.setVisible(bool(aviso))
+        for boton in (self.boton_ventana_grafico, self.boton_guardar_grafico):
+            boton.setEnabled(False)
+
+    def poner_grafico_en_panel(self, figura, nombre):
+        #Gráfico de resultados dentro de la pestaña (lo llama mostrar_grafico_output)
+        self.quitar_grafico_salida()
+        try:
+            figura.set_layout_engine("tight")
+        except AttributeError:
+            figura.set_tight_layout(True)
+        lienzo = FigureCanvas(figura)
+        #Pequeño mínimo: en pantallas bajas el gráfico se encoge (con tight layout) en vez de cortarse por abajo
+        lienzo.setMinimumHeight(180)
+        self.disposicion_grafico_salida.addWidget(lienzo, 1)
+        self.lienzo_salida = lienzo
+        self.nombre_grafico_salida = nombre
+        for boton in (self.boton_ventana_grafico, self.boton_guardar_grafico):
+            boton.setEnabled(True)
+        lienzo.draw_idle()
+
+    def grafico_salida_en_ventana_aparte(self):
+        #El mismo gráfico en su ventana (la de antes, con zoom y Print Plot)
+        self.grafico_salida_en_ventana = True
+        try:
+            self.llamar_vista_salida()
+        finally:
+            self.grafico_salida_en_ventana = False
+            self.error = False
+
+    def llamar_vista_salida(self):
+        #output_month no recibe data_type; el resto sí (lo ignoran y usan self.data_type)
+        metodo = getattr(self, self.vista_salida)
+        if self.vista_salida == "output_month":
+            metodo()
+        else:
+            metodo(self.data_type)
+
+    def guardar_grafico_salida(self):
+        if self.lienzo_salida is None:
+            return
+        carpeta = self.output.lineEdit.text()
+        ruta = os.path.join(carpeta if os.path.isdir(carpeta) else os.path.expanduser("~"),
+                            getattr(self, "nombre_grafico_salida", "graph") + ".png")
+        self.figure_settings([self.output, self.lienzo_salida, ruta])
+
+    def abrir_fichero_salidas(self, nombre):
+        ruta = os.path.join(self.output.lineEdit.text(), nombre)
+        if os.path.isfile(ruta):
+            os.startfile(ruta)
+        else:
+            self.warning_message(f"{nombre} is not in the results folder:\n{self.output.lineEdit.text()}")
+
+    def resumen_aa_salidas(self):
+        #Resumen medio anual de la carpeta elegida (leído de nuevo solo si el fichero cambia)
+        ruta = os.path.join(self.output.lineEdit.text(), "AnnAGNPS_AA.csv")
+        if not os.path.isfile(ruta):
+            return None
+        clave = (ruta, os.path.getmtime(ruta))
+        if getattr(self, "_resumen_aa_salidas", (None, None))[0] != clave:
+            self._resumen_aa_salidas = (clave, salidas_annagnps.leer_resumen_aa(ruta))
+        return self._resumen_aa_salidas[1]
+
+    def actualizar_resumen_salidas(self):
+        """Página Overview con el resumen medio anual (AnnAGNPS_AA.csv) de la carpeta elegida"""
+        r = self.resumen_aa_salidas()
+        hay = bool(r) and r.get("precipitacion") is not None
+        self.contenido_resumen_salidas.setVisible(hay)
+        self.vacio_resumen_salidas.setVisible(not hay)
+        for w in (self.boton_mapa_resumen, self.combo_mapa_resumen, self.boton_fichero_resumen):
+            w.setEnabled(hay)
+        if not hay:
+            carpeta = self.output.lineEdit.text().strip()
+            self.subtitulo_resumen_salidas.setText("Average annual results of the whole simulation")
+            self.vacio_resumen_salidas.setText(
+                "No results yet.\n\nRun AnnAGNPS in the Processing tab, or choose above the Processing_outputs folder of a "
+                "project that has been run." if not carpeta else
+                f"There is no AnnAGNPS_AA.csv in\n{carpeta}\n\nRun AnnAGNPS in the Processing tab, or choose the "
+                "Processing_outputs folder of a project that has been run.")
+            return
+        def numero(x, decimales=None):
+            if x is None:
+                return "–"
+            if decimales is None:
+                decimales = 0 if abs(x) >= 100 else (1 if abs(x) >= 10 else 2)
+            return f"{x:,.{decimales}f}"
+        meses = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+        partes = []
+        if r.get("periodo"):
+            (d1, m1, a1), (d2, m2, a2) = r["periodo"]
+            partes.append(f"{d1} {meses[m1 - 1]} {a1} – {d2} {meses[m2 - 1]} {a2}")
+        if r.get("anios"):
+            partes.append(f"{r['anios']:g} years simulated")
+        if r.get("area"):
+            partes.append(f"{numero(r['area'])} ha")
+        self.subtitulo_resumen_salidas.setText("Average annual values of the whole simulation · " + " · ".join(partes))
+        ua = r.get("unidad_agua", "mm")
+        us = r.get("unidad_sed", "")
+        c = self.cifras_resumen
+        p, q = r.get("precipitacion"), r.get("escorrentia_salida")
+        c["precipitacion"].valor.setText(f"{numero(p)} {ua}/yr")
+        c["precipitacion"].detalle.setText(f"{numero(r.get('eventos_lluvia_anio'), 0)} rainfall events per year"
+                                           if r.get("eventos_lluvia_anio") else "")
+        c["escorrentia"].valor.setText(f"{numero(q)} {ua}/yr")
+        c["escorrentia"].detalle.setText(f"{q / p * 100:.1f} % of the precipitation" if p and q is not None else "")
+        ero = r["erosion"].get("Subtotal")
+        sed = r.get("sedimento_salida")
+        c["erosion"].valor.setText(f"{numero(ero)} {us}" if ero is not None else "–")
+        c["erosion"].detalle.setText("Soil detached in the cells (sheet & rill, gully, pond)")
+        c["sedimento"].valor.setText(f"{numero(sed)} {us}" if sed is not None else "–")
+        detalle = []
+        if sed is not None and ero:
+            detalle.append(f"delivery ratio {sed / ero * 100:.0f} %")
+        if sed is not None and r.get("area") and us.startswith("Mg/ha"):
+            detalle.append(f"{numero(sed * r['area'])} Mg/yr in total")
+        c["sedimento"].detalle.setText(" · ".join(detalle))
+        for clave in ("N", "P", "OC"):
+            nut = r["nutrientes"].get(clave, {})
+            salida = nut.get("salida") or nut.get("arroyo")
+            if salida and salida[2] is not None:
+                c[clave].valor.setText(f"{numero(salida[2])} {nut.get('unidad', '')}")
+                ad, di = salida[0] or 0, salida[1] or 0
+                c[clave].detalle.setText(f"{ad / (ad + di) * 100:.0f} % attached, {di / (ad + di) * 100:.0f} % dissolved"
+                                         if ad + di > 0 else "")
+            else:
+                c[clave].valor.setText("–")
+                c[clave].detalle.setText("")
+        ev = r.get("eventos_escorrentia")
+        c["eventos"].valor.setText(numero(ev, 0) if ev is not None else "–")
+        c["eventos"].detalle.setText(f"{ev / r['anios']:.0f} per year" if ev is not None and r.get("anios") else "")
+        self.dibujar_graficos_resumen(r)
+
+    def dibujar_graficos_resumen(self, r):
+        #Gráficos de la página Overview: sedimento por origen y celdas críticas (barras horizontales)
+        sa = salidas_annagnps
+        us = r.get("unidad_sed", "")
+        def preparar(lienzo):
+            figura = lienzo.figure
+            figura.clear()
+            figura.set_facecolor("white")
+            eje = figura.add_subplot(111)
+            return figura, eje
+        def barras(eje, nombres, valores, color, unidad):
+            posiciones = range(len(nombres))
+            eje.barh(list(posiciones), valores, color=color, height=0.6)
+            eje.set_yticks(list(posiciones))
+            eje.set_yticklabels(nombres)
+            eje.invert_yaxis()
+            maximo = max(valores) if valores else 0
+            for y, x in zip(posiciones, valores):
+                eje.text(x + maximo * 0.02, y, f"{x:,.2f}", va="center", fontsize=8, color=sa.GRIS_TEXTO)
+            eje.set_xlim(0, maximo * 1.22 if maximo > 0 else 1)
+            eje.set_xlabel(unidad)
+        #Sedimento por origen
+        figura, eje = preparar(self.lienzos_resumen["origen"])
+        origenes = [(o, v) for o, v in r["sedimento_arroyo"].items() if o != "Subtotal"]
+        total = sum(v for _, v in origenes)
+        if origenes and total > 0:
+            nombres = [f"{o}  {v / total * 100:.0f} %" for o, v in origenes]
+            barras(eje, nombres, [v for _, v in origenes], [sa.AZUL, sa.NARANJA, sa.AZUL_CLARO][:len(origenes)], us)
+        else:
+            eje.text(0.5, 0.5, "No sediment yield", ha="center", va="center", color=sa.GRIS_TEXTO, transform=eje.transAxes)
+            eje.set_axis_off()
+        sa.estilo_grafico_moderno(figura)
+        eje.grid(axis="y", visible=False)
+        eje.grid(axis="x", color=sa.GRIS_REJILLA, linewidth=0.8)
+        figura.tight_layout()
+        self.lienzos_resumen["origen"].draw_idle()
+        #Celdas críticas
+        figura, eje = preparar(self.lienzos_resumen["criticas"])
+        criticas = sa.celdas_criticas(r, "sedimento", 10)
+        if criticas and criticas[0][1] > 0:
+            barras(eje, [f"Cell {c}" for c, _ in criticas], [v for _, v in criticas], sa.AZUL, us)
+        else:
+            eje.text(0.5, 0.5, "No sediment yield per cell", ha="center", va="center", color=sa.GRIS_TEXTO, transform=eje.transAxes)
+            eje.set_axis_off()
+        sa.estilo_grafico_moderno(figura)
+        eje.grid(axis="y", visible=False)
+        eje.grid(axis="x", color=sa.GRIS_REJILLA, linewidth=0.8)
+        alto = max(250, 40 + 24 * len(criticas))
+        self.lienzos_resumen["criticas"].setMinimumHeight(alto)
+        figura.tight_layout()
+        self.lienzos_resumen["criticas"].draw_idle()
+
+    def mapa_resumen_salidas(self):
+        """Capa de las celdas con sus valores medios anuales (AnnAGNPS_AA.csv): escorrentía, erosión, sedimento, N, P
+        y carbono orgánico, coloreada (5 clases, Jenks) por la variable elegida. Se guarda como GeoPackage en
+        Processing_outputs\\Vectorial_outputs"""
+        r = self.resumen_aa_salidas()
+        if not r or not r.get("celdas"):
+            self.warning_message("AnnAGNPS_AA.csv has no values per cell in the results folder.")
+            return
+        carpeta = os.path.normpath(self.output.lineEdit.text())
+        proyecto = os.path.dirname(carpeta)
+        celdas_asc = self.ruta_celdas_topagnps(carpeta)
+        if celdas_asc is None:
+            self.warning_message("The map needs the raster of the cells, AnnAGNPS_Cell_IDs.asc, created by TopAGNPS in the "
+                                 f"Preprocessing_outputs folder of the project:\n"
+                                 f"{os.path.join(proyecto, 'Preprocessing_outputs', 'AnnAGNPS_Cell_IDs.asc')}\n\n"
+                                 "Run the preprocessing of this project first.")
+            return
+        #crs_salidas_topagnps sube un nivel para llegar al proyecto: se le pasa la carpeta de resultados
+        crs = self.crs_salidas_topagnps(carpeta)
+        if not crs.isValid():
+            raise AvisoUsuario("The coordinate reference system (CRS) of the AnnAGNPS cells is not known: the DEM has none "
+                               "and the QGIS project has none either.\n\nSet the CRS of the QGIS project (Project > "
+                               "Properties > CRS) to the one of the DEM and try again.")
+        destino = os.path.join(carpeta, "Vectorial_outputs")
+        os.makedirs(destino, exist_ok=True)
+        n = 1
+        while os.path.exists(os.path.join(destino, f"average_annual_results_{n}.gpkg")):
+            n += 1
+        salida = os.path.join(destino, f"average_annual_results_{n}.gpkg")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            temporal = os.path.join(tempfile.mkdtemp(prefix="qannagnps_"), "celdas.tif")
+            gdal.Warp(temporal, gdal.Open(celdas_asc), dstSRS=crs.toWkt(getattr(QgsCoordinateReferenceSystem, "WKT_PREFERRED_GDAL", 3)))
+            vectorizar_raster(temporal, salida)
+            capa = QgsVectorLayer(salida, f"Average annual results ({self.combo_mapa_resumen.currentText()})", "ogr")
+            if not capa.isValid():
+                raise AvisoUsuario("The layer of the cells could not be created from AnnAGNPS_Cell_IDs.asc.")
+            unidades = {"unidad_sed": r.get("unidad_sed", ""), "agua": f"{r.get('unidad_agua', 'mm')}/yr"}
+            for clave in ("N", "P", "OC"):
+                unidades[clave] = r["nutrientes"].get(clave, {}).get("unidad", "")
+            proveedor = capa.dataProvider()
+            nuevos = [QgsField(campo, FIELD_TYPE_DOUBLE) for _, campo, _, _ in self.CAMPOS_MAPA_RESUMEN]
+            proveedor.addAttributes(nuevos)
+            capa.updateFields()
+            indice_id = capa.fields().indexFromName("value")
+            if indice_id >= 0:
+                proveedor.renameAttributes({indice_id: "Cell_ID"})
+                capa.updateFields()
+                indice_id = capa.fields().indexFromName("Cell_ID")
+            cambios = {}
+            for f in capa.getFeatures():
+                try:
+                    celda = r["celdas"].get(str(int(float(f[indice_id]))), {})
+                except (TypeError, ValueError):
+                    continue
+                cambios[f.id()] = {capa.fields().indexFromName(campo): celda.get(clave)
+                                   for clave, campo, _, _ in self.CAMPOS_MAPA_RESUMEN if celda.get(clave) is not None}
+            proveedor.changeAttributeValues(cambios)
+            for clave, campo, nombre, unidad in self.CAMPOS_MAPA_RESUMEN:
+                capa.setFieldAlias(capa.fields().indexFromName(campo), f"{nombre} ({unidades.get(unidad, '')})")
+            elegido = self.CAMPOS_MAPA_RESUMEN[self.combo_mapa_resumen.currentIndex()]
+            renderizador = QgsGraduatedSymbolRenderer(elegido[1])
+            renderizador.setClassificationMethod(QgsClassificationJenks())
+            renderizador.updateClasses(capa, 5)
+            rampa = QgsStyle.defaultStyle().colorRamp("Blues" if elegido[0] == "escorrentia" else "YlOrBr")
+            if rampa is not None:
+                renderizador.updateColorRamp(rampa)
+            #Bordes finos y blancos entre celdas (los negros de serie tapaban las celdas pequeñas)
+            for i, rango in enumerate(renderizador.ranges()):
+                simbolo = rango.symbol().clone()
+                if simbolo.symbolLayerCount():
+                    simbolo.symbolLayer(0).setStrokeColor(QColor("#ffffff"))
+                    simbolo.symbolLayer(0).setStrokeWidth(0.15)
+                renderizador.updateRangeSymbol(i, simbolo)
+            capa.setRenderer(renderizador)
+            self.anadir_capa_ordenada(capa, "resultado")
+            capa.triggerRepaint()
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.iface.messageBar().pushMessage("QAnnAGNPS", f"Map of the cells added ({os.path.basename(salida)}): its table has "
+                                            "every average annual result; change the colours in Layer Properties > Symbology.",
+                                            level=Qgis.Success, duration=8)
+
+    def organizar_salidas_topagnps(self):
+        """TopAGNPS tab of the Outputs window: introduction, folder, status and the layers grouped in cards (Watershed,
+        Terrain, Erosion and flow paths), one row per layer with what it is and its Raster/Vector buttons. The buttons
+        are the ones of outputs.ui (same objectName and connection), moved from the old list of 14 rows"""
+        o = self.output
+        def vaciar(disposicion):
+            #Las etiquetas de la lista antigua se ocultan; los botones se colocan después en las tarjetas
+            while disposicion.count():
+                item = disposicion.takeAt(0)
+                if item.widget() is not None and not isinstance(item.widget(), QtWidgets.QPushButton):
+                    item.widget().hide()
+                elif item.layout() is not None:
+                    vaciar(item.layout())
+        vaciar(o.verticalLayout_3)
+        #Sin el título "Output selection": la introducción explica la pestaña y la carpeta va justo debajo
+        o.label_8.hide()
+        o.line_4.hide()
+        o.gridLayout_2.removeItem(o.horizontalLayout_3)
+        o.horizontalLayout_3.setParent(None)
+        o.label_3.setText("Preprocessing_outputs folder")
+        intro = QLabel("The layers created by TopAGNPS when it is executed in the Preprocessing tab, read from the "
+                       "Preprocessing_outputs folder of the project. Each button adds a layer to the QGIS map; the vector "
+                       "ones are also saved as GeoPackage in its Vectorial_outputs subfolder.")
+        intro.setObjectName("intro_topagnps_outputs")
+        intro.setWordWrap(True)
+        intro.setStyleSheet("color: #4a5868; font-size: 11pt; padding: 2px 0 4px 0;")
+        self.estado_salidas_topagnps = QLabel()
+        self.estado_salidas_topagnps.setObjectName("label_topagnps_status")
+        self.estado_salidas_topagnps.setWordWrap(True)
+        self.boton_capas_principales = QtWidgets.QPushButton(QIcon(os.path.join(self.plugin_directory, "images",
+                                                                                "spatial_graph.svg")), " Add main layers")
+        self.boton_capas_principales.setObjectName("button_main_layers")
+        self.boton_capas_principales.setToolTip("Add the watershed boundary, the cells and the reaches (vector) to the map "
+                                                "at once")
+        self.boton_capas_principales.clicked.connect(self.anadir_capas_principales_topagnps)
+        o.verticalLayout_3.setSpacing(8)
+        o.verticalLayout_3.addWidget(intro)
+        o.verticalLayout_3.addLayout(o.horizontalLayout_3)
+        o.verticalLayout_3.addWidget(self.estado_salidas_topagnps)
+        #Filas de cada capa: nombre (se apaga si no hay ningún fichero), qué es y sus botones
+        self.filas_salidas_topagnps = []
+        textos_botones = {}
+        for _, _, filas in GRUPOS_SALIDAS_TOPAGNPS:
+            for _, _, raster, vector in filas:
+                textos_botones[raster] = "Raster"
+                textos_botones[vector] = "Points" if vector == "pushButton_29" else "Vector"
+        for numero, (titulo, icono, filas) in enumerate(GRUPOS_SALIDAS_TOPAGNPS):
+            tarjeta = QtWidgets.QFrame()
+            tarjeta.setObjectName(f"card_topagnps_{numero}")
+            tarjeta.setStyleSheet(f"QFrame#card_topagnps_{numero} {{ background-color: #ffffff; border: 1px solid #d8dee4; "
+                                  "border-radius: 10px; }")
+            caja = QtWidgets.QVBoxLayout(tarjeta)
+            caja.setContentsMargins(12, 6, 12, 8)
+            caja.setSpacing(4)
+            cabecera = QHBoxLayout()
+            imagen = QLabel()
+            imagen.setPixmap(QIcon(os.path.join(self.plugin_directory, "images", icono)).pixmap(22, 22))
+            nombre_grupo = QLabel(titulo)
+            nombre_grupo.setStyleSheet("font-size: 12pt; font-weight: bold;")
+            cabecera.addWidget(imagen)
+            cabecera.addWidget(nombre_grupo)
+            cabecera.addStretch(1)
+            if numero == 0:
+                cabecera.addWidget(self.boton_capas_principales)
+            caja.addLayout(cabecera)
+            linea = QtWidgets.QFrame()
+            linea.setFrameShape(QtWidgets.QFrame.Shape.HLine)
+            linea.setStyleSheet("color: #d8dee4;")
+            caja.addWidget(linea)
+            rejilla = QtWidgets.QGridLayout()
+            rejilla.setHorizontalSpacing(10)
+            rejilla.setVerticalSpacing(4)
+            rejilla.setColumnMinimumWidth(0, 150)
+            rejilla.setColumnStretch(1, 1)
+            #Columnas de Raster y Vector del mismo ancho en todas las tarjetas: un botón solo de ráster queda bajo "Raster"
+            rejilla.setColumnMinimumWidth(2, 80)
+            rejilla.setColumnMinimumWidth(3, 80)
+            for fila, (nombre, descripcion, raster, vector) in enumerate(filas):
+                etiqueta = QLabel(nombre)
+                etiqueta.setStyleSheet("font-weight: bold;")
+                ayuda = QLabel(descripcion)
+                ayuda.setWordWrap(True)
+                ayuda.setStyleSheet("color: #55606b;")
+                rejilla.addWidget(etiqueta, fila, 0)
+                rejilla.addWidget(ayuda, fila, 1)
+                botones = []
+                for columna, nombre_boton in ((2, raster), (3, vector)):
+                    if nombre_boton is None:
+                        #Hueco del ancho de un botón: los botones de todas las tarjetas quedan en las mismas columnas
+                        hueco = QtWidgets.QWidget()
+                        hueco.setFixedWidth(80)
+                        rejilla.addWidget(hueco, fila, columna)
+                        continue
+                    boton = getattr(o, nombre_boton)
+                    boton.setText(textos_botones[nombre_boton])
+                    boton.setIcon(QIcon())
+                    boton.setMinimumWidth(80)
+                    boton.setMaximumWidth(80)
+                    self.apply_flat_icon_style([boton])
+                    boton.show()
+                    rejilla.addWidget(boton, fila, columna)
+                    botones.append(boton)
+                self.filas_salidas_topagnps.append((etiqueta, ayuda, botones))
+            caja.addLayout(rejilla)
+            o.verticalLayout_3.addWidget(tarjeta)
+        setattr(o, "button_main_layers", self.boton_capas_principales)
+        setattr(o, "intro_topagnps_outputs", intro)
+        setattr(o, "label_topagnps_status", self.estado_salidas_topagnps)
+
+    def actualizar_salidas_topagnps(self, *args):
+        """Enables the TopAGNPS layer buttons whose file is in the chosen folder, and says how many there are"""
+        o = self.output
+        carpeta = o.lineEdit_2.text().strip()
+        existentes = set()
+        if carpeta and os.path.isdir(carpeta):
+            existentes = {f.lower() for f in os.listdir(carpeta)}
+        disponibles = 0
+        for nombre_boton, _, texto, fichero in SALIDAS_TOPAGNPS:
+            hay = fichero.lower() in existentes
+            disponibles += hay
+            boton = getattr(o, nombre_boton)
+            boton.setEnabled(hay)
+            boton.setToolTip(f"Add {texto.lower()} to the map ({fichero})" if hay else
+                             f"Not available: {fichero} is not in the chosen folder")
+        #El nombre de la capa se apaga solo si no se puede añadir ni el ráster ni el vectorial
+        for etiqueta, ayuda, botones in self.filas_salidas_topagnps:
+            activa = any(b.isEnabled() for b in botones)
+            etiqueta.setEnabled(activa)
+            ayuda.setEnabled(activa)
+        principales = all(fichero.lower() in existentes for _, tipo, _, fichero in SALIDAS_TOPAGNPS
+                          if tipo in SALIDAS_TOPAGNPS_PRINCIPALES)
+        self.boton_capas_principales.setEnabled(principales)
+        if not carpeta or not os.path.isdir(carpeta):
+            texto, color = "Choose the Preprocessing_outputs folder of the project.", "#a86a00"
+        elif disponibles == 0:
+            texto, color = "No TopAGNPS outputs in this folder: run TopAGNPS (Preprocessing) first.", "#a86a00"
+        else:
+            texto, color = f"{disponibles} of {len(SALIDAS_TOPAGNPS)} layers available.", "#1e7d34"
+        self.estado_salidas_topagnps.setText(texto)
+        self.estado_salidas_topagnps.setStyleSheet(f"color: {color};")
+
+    GRUPO_CAPAS_PRINCIPALES = "TopAGNPS watershed"
+
+    def anadir_capas_principales_topagnps(self):
+        """Outlet, reaches, boundary and cells in one group "TopAGNPS watershed", in that order (from top to bottom),
+        styled to be read over a background map, and the map zoomed to the watershed. Pressing it again replaces the
+        group. Before, the three layers were added loose, with QGIS default random colours and without the outlet"""
+        carpeta = self.output.lineEdit_2.text()
+        proyecto = QgsProject.instance()
+        raiz = proyecto.layerTreeRoot()
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            capas = {}
+            for tipo in SALIDAS_TOPAGNPS_PRINCIPALES:
+                self.ultima_capa_topagnps = None
+                self.output_topagnps(tipo)
+                if self.ultima_capa_topagnps is not None:
+                    capas[tipo] = self.ultima_capa_topagnps
+            if not capas:
+                return
+            outlet = self.capa_outlet_topagnps(carpeta, self.crs_salidas_topagnps(carpeta))
+            #Grupo anterior (otra pulsación): se quitan sus capas
+            previo = raiz.findGroup(self.GRUPO_CAPAS_PRINCIPALES)
+            if previo is not None:
+                ids_previos = [n.layerId() for n in previo.findLayers()]
+                raiz.removeChildNode(previo)
+                for capa_id in ids_previos:
+                    if proyecto.mapLayer(capa_id) is not None:
+                        proyecto.removeMapLayer(capa_id)
+            grupo = orden_capas.insertar_grupo(self.GRUPO_CAPAS_PRINCIPALES, "topagnps", self.tipo_capa_por_combo)
+            if outlet is not None:
+                proyecto.addMapLayer(outlet, False)
+                grupo.addLayer(outlet)
+            for tipo in ("Reaches_vectorial", "Boundary_vectorial", "Cell_vectorial"):
+                capa = capas.get(tipo)
+                if capa is None:
+                    continue
+                nodo = raiz.findLayer(capa.id())
+                if nodo is None:
+                    continue
+                clon = nodo.clone()
+                grupo.addChildNode(clon)
+                nodo.parent().removeChildNode(nodo)
+                #Leyenda de las celdas plegada: tiene un color por celda
+                clon.setExpanded(tipo != "Cell_vectorial")
+            #Zoom a la cuenca
+            referencia = capas.get("Boundary_vectorial") or capas.get("Cell_vectorial") or capas.get("Reaches_vectorial")
+            lienzo = self.iface.mapCanvas()
+            if referencia is not None and not referencia.extent().isEmpty():
+                extension = lienzo.mapSettings().layerExtentToOutputExtent(referencia, referencia.extent())
+                lienzo.setExtent(extension.buffered(max(extension.width(), extension.height()) * 0.06))
+                lienzo.refresh()
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    @staticmethod
+    def _simbolo(clase, capas_simbolo):
+        """Symbol of clase (QgsFillSymbol, QgsLineSymbol, QgsMarkerSymbol) with these symbol layers, from bottom to top.
+        Added one by one with appendSymbolLayer, which gives them to the symbol: passing the list to the constructor
+        leaves them also owned by Python, and QGIS crashed (heap corruption) when the layer was removed"""
+        simbolo = clase()
+        simbolo.deleteSymbolLayer(0)
+        for capa_simbolo in capas_simbolo:
+            simbolo.appendSymbolLayer(capa_simbolo)
+        return simbolo
+
+    @staticmethod
+    def _formato_etiqueta(tamano, color="#212529", negrita=False, halo=1.0):
+        """Text format of the labels of the TopAGNPS layers: dark text with a white halo, readable over any map"""
+        formato = QgsTextFormat()
+        fuente = QFont()
+        fuente.setBold(negrita)
+        formato.setFont(fuente)
+        formato.setSize(tamano)
+        formato.setColor(QColor(color))
+        contorno = QgsTextBufferSettings()
+        contorno.setEnabled(True)
+        contorno.setSize(halo)
+        contorno.setColor(QColor(255, 255, 255, 230))
+        formato.setBuffer(contorno)
+        return formato
+
+    def estilo_limite_topagnps(self, capa):
+        """Watershed boundary: no fill, dark outline over a white halo"""
+        relleno = QgsSimpleFillSymbolLayer(QColor(0, 0, 0, 0))
+        relleno.setStrokeStyle(Qt.PenStyle.NoPen)
+        halo = QgsSimpleLineSymbolLayer(QColor(255, 255, 255, 210), 1.9)
+        linea = QgsSimpleLineSymbolLayer(QColor("#212529"), 0.75)
+        for capa_simbolo in (halo, linea):
+            capa_simbolo.setPenJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        capa.setRenderer(QgsSingleSymbolRenderer(self._simbolo(QgsFillSymbol, [relleno, halo, linea])))
+        capa.setName("Watershed boundary")
+
+    def estilo_celdas_topagnps(self, capa):
+        """Cells: one soft colour per cell (hues spread with the golden angle, so the cells of a same reach, with
+        consecutive IDs, look different), thin white borders, and the Cell_ID in small labels with a halo"""
+        ids = sorted({f["Cell_ID"] for f in capa.getFeatures() if f["Cell_ID"] not in (None, NULL)})
+        categorias = []
+        for i, valor in enumerate(ids):
+            color = QColor.fromHsvF((0.08 + i * 0.6180339887) % 1.0, 0.38, 0.93)
+            simbolo = QgsFillSymbol.createSimple({"color": color.name(), "outline_color": "255,255,255,235",
+                                                  "outline_width": "0.3", "joinstyle": "round"})
+            categorias.append(QgsRendererCategory(valor, simbolo, str(valor)))
+        if categorias:
+            capa.setRenderer(QgsCategorizedSymbolRenderer("Cell_ID", categorias))
+        capa.setOpacity(0.75)
+        etiquetas = QgsPalLayerSettings()
+        etiquetas.enabled = True
+        etiquetas.fieldName = "Cell_ID"
+        etiquetas.setFormat(self._formato_etiqueta(7.5, "#343a40", halo=0.8))
+        #Una celda puede quedar en varios polígonos al vectorizarla: su número solo en el mayor (antes salía repetido)
+        mostrar = getattr(QgsPalLayerSettings, "Show", None)
+        if mostrar is None:
+            mostrar = QgsPalLayerSettings.Property.Show
+        propiedades = etiquetas.dataDefinedProperties()
+        propiedades.setProperty(mostrar, QgsProperty.fromExpression(
+            '$area >= maximum($area, group_by:="Cell_ID")'))
+        etiquetas.setDataDefinedProperties(propiedades)
+        capa.setLabeling(QgsVectorLayerSimpleLabeling(etiquetas))
+        capa.setLabelsEnabled(True)
+        capa.setName("Cells")
+
+    @staticmethod
+    def _leer_reach_data_agflow(carpeta):
+        """AgFlow_Reach_Data.csv of the TopAGNPS outputs as a DataFrame (column names without spaces), or None"""
+        ruta = os.path.join(carpeta or "", "AgFlow_Reach_Data.csv")
+        if not os.path.isfile(ruta):
+            return None
+        try:
+            datos = pd.read_csv(ruta, encoding="ISO-8859-1", index_col=False)
+        except Exception:
+            return None
+        datos.columns = [str(c).strip() for c in datos.columns]
+        necesarias = {"Reach_ID", "Drainage_Area_[ha]"}
+        return datos if necesarias.issubset(datos.columns) and len(datos) else None
+
+    def estilo_tramos_topagnps(self, capa, carpeta):
+        """Reaches: blue lines over a white casing, wider the larger the area they drain (Drainage_Area_[ha] of
+        AgFlow_Reach_Data.csv, saved in the field Drainage_ha), so the main channel stands out"""
+        datos = self._leer_reach_data_agflow(carpeta)
+        areas = {}
+        if datos is not None:
+            for reach, area in zip(datos["Reach_ID"], datos["Drainage_Area_[ha]"]):
+                try:
+                    areas[int(reach)] = float(area)
+                except (TypeError, ValueError):
+                    pass
+        casing = QgsSimpleLineSymbolLayer(QColor(255, 255, 255, 200), 1.0)
+        linea = QgsSimpleLineSymbolLayer(QColor("#1971c2"), 0.5)
+        for capa_simbolo in (casing, linea):
+            capa_simbolo.setPenCapStyle(Qt.PenCapStyle.RoundCap)
+            capa_simbolo.setPenJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        if areas and "Reach_ID" in capa.fields().names():
+            if "Drainage_ha" not in capa.fields().names():
+                capa.dataProvider().addAttributes([QgsField("Drainage_ha", FIELD_TYPE_DOUBLE)])
+                capa.updateFields()
+            indice = capa.fields().indexFromName("Drainage_ha")
+            cambios = {}
+            for f in capa.getFeatures():
+                try:
+                    area = areas.get(int(f["Reach_ID"]))
+                except (TypeError, ValueError):
+                    area = None
+                if area is not None:
+                    cambios[f.id()] = {indice: area}
+            capa.dataProvider().changeAttributeValues(cambios)
+            minimo, maximo = math.sqrt(max(min(areas.values()), 0)), math.sqrt(max(max(areas.values()), 0))
+            if maximo > minimo:
+                ancho = (f'coalesce(scale_linear(sqrt("Drainage_ha"), {minimo:.6f}, {maximo:.6f}, 0.3, 1.8), 0.4)')
+                propiedad = getattr(QgsSymbolLayer, "PropertyStrokeWidth", None)
+                if propiedad is None:
+                    propiedad = QgsSymbolLayer.Property.StrokeWidth
+                linea.setDataDefinedProperty(propiedad, QgsProperty.fromExpression(ancho))
+                casing.setDataDefinedProperty(propiedad, QgsProperty.fromExpression(f"({ancho}) + 0.5"))
+        capa.setRenderer(QgsSingleSymbolRenderer(self._simbolo(QgsLineSymbol, [casing, linea])))
+        capa.setName("Reaches")
+
+    def capa_outlet_topagnps(self, carpeta, crs):
+        """Point layer "Outlet" with the outlet of the delineated watershed, labelled with its drainage area. It is
+        taken from the outputs, not from TOPAGNPS.csv (whose coordinates TopAGNPS snaps to a channel): the downstream
+        end of the reach that drains the most area in AgFlow_Reach_Data.csv, or else the cell of the watershed
+        (BOUND.ASC) with the largest accumulated area (UPAREA.ASC). None if it can't be found"""
+        x = y = area_ha = None
+        datos = self._leer_reach_data_agflow(carpeta)
+        if datos is not None and {"Downstream_End_UTMx", "Downstream_End_UTMy"}.issubset(datos.columns):
+            fila = datos.loc[pd.to_numeric(datos["Drainage_Area_[ha]"], errors="coerce").idxmax()]
+            try:
+                x, y = float(fila["Downstream_End_UTMx"]), float(fila["Downstream_End_UTMy"])
+                area_ha = float(fila["Drainage_Area_[ha]"])
+            except (TypeError, ValueError):
+                x = y = None
+        if x is None:
+            def abrir(nombre):
+                for n in (nombre, nombre.lower(), nombre.upper()):
+                    if os.path.isfile(os.path.join(carpeta, n)):
+                        return gdal.Open(os.path.join(carpeta, n))
+                return None
+            limite, acumulada = abrir("BOUND.ASC"), abrir("UPAREA.ASC")
+            if limite is None or acumulada is None:
+                return None
+            mascara = limite.GetRasterBand(1).ReadAsArray() > 0
+            valores = acumulada.GetRasterBand(1).ReadAsArray().astype(float)
+            if mascara.shape != valores.shape or not mascara.any():
+                return None
+            valores[~mascara] = -np.inf
+            fila, columna = np.unravel_index(np.argmax(valores), valores.shape)
+            gt = acumulada.GetGeoTransform()
+            x, y = gt[0] + (columna + 0.5) * gt[1], gt[3] + (fila + 0.5) * gt[5]
+            area_ha = mascara.sum() * abs(gt[1] * gt[5]) / 10000.0
+        capa = QgsVectorLayer("Point", "Outlet", "memory")
+        if crs is not None and crs.isValid():
+            capa.setCrs(crs)
+        capa.dataProvider().addAttributes([QgsField("X", FIELD_TYPE_DOUBLE), QgsField("Y", FIELD_TYPE_DOUBLE),
+                                           QgsField("Drainage_ha", FIELD_TYPE_DOUBLE),
+                                           QgsField("Label", FIELD_TYPE_STRING)])
+        capa.updateFields()
+        if area_ha is None:
+            texto = "Outlet"
+        elif area_ha >= 100:
+            texto = f"Outlet\n{area_ha / 100:,.2f} km²"
+        else:
+            texto = f"Outlet\n{area_ha:,.2f} ha"
+        objeto = QgsFeature(capa.fields())
+        objeto.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(x, y)))
+        objeto.setAttributes([x, y, area_ha, texto])
+        capa.dataProvider().addFeatures([objeto])
+        capa.updateExtents()
+        #Diana: halo blanco, círculo naranja con borde oscuro y punto blanco en el centro
+        def circulo(tamano, relleno, borde=None, ancho=0.0):
+            marca = QgsSimpleMarkerSymbolLayer()
+            marca.setShape(Qgis.MarkerShape.Circle)
+            marca.setSize(tamano)
+            marca.setColor(QColor(relleno))
+            if borde is None:
+                marca.setStrokeStyle(Qt.PenStyle.NoPen)
+            else:
+                marca.setStrokeColor(QColor(borde))
+                marca.setStrokeWidth(ancho)
+            return marca
+        capa.setRenderer(QgsSingleSymbolRenderer(self._simbolo(QgsMarkerSymbol, [
+            circulo(6.2, QColor(255, 255, 255, 230)), circulo(4.2, "#f76707", "#212529", 0.45),
+            circulo(1.2, "white")])))
+        etiquetas = QgsPalLayerSettings()
+        etiquetas.enabled = True
+        etiquetas.fieldName = "Label"
+        etiquetas.setFormat(self._formato_etiqueta(9, "#212529", negrita=True, halo=1.2))
+        etiquetas.dist = 2.2
+        capa.setLabeling(QgsVectorLayerSimpleLabeling(etiquetas))
+        capa.setLabelsEnabled(True)
+        return capa
+
+    def boton_descarga_dem(self):
+        """Button under the DEM raster of Preprocessing to download the DEM of an area from the internet (IGN in Spain,
+        USGS in the USA, Copernicus anywhere, OpenTopography with a key), ready for TopAGNPS (descarga_dem.py). In its own
+        row: next to the folder button, the DEM list would no longer be aligned with the lists of the other rows"""
+        d = self.dlg
+        boton = QtWidgets.QPushButton(QIcon(os.path.join(self.plugin_directory, "images", "download_dem.svg")),
+                                      " Download DEM of an area...")
+        boton.setObjectName("pb_download_dem")
+        boton.setIconSize(QSize(18, 18))
+        boton.setToolTip("No DEM? Download it from the internet: choose the area on the map (a rectangle, 4 points, the "
+                         "map view or a layer) and the plugin gets the best free DEM for it (IGN 5 m in Spain, USGS 10 m "
+                         "in the USA, Copernicus 30 m elsewhere), ready for TopAGNPS.")
+        self.apply_flat_icon_style([boton])
+        boton.clicked.connect(self.abrir_descarga_dem)
+        fila = QHBoxLayout()
+        fila.addWidget(boton)
+        fila.addStretch(1)
+        padre = d.hl_comboBox.parent()
+        padre.insertLayout(padre.indexOf(d.hl_comboBox) + 1, fila)
+        d.pb_download_dem = boton
+
+    def boton_descarga_suelos(self):
+        """Button under the soil map of Preprocessing to download the soils of the area of the DEM (SoilGrids) as the
+        soil map, with the Soil and Soil layers files for Processing (descarga_suelos.py)"""
+        d = self.dlg
+        boton = QtWidgets.QPushButton(QIcon(os.path.join(self.plugin_directory, "images", "download_soil.svg")),
+                                      " Download soils of the DEM area...")
+        boton.setObjectName("pb_download_soils")
+        boton.setIconSize(QSize(18, 18))
+        boton.setToolTip("No soil map? Download the soils of the area of the DEM (SoilGrids, 250 m, the whole world) as "
+                         "the soil map, with the Soil and Soil layers files of AnnAGNPS (estimated properties).")
+        self.apply_flat_icon_style([boton])
+        boton.clicked.connect(self.abrir_descarga_suelos)
+        fila = QHBoxLayout()
+        fila.addWidget(boton)
+        fila.addStretch(1)
+        padre = d.hl_cbColumnSoil.parent()
+        padre.insertLayout(padre.indexOf(d.hl_cbColumnSoil) + 1, fila)
+        d.pb_download_soils = boton
+
+    def abrir_descarga_suelos(self):
+        """Window to download the soils of the area of the DEM (descarga_suelos.crear_ventana)"""
+        self.comprobar_proyecto_elegido()
+        dem = self.capa_seleccionada(self.dlg.comboBox)
+        if dem is None:
+            raise AvisoUsuario("Choose the DEM raster first (or download it with \"Download DEM of an area...\"): the "
+                               "soils are downloaded for the area of the DEM.")
+        ruta_dem = dem.dataProvider().dataSourceUri().split("|")[0]
+        if not os.path.isfile(ruta_dem):
+            raise AvisoUsuario(f"The DEM raster must be a file on the computer; {ruta_dem} is not.")
+        ventana = getattr(self, "ventana_descarga_suelos", None)
+        if ventana is not None and ventana.isVisible():
+            ventana.raise_()
+            ventana.activateWindow()
+            return
+        lineas = (self.inputs.l_43, self.inputs.l_44)
+        ya = [os.path.basename(l.text().strip()) for l in lineas if l.text().strip()]
+        carpeta = os.path.join(self.direccion, "Preprocessing_inputs")
+        os.makedirs(carpeta, exist_ok=True)
+        self.ventana_descarga_suelos = descarga_suelos.crear_ventana(
+            self.dlg, self.modern_panel_stylesheet([]), ruta_dem, dem.name(), carpeta, ya, self.suelos_descargados)
+        self.ventana_descarga_suelos.show()
+
+    def suelos_descargados(self, informe, crear_ficheros):
+        """The soils have been downloaded: added to QGIS and chosen as the soil map (column Soil_ID); the Soil and Soil
+        layers files are created and set in Processing if asked"""
+        ruta = informe["destino"]
+        capa = QgsVectorLayer(f"{ruta}|layername={descarga_suelos.CAPA}", "Soils (SoilGrids)", "ogr")
+        if not capa.isValid():
+            self.warning_message(f"The soils were downloaded to {ruta}, but QGIS could not open them.", tipo="error")
+            return
+        colores = ["#c69c6d", "#8c6239", "#e2c799", "#a67c52", "#d9b382", "#6b4e2e", "#f0dcb4", "#b5895a"]
+        categorias = []
+        for n, suelo in enumerate(informe["suelos"]):
+            simbolo = QgsSymbol.defaultSymbol(capa.geometryType())
+            simbolo.setColor(QColor(colores[n % len(colores)]))
+            categorias.append(QgsRendererCategory(suelo["Soil_ID"], simbolo,
+                                                  f"{suelo['Soil_ID']} (group {suelo['Hydrologic_Soil_Group']})"))
+        capa.setRenderer(QgsCategorizedSymbolRenderer(descarga_suelos.CAMPO_ID, categorias))
+        self.anadir_capa_ordenada(capa, "soil")
+        self.seleccionar_capa_combo(self.dlg.cbSoil, capa.id())
+        self.cambios_suelo()
+        indice = self.dlg.cbColumnSoil.findText(descarga_suelos.CAMPO_ID)
+        if indice >= 0:
+            self.dlg.cbColumnSoil.setCurrentIndex(indice)
+            try:
+                self.etiquetar_capa_columna(self.dlg.cbSoil, self.dlg.cbColumnSoil)
+            except Exception:
+                pass
+        texto = (f"Soils downloaded and chosen as the soil map (column {descarga_suelos.CAMPO_ID})\n\n"
+                 f"{descarga_suelos.texto_suelos(informe)}.\nSource: SoilGrids 2.0 (ISRIC, 250 m, CC BY 4.0); "
+                 f"estimated hydraulic properties, K factor and hydrologic group.\nFile: {ruta}")
+        if informe["rellenadas"] > 0.005:
+            texto += (f"\n\n{informe['rellenadas']:.0%} of the area has no SoilGrids data (cities, water): the "
+                      "neighbouring soil was used there.")
+        if crear_ficheros:
+            carpeta = os.path.join(self.direccion, "Processing_inputs", "general")
+            try:
+                ruta_suelo, ruta_capas = descarga_suelos.escribir_suelos(carpeta, informe)
+            except OSError as e:
+                self.warning_message(texto + f"\n\nThe soil files could not be written in {carpeta}: {e}", tipo="error")
+                return
+            self.poner_fichero_procesamiento(self.inputs.l_43, ruta_suelo)
+            self.poner_fichero_procesamiento(self.inputs.l_44, ruta_capas)
+            self.actualizar_tarjetas_procesamiento()
+            texto += (f"\n\nSoil files created and set in the Soils section of Processing ({os.path.basename(ruta_suelo)}, "
+                      f"{os.path.basename(ruta_capas)}). Check above all the hydrologic group: it is estimated from "
+                      "the soil texture and it decides the curve number.")
+        self.warning_message(texto, tipo="success")
+
+    def boton_descarga_usos(self):
+        """Button under the management map of Preprocessing to download the land cover of the area of the DEM (ESA
+        WorldCover) as the management map, with starting management files for Processing (descarga_usos.py)"""
+        d = self.dlg
+        #La descarga de la cobertura (WorldCover) está dentro de la ventana de las parcelas de la PAC (paso 3); el
+        #botón propio se quitó a petición del usuario (abrir_descarga_usos queda sin botón)
+        #Mapa de manejo desde las parcelas de la PAC (manejo_pac.py)
+        boton_pac = QtWidgets.QPushButton(QIcon(os.path.join(self.plugin_directory, "images", "management.svg")),
+                                          " Management from CAP parcels...")
+        boton_pac.setObjectName("pb_management_cap")
+        boton_pac.setIconSize(QSize(18, 18))
+        boton_pac.setToolTip("Download the parcels declared in the CAP (Common Agricultural Policy) in the area of the "
+                             "DEM (Spain, FEGA), or use any parcel map with the crop of each year, and make the "
+                             "management map from them (one polygon and one named field per parcel, with its real "
+                             "crop rotation) and the management and crop files for the Processing tab.")
+        self.apply_flat_icon_style([boton_pac])
+        boton_pac.clicked.connect(self.abrir_manejo_pac)
+        fila = QHBoxLayout()
+        fila.addWidget(boton_pac)
+        fila.addStretch(1)
+        padre = d.hl_cbColumnMan.parent()
+        padre.insertLayout(padre.indexOf(d.hl_cbColumnMan) + 1, fila)
+        d.pb_management_cap = boton_pac
+
+    def abrir_descarga_usos(self):
+        """Window to download the land cover of the area of the DEM (descarga_usos.crear_ventana)"""
+        self.comprobar_proyecto_elegido()
+        dem = self.capa_seleccionada(self.dlg.comboBox)
+        if dem is None:
+            raise AvisoUsuario("Choose the DEM raster first (or download it with \"Download DEM of an area...\"): the "
+                               "land cover is downloaded for the area of the DEM.")
+        ruta_dem = dem.dataProvider().dataSourceUri().split("|")[0]
+        if not os.path.isfile(ruta_dem):
+            raise AvisoUsuario(f"The DEM raster must be a file on the computer; {ruta_dem} is not.")
+        ventana = getattr(self, "ventana_descarga_usos", None)
+        if ventana is not None and ventana.isVisible():
+            ventana.raise_()
+            ventana.activateWindow()
+            return
+        lineas = {"manfield": self.inputs.l_34, "mansched": self.inputs.l_36, "non_crop": self.inputs.l_37,
+                  "run_curve": self.inputs.l_42, "crop": self.inputs.l_26, "crop_growth": self.inputs.l_27,
+                  "manoper": self.inputs.l_35, "fert_app": self.inputs.l_29, "fert_ref": self.inputs.l_30}
+        ya = [os.path.basename(l.text().strip()) for l in lineas.values() if l.text().strip()]
+        carpeta = os.path.join(self.direccion, "Preprocessing_inputs")
+        os.makedirs(carpeta, exist_ok=True)
+
+        def terminado(informe, crear_manejo):
+            self.usos_descargados(informe, crear_manejo, lineas)
+
+        self.ventana_descarga_usos = descarga_usos.crear_ventana(
+            self.dlg, self.modern_panel_stylesheet([]), ruta_dem, dem.name(), carpeta, ya, terminado)
+        self.ventana_descarga_usos.show()
+
+    def abrir_manejo_pac(self):
+        """Window to make the management map from the CAP parcels of several years (manejo_pac.crear_ventana)"""
+        self.comprobar_proyecto_elegido()
+        dem = self.capa_seleccionada(self.dlg.comboBox)
+        if dem is None:
+            raise AvisoUsuario("Choose the DEM raster first (or download it with \"Download DEM of an area...\"): only "
+                               "the parcels in the area of the DEM are used.")
+        ruta_dem = dem.dataProvider().dataSourceUri().split("|")[0]
+        if not os.path.isfile(ruta_dem):
+            raise AvisoUsuario(f"The DEM raster must be a file on the computer; {ruta_dem} is not.")
+        ventana = getattr(self, "ventana_manejo_pac", None)
+        if ventana is not None and ventana.isVisible():
+            ventana.raise_()
+            ventana.activateWindow()
+            return
+        lineas = {"manfield": self.inputs.l_34, "mansched": self.inputs.l_36, "non_crop": self.inputs.l_37,
+                  "run_curve": self.inputs.l_42, "crop": self.inputs.l_26, "crop_growth": self.inputs.l_27,
+                  "manoper": self.inputs.l_35, "fert_app": self.inputs.l_29, "fert_ref": self.inputs.l_30}
+        ya = [os.path.basename(l.text().strip()) for l in lineas.values() if l.text().strip()]
+        carpeta = os.path.join(self.direccion, "Preprocessing_inputs")
+        os.makedirs(carpeta, exist_ok=True)
+
+        def terminado(informe, crear_manejo):
+            self.manejo_pac_creado(informe, crear_manejo, lineas)
+
+        self.ventana_manejo_pac = manejo_pac.crear_ventana(
+            self.dlg, self.modern_panel_stylesheet([]), ruta_dem, dem.name(), carpeta, ya, terminado,
+            anadir_usos=self.capa_usos)
+        self.ventana_manejo_pac.show()
+
+    def manejo_pac_creado(self, informe, crear_manejo, lineas):
+        """The management map from the CAP parcels has been made: added to QGIS (colored by the crop of the reference
+        year) and chosen as the management map (column Mgmt_ID); the management files are created and set in
+        Processing if asked"""
+        ruta = informe["destino"]
+        capa = QgsVectorLayer(f"{ruta}|layername={manejo_pac.CAPA}", "Management (CAP parcels)", "ogr")
+        if not capa.isValid():
+            self.warning_message(f"The management map was written to {ruta}, but QGIS could not open it.", tipo="error")
+            return
+        colores = dict(self.COLORES_WORLDCOVER)
+        colores.update(cultivos.colores())
+        color_wc = {c[2]: colores.get(codigo, "#cccccc") for codigo, c in descarga_usos.CLASE.items()}
+        nombre_wc = {c[2]: c[1] for c in descarga_usos.CLASE.values()}
+        categorias = []
+        valores = sorted({str(f["Crop_type"]) for f in capa.getFeatures()})
+        for valor in valores:
+            simbolo = QgsSymbol.defaultSymbol(capa.geometryType())
+            if valor in color_wc and valor not in cultivos.CULTIVO and valor not in manejo_pac.NO_CULTIVOS:
+                simbolo.setColor(QColor(color_wc[valor]))
+                etiqueta = f"{nombre_wc[valor]} (outside the parcels)"
+            else:
+                simbolo.setColor(QColor(manejo_pac.color_tipo(valor)))
+                etiqueta = manejo_pac.nombre_tipo(valor) if (valor in cultivos.CULTIVO or
+                                                              valor in manejo_pac.NO_CULTIVOS) else valor
+            simbolo.symbolLayer(0).setStrokeColor(QColor("#5a5a5a"))
+            simbolo.symbolLayer(0).setStrokeWidth(0.1)
+            categorias.append(QgsRendererCategory(valor, simbolo, etiqueta))
+        capa.setRenderer(QgsCategorizedSymbolRenderer("Crop_type", categorias))
+        #Sin etiquetas: son miles de parcelas y los nombres tapaban el mapa (los colores ya dicen el cultivo). La marca
+        #hace que el plugin tampoco la etiquete después (al elegir la columna, estilizar los mapas o cargar el proyecto)
+        capa.setCustomProperty(self.PROPIEDAD_SIN_ETIQUETAS, True)
+        self.anadir_capa_ordenada(capa, "management")
+        self.seleccionar_capa_combo(self.dlg.cbMan, capa.id())
+        self.cambios_manejo()
+        indice = self.dlg.cbColumnMan.findText(manejo_pac.CAMPO_ID)
+        if indice >= 0:
+            self.dlg.cbColumnMan.setCurrentIndex(indice)
+        texto = (f"Management map made from the CAP parcels and chosen as the management map (column "
+                 f"{manejo_pac.CAMPO_ID}; colors: crop of {informe['referencia']}; the column Crops has the crop of "
+                 f"every year)\n\n{manejo_pac.texto_informe(informe)}\nFile: {ruta}")
+        if crear_manejo:
+            carpeta = os.path.join(self.direccion, "Processing_inputs", "general")
+            try:
+                rutas = manejo_pac.escribir_manejo(carpeta, informe["filas"])
+            except OSError as e:
+                self.warning_message(texto + f"\n\nThe management files could not be written in {carpeta}: {e}",
+                                     tipo="error")
+                return
+            for clave, linea in lineas.items():
+                if clave in rutas:
+                    self.poner_fichero_procesamiento(linea, rutas[clave])
+            self.actualizar_tarjetas_procesamiento()
+            texto += ("\n\nManagement files created and set in the Land management section of Processing ("
+                      + ", ".join(os.path.basename(r) for r in rutas.values()) + "). The crops come from the CAP, but "
+                      "the operations and their dates are the typical calendar of each crop: review them (\"Management "
+                      "calendar\" draws every schedule). Set the simulation years inside the CAP years, or the "
+                      "rotation is repeated.")
+            if informe["ids_relleno_sin_filas"]:
+                texto += ("\n\nThe fill layer has management IDs with no rows in the new files (add them to the "
+                          "Management field file): " + ", ".join(informe["ids_relleno_sin_filas"][:15])
+                          + (" ..." if len(informe["ids_relleno_sin_filas"]) > 15 else ""))
+        self.warning_message(texto, tipo="success")
+
+    def capa_usos(self, informe):
+        """Adds the downloaded land cover (descarga_usos.descargar_usos) to QGIS, one color per class. The layer, or
+        None if QGIS cannot open it"""
+        ruta = informe["destino"]
+        capa = QgsVectorLayer(f"{ruta}|layername={descarga_usos.CAPA}", "Land cover (WorldCover)", "ogr")
+        if not capa.isValid():
+            return None
+        #Estilo: un color por clase, los de la leyenda de WorldCover
+        colores = dict(self.COLORES_WORLDCOVER)
+        colores.update(cultivos.colores())
+        categorias = []
+        for codigo in sorted(informe["clases"]):
+            _, nombre, ident, *_ = descarga_usos.CLASE[codigo]
+            simbolo = QgsSymbol.defaultSymbol(capa.geometryType())
+            simbolo.setColor(QColor(colores.get(codigo, "#cccccc")))
+            categorias.append(QgsRendererCategory(ident, simbolo, f"{nombre} ({ident})"))
+        capa.setRenderer(QgsCategorizedSymbolRenderer(descarga_usos.CAMPO_ID, categorias))
+        self.anadir_capa_ordenada(capa, "management")
+        return capa
+
+    def usos_descargados(self, informe, crear_manejo, lineas):
+        """The land cover has been downloaded: it is added to QGIS and chosen as the management map (column
+        Mgmt_ID); the starting management files are created and set in Processing if asked"""
+        ruta = informe["destino"]
+        capa = self.capa_usos(informe)
+        if capa is None:
+            self.warning_message(f"The land cover was downloaded to {ruta}, but QGIS could not open it.", tipo="error")
+            return
+        self.seleccionar_capa_combo(self.dlg.cbMan, capa.id())
+        self.cambios_manejo()
+        indice = self.dlg.cbColumnMan.findText(descarga_usos.CAMPO_ID)
+        if indice >= 0:
+            self.dlg.cbColumnMan.setCurrentIndex(indice)
+            try:
+                self.etiquetar_capa_columna(self.dlg.cbMan, self.dlg.cbColumnMan)
+            except Exception:
+                pass
+        texto = (f"Land cover downloaded and chosen as the management map (column {descarga_usos.CAMPO_ID})\n\n"
+                 f"{descarga_usos.texto_clases(informe)}.\n{informe['poligonos']:,} polygons, cells of "
+                 f"{informe['celda']:g} m. Source: ESA WorldCover 10 m 2021 (CC BY 4.0).\nFile: {ruta}")
+        if informe.get("fuente_cultivos") and not informe.get("motivo_cultivos"):
+            texto += f"\nCrop types: {informe['fuente_cultivos']}."
+        elif informe.get("motivo_cultivos"):
+            texto += f"\n\nCropland was not split into crop types: {informe['motivo_cultivos']}."
+        if crear_manejo:
+            carpeta = os.path.join(self.direccion, "Processing_inputs", "general")
+            try:
+                rutas = descarga_usos.escribir_manejo(carpeta, list(informe["clases"]))
+            except OSError as e:
+                self.warning_message(texto + f"\n\nThe management files could not be written in {carpeta}: {e}",
+                                     tipo="error")
+                return
+            for clave, linea in lineas.items():
+                if clave in rutas:
+                    self.poner_fichero_procesamiento(linea, rutas[clave])
+            self.actualizar_tarjetas_procesamiento()
+            texto += ("\n\nStarting management files created and set in the Land management section of Processing ("
+                      + ", ".join(os.path.basename(r) for r in rutas.values()) + "). Their values are approximate: "
+                      "review them, and give cropland its real crop rotation (the crop types have one crop every "
+                      "year with a typical calendar).")
+        self.warning_message(texto, tipo="success")
+
+    def abrir_descarga_dem(self):
+        """Window to download the DEM of an area (descarga_dem.crear_ventana). The .asc goes to Preprocessing_inputs"""
+        self.comprobar_proyecto_elegido()
+        ventana = getattr(self, "ventana_descarga_dem", None)
+        if ventana is not None and ventana.isVisible():
+            ventana.raise_()
+            ventana.activateWindow()
+            return
+        carpeta = os.path.join(self.direccion, "Preprocessing_inputs")
+        self.ventana_descarga_dem = descarga_dem.crear_ventana(
+            self.iface, self.dlg, self.modern_panel_stylesheet([]), carpeta, self.dem_descargado, [self.dlg])
+        self.ventana_descarga_dem.show()
+
+    def dem_descargado(self, informe):
+        """The DEM has been downloaded: it is added to QGIS and chosen as the DEM raster of Preprocessing"""
+        ruta = informe["destino"]
+        capa = QgsRasterLayer(ruta, os.path.splitext(os.path.basename(ruta))[0])
+        if not capa.isValid():
+            self.warning_message(f"The DEM was downloaded to {ruta}, but QGIS could not open it.", tipo="error")
+            return
+        self.anadir_capa_ordenada(capa, "dem")
+        self.seleccionar_capa_combo(self.dlg.comboBox, capa.id())
+        self.ofrecer_crs_del_dem(capa.crs())
+        detalles = (f"Source: {informe['fuente']}\nSize: {informe['ncol']:,} x {informe['nfil']:,} cells of "
+                    f"{informe['celda']:g} m, in EPSG:{informe['epsg']} (meters)\nElevation: {informe['z_min']:.0f} "
+                    f"to {informe['z_max']:.0f} m\nFile: {ruta}")
+        if informe["rellenado"] > 0:
+            detalles += (f"\n\n{informe['rellenado']:.0%} of the area was outside the coverage of that source and was "
+                         "filled with Copernicus (30 m, less detailed; it includes the height of trees and buildings).")
+        if informe["sin_datos"] > 0:
+            detalles += (f"\n\n{informe['sin_datos']:.0%} of the area has no data (sea, or no source covers it); "
+                         "TopAGNPS treats it as outside the watershed.")
+        self.warning_message("DEM downloaded and chosen as the DEM raster\n\n" + detalles + "\n\nNext: set the outlet "
+                             "and press Execute. If the watershed reaches the edge of the DEM, the plugin will warn you.",
+                             tipo="success")
+
+    def ofrecer_crs_del_dem(self, crs_dem):
+        """After downloading the DEM: if the QGIS project is in another CRS (e.g. Web Mercator, from an OpenStreetMap
+        background), offers to change it to the one of the DEM. The plugin works in the CRS of the DEM anyway (outlet,
+        cells, soils, land cover...), so it isn't required, but with the project in it the measurements of QGIS are in
+        real meters (in Web Mercator they are 30-40% longer in Spain). A project without CRS gets it directly"""
+        proyecto = QgsProject.instance()
+        if not crs_dem.isValid() or proyecto.crs() == crs_dem:
+            return
+        if not proyecto.crs().isValid():
+            proyecto.setCrs(crs_dem)
+            return
+        caja = QMessageBox(self.iface.mainWindow())
+        caja.setWindowTitle("Coordinate reference system")
+        caja.setIcon(QMessageBox.Icon.Question)
+        caja.setText(f"Change the CRS of the QGIS project to the one of the DEM ({crs_dem.authid()})?")
+        caja.setInformativeText(
+            f"The project is in {proyecto.crs().authid() or proyecto.crs().description()} and the DEM in "
+            f"{crs_dem.authid()} ({crs_dem.description()}), in meters. The plugin always works in the CRS of the DEM "
+            "(outlet, cells, soils, land cover), so the results are the same either way. With the project in the CRS "
+            "of the DEM, distances and areas measured in QGIS are in real meters. Background maps such as "
+            "OpenStreetMap are still shown, reprojected.")
+        si = caja.addButton("Change project CRS", QMessageBox.ButtonRole.AcceptRole)
+        caja.addButton("Keep current", QMessageBox.ButtonRole.RejectRole)
+        caja.setDefaultButton(si)
+        caja.setStyleSheet(self.modern_panel_stylesheet([]))
+        caja.exec()
+        if caja.clickedButton() is si:
+            proyecto.setCrs(crs_dem)
+
+    def ayuda_vegetacion(self):
+        """Riparian buffers section of Preprocessing: a short explanation under its title and a button with the guide to
+        prepare the buffer and vegetation rasters (from the AgBuf manual and the Ohio example). Before, the section only
+        had the fields, and it wasn't said anywhere that the rasters have to be .asc on the grid of the DEM, nor that
+        the buffer pixels must be 2"""
+        d = self.dlg
+        texto = QLabel("Optional. A riparian buffer is a strip of grass or forest along the channels that traps part "
+                       "of the sediment and nutrients carried by the runoff. To include them, AgBuf needs two rasters "
+                       "on the same grid as the DEM: where the buffers are, and their vegetation. Make them from the "
+                       "land cover (after a first TopAGNPS run, which finds the channels) or prepare your own. "
+                       "Untick 'Simulate riparian buffers' if there are none.")
+        texto.setObjectName("label_vegetation_help")
+        texto.setWordWrap(True)
+        texto.setStyleSheet("color: #55606b;")
+        boton = QtWidgets.QPushButton(QIcon(os.path.join(self.plugin_directory, "images", "info_small.svg")),
+                                      " How to prepare the rasters...")
+        boton.setObjectName("pb_vegetation_help")
+        boton.setToolTip("Step-by-step guide: what the buffer and vegetation rasters must contain, how to create them "
+                         "in QGIS and how the result is used in the Processing tab")
+        self.apply_flat_icon_style([boton])
+        boton.clicked.connect(self.mostrar_guia_vegetacion)
+        #Rasters hechos a partir de la cobertura de WorldCover (la misma de "Management from CAP parcels")
+        boton_wc = QtWidgets.QPushButton(QIcon(os.path.join(self.plugin_directory, "images", "vegetation.svg")),
+                                         " Make the rasters from the land cover...")
+        boton_wc.setObjectName("pb_vegetation_landcover")
+        boton_wc.setIconSize(QSize(18, 18))
+        boton_wc.setToolTip("Makes the buffer and vegetation rasters from the ESA WorldCover land cover: forest and "
+                            "grass within a distance of the channels of TopAGNPS")
+        self.apply_flat_icon_style([boton_wc])
+        boton_wc.clicked.connect(self.abrir_vegetacion_cobertura)
+        fila = QHBoxLayout()
+        fila.addWidget(boton_wc)
+        fila.addWidget(boton)
+        fila.addStretch(1)
+        d.pb_vegetation_landcover = boton_wc
+        disposicion = d.verticalLayout_vegetation
+        indice = disposicion.indexOf(d.check_agbuf) + 1
+        disposicion.insertWidget(indice, texto)
+        disposicion.insertLayout(indice + 1, fila)
+        d.label_vegetation_help = texto
+        d.pb_vegetation_help = boton
+
+    def cobertura_raster_existente(self, ruta_dem):
+        """The newest land cover raster downloaded in Preprocessing_inputs (land_cover_WorldCover*.tif, saved by
+        descarga_usos next to its GeoPackage) that covers the DEM, or None"""
+        carpeta = os.path.join(self.direccion, "Preprocessing_inputs")
+        if not os.path.isdir(carpeta):
+            return None
+        ds = gdal.Open(ruta_dem)
+        x0, dx, _, y1, _, dy = ds.GetGeoTransform()
+        dem = (x0, y1 + ds.RasterYSize * dy, x0 + ds.RasterXSize * dx, y1)
+        ds = None
+        candidatos = sorted((os.path.join(carpeta, n) for n in os.listdir(carpeta)
+                             if n.lower().startswith("land_cover_worldcover") and n.lower().endswith(".tif")),
+                            key=os.path.getmtime, reverse=True)
+        for ruta in candidatos:
+            ds = gdal.Open(ruta)
+            if ds is None:
+                continue
+            x0, dx, _, y1, _, dy = ds.GetGeoTransform()
+            lim = (x0, y1 + ds.RasterYSize * dy, x0 + ds.RasterXSize * dx, y1)
+            ds = None
+            tolerancia = 2 * abs(dx)
+            if lim[0] <= dem[0] + tolerancia and lim[1] <= dem[1] + tolerancia and \
+                    lim[2] >= dem[2] - tolerancia and lim[3] >= dem[3] - tolerancia:
+                return ruta
+        return None
+
+    def abrir_vegetacion_cobertura(self):
+        """Window to make the buffer and vegetation rasters of AgBuf from the WorldCover land cover
+        (vegetacion_buffers.py). The land cover is the one downloaded with "Management from CAP parcels" (it is
+        downloaded here if there is none, and then that window finds it too)"""
+        self.comprobar_proyecto_elegido()
+        dem = self.capa_seleccionada(self.dlg.comboBox)
+        if dem is None:
+            raise AvisoUsuario("Choose the DEM raster first: the rasters are made on the grid of the DEM.")
+        ruta_dem = dem.dataProvider().dataSourceUri().split("|")[0]
+        if not os.path.isfile(ruta_dem):
+            raise AvisoUsuario(f"The DEM raster must be a file on the computer; {ruta_dem} is not.")
+        ruta_tramos = os.path.join(self.direccion, "Preprocessing_outputs", vegetacion_buffers.FICHERO_TRAMOS)
+        carpeta = os.path.join(self.direccion, "Preprocessing_inputs")
+        os.makedirs(carpeta, exist_ok=True)
+        cobertura = self.cobertura_raster_existente(ruta_dem)
+
+        dialogo = QtWidgets.QDialog(self.dlg)
+        dialogo.setWindowTitle("Riparian buffers from the land cover")
+        dialogo.setStyleSheet(self.modern_panel_stylesheet([]))
+        dialogo.setMinimumWidth(560)
+        caja = QVBoxLayout(dialogo)
+
+        def etiqueta(texto, estilo="color: #55606b;"):
+            e = QLabel(texto)
+            e.setWordWrap(True)
+            e.setStyleSheet(estilo)
+            caja.addWidget(e)
+            return e
+
+        etiqueta("Makes the two rasters of AgBuf on the grid of the DEM, as .asc files:<br>"
+                 "&nbsp;&bull; <b>Vegetation</b>, from the ESA WorldCover 10 m land cover: <b>forest = 1</b> (tree "
+                 "cover, shrubland, mangroves) and <b>grass = 2</b> (grassland, herbaceous wetland, moss).<br>"
+                 "&nbsp;&bull; <b>Buffer</b> (value 2): the forest and grass pixels within the width below from a "
+                 "channel of TopAGNPS.<br>"
+                 "Then both are chosen in this section, with Forest value 1 and Grass value 2.")
+        ok, mal = "color: #2e7d32;", "color: #a83232;"
+        if cobertura:
+            etiqueta(f"<b>Land cover:</b> {os.path.basename(cobertura)} (already downloaded).", ok)
+        else:
+            etiqueta("<b>Land cover:</b> not downloaded yet; it is downloaded now (it is also used by \"Management "
+                     "from CAP parcels\").", "")
+        hay_tramos = os.path.isfile(ruta_tramos)
+        if hay_tramos:
+            etiqueta(f"<b>Channels:</b> {vegetacion_buffers.FICHERO_TRAMOS} of the last TopAGNPS run.", ok)
+        else:
+            etiqueta("<b>Channels:</b> not found. The buffers go along the channels, which TopAGNPS finds: run "
+                     "TopAGNPS once without riparian buffers (Execute, with Execute TopAGNPS ticked), then come back "
+                     "here.", mal)
+        fila = QHBoxLayout()
+        fila.addWidget(QLabel("Buffer width, from the channel (m)"))
+        ancho = QtWidgets.QSpinBox()
+        ancho.setRange(5, 500)
+        ancho.setValue(30)
+        ancho.setToolTip("Forest and grass at this distance or less from a channel are riparian buffers")
+        fila.addWidget(ancho)
+        fila.addStretch(1)
+        caja.addLayout(fila)
+        estado = etiqueta("")
+        botones = QHBoxLayout()
+        botones.addStretch(1)
+        crear = QtWidgets.QPushButton("Create")
+        crear.setEnabled(hay_tramos)
+        cerrar = QtWidgets.QPushButton("Close")
+        botones.addWidget(crear)
+        botones.addWidget(cerrar)
+        caja.addLayout(botones)
+        cerrar.clicked.connect(dialogo.reject)
+        tarea = {"t": None}
+
+        def hacer_rasters(ruta_cobertura):
+            try:
+                informe = vegetacion_buffers.crear_rasters(
+                    ruta_dem, ruta_cobertura, ruta_tramos, ancho.value(),
+                    descarga_usos.nombre_libre(carpeta, "buffer_WorldCover", ".asc"),
+                    descarga_usos.nombre_libre(carpeta, "vegetation_WorldCover", ".asc"))
+            except vegetacion_buffers.ErrorVegetacion as e:
+                estado.setText(f"<span style='{mal}'>{e}</span>")
+                crear.setEnabled(True)
+                return
+            capas = {}
+            for clave, nombre in (("buffer", "Riparian buffers (WorldCover)"),
+                                  ("vegetacion", "Buffer vegetation (WorldCover)")):
+                capa = QgsRasterLayer(informe[clave], nombre)
+                capa.setCrs(dem.crs())
+                self.anadir_capa_ordenada(capa, clave if clave == "buffer" else "vegetation")
+                capas[clave] = capa
+            self.seleccionar_capa_combo(self.dlg.comboBox_2, capas["buffer"].id())
+            self.seleccionar_capa_combo(self.dlg.comboBox_3, capas["vegetacion"].id())
+            self.dlg.check_agbuf.setChecked(True)
+            self.dlg.line_forest.setText(str(vegetacion_buffers.VALOR_BOSQUE))
+            self.dlg.line_grass.setText(str(vegetacion_buffers.VALOR_HIERBA))
+            for linea in (self.dlg.line_forest, self.dlg.line_grass):
+                linea.setModified(True)
+            self.instantiate_buffer()
+            self.instantiate_vegetation()
+            dialogo.accept()
+            self.warning_message(
+                f"Riparian buffer rasters made from the land cover and chosen in Riparian buffers (Forest value "
+                f"{vegetacion_buffers.VALOR_BOSQUE}, Grass value {vegetacion_buffers.VALOR_HIERBA}): "
+                f"{informe['bosque_ha']:,.1f} ha of forest and {informe['hierba_ha']:,.1f} ha of grass within "
+                f"{informe['ancho']} m of the channels.\nFiles: {os.path.basename(informe['buffer'])}, "
+                f"{os.path.basename(informe['vegetacion'])} (in Preprocessing_inputs).\n\nRun TopAGNPS again "
+                "(Execute) so that AgBuf uses them.", tipo="success")
+
+        def usos_listos(excepcion, informe=None):
+            tarea["t"] = None
+            if isinstance(excepcion, descarga_usos.Cancelado) or (excepcion is None and informe is None):
+                estado.setText("Download cancelled.")
+                crear.setEnabled(True)
+                return
+            if excepcion is not None:
+                mensaje = str(excepcion) if isinstance(excepcion, descarga_usos.ErrorDescarga) else \
+                    f"Unexpected error while downloading the land cover: {excepcion}"
+                estado.setText(f"<span style='{mal}'>{mensaje}</span>")
+                crear.setEnabled(True)
+                return
+            self.capa_usos(informe)
+            if not informe.get("raster"):
+                estado.setText(f"<span style='{mal}'>The land cover raster could not be saved.</span>")
+                crear.setEnabled(True)
+                return
+            estado.setText("Making the rasters...")
+            QtWidgets.QApplication.processEvents()
+            hacer_rasters(informe["raster"])
+
+        def pulsar_crear():
+            crear.setEnabled(False)
+            ruta = self.cobertura_raster_existente(ruta_dem)
+            if ruta:
+                estado.setText("Making the rasters...")
+                QtWidgets.QApplication.processEvents()
+                hacer_rasters(ruta)
+                return
+            destino = descarga_usos.nombre_libre(carpeta, "land_cover_WorldCover", ".gpkg")
+            textos = {"t": "Downloading the land cover..."}
+
+            def trabajo(t, destino):
+                def progreso(fraccion, texto):
+                    textos["t"] = texto
+                    t.setProgress(fraccion * 100)
+                return descarga_usos.descargar_usos(ruta_dem, destino, 1.0, progreso, t.isCanceled)
+
+            tarea["t"] = QgsTask.fromFunction("Downloading land cover", trabajo, destino, on_finished=usos_listos)
+            tarea["t"].progressChanged.connect(lambda v: estado.setText(f"{textos['t']} ({v:.0f} %)"))
+            estado.setText(textos["t"])
+            QgsApplication.taskManager().addTask(tarea["t"])
+
+        crear.clicked.connect(pulsar_crear)
+        dialogo.rejected.connect(lambda: tarea["t"].cancel() if tarea["t"] is not None else None)
+        dialogo.show()
+        self.ventana_vegetacion = dialogo
+
+    def mostrar_guia_vegetacion(self):
+        """Guide to prepare the rasters of AgBuf (Documentation/AGBUF_User_Manual.pdf)"""
+        dialogo = QtWidgets.QDialog(self.dlg)
+        dialogo.setWindowTitle("Riparian buffers: how to prepare the rasters")
+        dialogo.setStyleSheet(self.modern_panel_stylesheet([]))
+        dialogo.resize(640, 640)
+        disposicion = QVBoxLayout(dialogo)
+        guia = QtWidgets.QTextBrowser()
+        guia.setOpenExternalLinks(False)
+        guia.setHtml(
+            "<h3>What AgBuf does</h3>"
+            "<p>AgBuf (run by TopAGNPS after the watershed is delineated) finds where the runoff of each cell crosses a "
+            "riparian buffer before reaching a channel, and how much sediment and nutrients the buffer can trap. It "
+            "writes the <b>Riparian buffer data</b> file of AnnAGNPS. It only runs if <b>both</b> rasters are "
+            "selected.</p>"
+            "<h3>1. Buffer raster: where the buffers are</h3>"
+            "<ul><li>Pixels that are buffer must have the value <b>2</b>. Everything else, NoData (or any other "
+            "value).</li>"
+            "<li>Format <b>ASCII grid (.asc)</b> and exactly the <b>same grid as the DEM</b>: same cell size, same "
+            "number of rows and columns, same corner. Otherwise AgBuf stops with an error.</li></ul>"
+            "<h3>2. Vegetation raster: what grows in them</h3>"
+            "<ul><li>Same format and grid as the DEM.</li>"
+            "<li>Each buffer pixel has a value for its vegetation. AgBuf only knows <b>forest</b> and <b>grass</b>: "
+            "use one value for each (e.g. 1 = forest, 2 = grass).</li>"
+            "<li>Type those values in <b>Forest value</b> and <b>Grass value</b> (at least one of the two).</li></ul>"
+            "<h3>3. How to create them in QGIS</h3>"
+            "<ol><li>Have the buffers as polygons (draw them, or from a land-use map), with a column with the "
+            "vegetation code (e.g. 1 or 2).</li>"
+            "<li><b>Raster &gt; Conversion &gt; Rasterize (Vector to Raster)</b>:<br>"
+            "- buffer raster: <b>A fixed value to burn</b> = 2;<br>"
+            "- vegetation raster: <b>Field to use for a burn-in value</b> = the vegetation column;<br>"
+            "- <b>Output raster size units</b> = Georeferenced units, width and height = the cell size of the DEM, "
+            "and <b>Output extent</b> = calculated from the DEM layer.</li>"
+            "<li>Save each result as .asc: right click on the layer &gt; <b>Export &gt; Save As...</b>, format "
+            "<b>Arc/Info ASCII Grid</b>, with the extent of the DEM layer.</li>"
+            "<li>Load both .asc in QGIS and check that they overlap the DEM pixel by pixel.</li></ol>"
+            "<h3>4. Optional thresholds</h3>"
+            "<ul><li><b>Cell threshold</b> (rasters): a flow path that drains more rasters than this into the buffer "
+            "is concentrated flow and crosses it without being trapped.</li>"
+            "<li><b>Reach threshold</b> (m): minimum width of the buffer on both sides of a reach for it to count as a "
+            "buffer of that reach. By default, half the raster width.</li></ul>"
+            "<h3>5. Run it and use the result</h3>"
+            "<ul><li>Press <b>Execute</b> with <b>Execute TopAGNPS</b> ticked: AgBuf runs after the watershed "
+            "delineation.</li>"
+            "<li>In the <b>Processing</b> tab, Watershed card, tick the <b>TopAGNPS</b> box of <b>Riparian "
+            "buffers</b> to use the file created by AgBuf.</li>"
+            "<li>If ephemeral gullies are simulated, AgBuf also adds to them how much the buffers trap; a gully that "
+            "starts inside a buffer is switched off.</li></ul>"
+            "<h3>Example</h3>"
+            "<p><b>Start from example</b> (top of this tab) loads the Ohio example, with a buffer.asc (value 2 in the "
+            "buffers) and a vegetation.asc where those pixels are 2, and <b>Grass value</b> = 2: all its buffers are "
+            "grass.</p>")
+        disposicion.addWidget(guia)
+        botones = QHBoxLayout()
+        manual = QtWidgets.QPushButton(QIcon(os.path.join(self.plugin_directory, "images", "documentation.svg")),
+                                       " AgBuf manual (PDF)")
+        self.apply_flat_icon_style([manual])
+        manual.clicked.connect(lambda: os.startfile(os.path.join(self.plugin_directory, "Documentation",
+                                                                 "AGBUF_User_Manual.pdf")))
+        cerrar = QtWidgets.QPushButton("Close")
+        cerrar.clicked.connect(dialogo.accept)
+        botones.addWidget(manual)
+        botones.addStretch(1)
+        botones.addWidget(cerrar)
+        disposicion.addLayout(botones)
+        dialogo.exec()
+
+    def botones_resultados(self):
+        """Adds a button at the left of Execute/Cancel of the Preprocessing and Processing tabs that opens the Outputs window
+        on its tab (TopAGNPS or AnnAGNPS outputs)"""
+        icono = QIcon(":/plugins/qannagnps/images/outputs.svg")
+        for nombre, ok, texto, pestana, ayuda in (
+                ("button_results_pre", "pushButton_6", " TopAGNPS outputs", "topagnps",
+                 "Open the Outputs window on its TopAGNPS tab, to add the layers created by TopAGNPS (cells, reaches, "
+                 "boundary...) to the map. Also the Outputs button of the QGIS toolbar"),
+                ("button_results_proc", "pushButton_4", " AnnAGNPS outputs", "annagnps",
+                 "Open the Outputs window with the maps and graphs of the AnnAGNPS results (runoff, erosion, nutrients...). "
+                 "Also the Outputs button of the QGIS toolbar")):
+            boton = QtWidgets.QPushButton(icono, texto)
+            boton.setObjectName(nombre)
+            boton.setToolTip(ayuda)
+            boton.clicked.connect(lambda _=False, p=pestana: self.outputs(p))
+            setattr(self.dlg, nombre, boton)
+            #Acción secundaria (en claro): el azul queda para Execute
+            self.apply_flat_icon_style([boton])
+            for disposicion in self.dlg.findChildren(QtWidgets.QLayout):
+                if disposicion.indexOf(getattr(self.dlg, ok)) >= 0:
+                    disposicion.insertWidget(0, boton)
+                    break
+
+    def introducciones_pestanas(self):
+        """Replaces the help panel on the right of each tab by a short introduction above its content, and keeps the
+        content at a comfortable width, centred (without the panel it stretched to the whole window)"""
+        d = self.dlg
+        self.intros_pestanas = {}
+        for pestana, panel, contenido, (modo, sitio), texto in self.INTRODUCCIONES:
+            getattr(d, panel).setVisible(False)
+            intro = QLabel(texto)
+            intro.setObjectName(f"intro_{pestana}")
+            intro.setWordWrap(True)
+            intro.setTextFormat(Qt.TextFormat.RichText)
+            intro.setStyleSheet("color: #4a5868; font-size: 11pt; padding: 2px 0 4px 0;")
+            if modo == "inicio":
+                getattr(d, sitio).insertWidget(0, intro)
+            else:
+                #Debajo de la línea del título de la tarjeta: la línea y el texto juntos en su celda
+                linea = getattr(d, sitio)
+                rejilla = getattr(d, contenido).layout()
+                fila, columna, filas, columnas = rejilla.getItemPosition(rejilla.indexOf(linea))
+                rejilla.removeWidget(linea)
+                caja = QVBoxLayout()
+                caja.setSpacing(6)
+                caja.addWidget(linea)
+                caja.addWidget(intro)
+                rejilla.addLayout(caja, fila, columna, filas, columnas)
+            self.intros_pestanas[pestana] = intro
+            #Ancho cómodo y centrado (márgenes elásticos a los lados). Las tarjetas con pocos botones, solo tan altas
+            #como su contenido (antes ocupaban toda la altura de la ventana)
+            marco = getattr(d, contenido)
+            marco.setMaximumWidth(self.ANCHO_MAXIMO_PESTANA)
+            padre = marco.parentWidget().layout()
+            if isinstance(padre, QtWidgets.QGridLayout) and padre.indexOf(marco) >= 0:
+                fila, columna, filas, columnas = padre.getItemPosition(padre.indexOf(marco))
+                padre.removeWidget(marco)
+                centro = QHBoxLayout()
+                centro.setContentsMargins(0, 0, 0, 0)
+                centro.addStretch(1)
+                centro.addWidget(marco, 8, Qt.AlignmentFlag.AlignTop if modo == "linea" else Qt.Alignment())
+                centro.addStretch(1)
+                padre.addLayout(centro, fila, columna, filas, columnas)
+
+    def boton_visita(self, texto=" Tour", tooltip="Guided tour of this window: highlights each element and explains it."):
+        boton = QtWidgets.QPushButton(texto)
+        boton.setObjectName("boton_visita")
+        boton.setIcon(QIcon(os.path.join(self.plugin_directory, "images", "tour.svg")))
+        boton.setIconSize(QSize(16, 16))
+        boton.setCursor(Qt.CursorShape.PointingHandCursor)
+        boton.setToolTip(tooltip + " Move with Next/Back or the arrow keys; Esc closes it.")
+        self.apply_flat_icon_style([boton])
+        return boton
+
+    @staticmethod
+    def insertar_junto(referencia, nuevo, delante=True):
+        """Puts the widget nuevo next to referencia, in the layout that contains it (a box or a grid layout). False if
+        referencia isn't in any layout"""
+        def buscar(layout):
+            if layout is None:
+                return None
+            if layout.indexOf(referencia) >= 0:
+                return layout
+            for i in range(layout.count()):
+                hijo = layout.itemAt(i).layout()
+                encontrado = buscar(hijo) if hijo is not None else None
+                if encontrado is not None:
+                    return encontrado
+            return None
+        padre = referencia.parentWidget()
+        layout = buscar(padre.layout() if padre is not None else None)
+        if layout is None:
+            return False
+        indice = layout.indexOf(referencia)
+        if isinstance(layout, QtWidgets.QBoxLayout):
+            layout.insertWidget(indice if delante else indice + 1, nuevo)
+        elif isinstance(layout, QtWidgets.QGridLayout):
+            fila, columna, filas, columnas = layout.getItemPosition(indice)
+            #Celda libre a la izquierda en la misma fila: el botón va en ella (juntos en la misma celda no cabían)
+            if delante and columna > 0 and layout.itemAtPosition(fila, columna - 1) is None:
+                layout.addWidget(nuevo, fila, columna - 1, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                return True
+            alineacion = layout.itemAt(indice).alignment()
+            layout.removeWidget(referencia)
+            caja = QHBoxLayout()
+            caja.setSpacing(6)
+            for w in ((nuevo, referencia) if delante else (referencia, nuevo)):
+                caja.addWidget(w)
+            if alineacion & Qt.AlignmentFlag.AlignRight:
+                caja.insertStretch(0, 1)
+            layout.addLayout(caja, fila, columna, filas, columnas)
+        elif isinstance(layout, QtWidgets.QFormLayout):
+            fila, papel = layout.getItemPosition(indice)
+            #Si la celda de la etiqueta de esa fila está vacía, el botón va en ella (la columna de los campos suele
+            #ser estrecha y los dos botones juntos no cabían: "Run" se quedaba en "u")
+            if delante and papel == QtWidgets.QFormLayout.ItemRole.FieldRole and layout.itemAt(fila, QtWidgets.QFormLayout.ItemRole.LabelRole) is None:
+                layout.setWidget(fila, QtWidgets.QFormLayout.ItemRole.LabelRole, nuevo)
+                return True
+            layout.removeWidget(referencia)
+            caja = QHBoxLayout()
+            caja.setSpacing(6)
+            for w in ((nuevo, referencia) if delante else (referencia, nuevo)):
+                caja.addWidget(w)
+            layout.setLayout(fila, papel, caja)
+        else:
+            return False
+        return True
+
+    def crear_botones_visita(self):
+        """Tour buttons: in the corner of the tabs of the main window (tour of the current tab; in About, the whole
+        tour), in the Documentation & Help card (whole tour) and in every other window (VENTANAS_VISITA)"""
+        d = self.dlg
+        boton = self.boton_visita(tooltip="Guided tour of this tab (in About, of the whole plugin).")
+        esquina = QWidget()
+        caja = QHBoxLayout(esquina)
+        caja.setContentsMargins(0, 0, 4, 4)
+        caja.addWidget(boton)
+        d.tabWidget.setCornerWidget(esquina, Qt.Corner.TopRightCorner)
+        esquina.show()
+        boton.clicked.connect(self.visita_pestana_actual)
+        self.boton_visita_principal = boton
+
+        completa = self.boton_visita(" Guided tour", "Guided tour of the whole plugin: what AnnAGNPS and QAnnAGNPS are "
+                                     "and what each tab does.")
+        completa.setObjectName("button_guided_tour")
+        completa.clicked.connect(self.visita_completa)
+        #En la tarjeta Documentation & Help, en la fila de debajo de "Start from example" (en la misma fila no cabían)
+        rejilla = self.boton_ejemplo_about.parentWidget().layout()
+        def rejilla_de(layout):
+            if layout is None:
+                return None
+            if isinstance(layout, QtWidgets.QGridLayout) and layout.indexOf(self.boton_ejemplo_about) >= 0:
+                return layout
+            for i in range(layout.count()):
+                hijo = layout.itemAt(i).layout()
+                encontrado = rejilla_de(hijo) if hijo is not None else None
+                if encontrado is not None:
+                    return encontrado
+            return None
+        rejilla = rejilla_de(rejilla)
+        if rejilla is not None:
+            fila, columna, _, _ = rejilla.getItemPosition(rejilla.indexOf(self.boton_ejemplo_about))
+            rejilla.addWidget(completa, fila + 1, columna)
+        elif not self.insertar_junto(self.boton_ejemplo_about, completa, delante=False):
+            completa.setParent(self.boton_ejemplo_about.parentWidget())
+        self.boton_visita_completa = completa
+
+        #Resultados: en la esquina de sus pestañas
+        boton = self.boton_visita()
+        esquina = QWidget()
+        caja = QHBoxLayout(esquina)
+        caja.setContentsMargins(0, 0, 4, 4)
+        caja.addWidget(boton)
+        self.output.tabWidget.setCornerWidget(esquina, Qt.Corner.TopRightCorner)
+        esquina.show()
+        boton.clicked.connect(lambda: self.iniciar_visita(self.output, visitas_pasos.pasos_output(self), "Results"))
+
+        self.botones_visita = {}
+        for atributo, (funcion, nombre, referencia, delante, *opciones) in self.VENTANAS_VISITA.items():
+            ventana = getattr(self, atributo, None)
+            junto = getattr(ventana, referencia, None) if ventana is not None else None
+            if junto is None:
+                continue
+            #"icono": solo el icono, donde no cabe el texto junto al otro botón
+            boton = self.boton_visita("" if "icono" in opciones else " Tour")
+            if "icono" in opciones:
+                boton.setFixedWidth(32)
+            boton.clicked.connect(lambda _=False, v=ventana, f=funcion, n=nombre:
+                                  self.iniciar_visita(v, getattr(visitas_pasos, f)(self), n))
+            if self.insertar_junto(junto, boton, delante):
+                self.botones_visita[atributo] = boton
+        #Y uno pequeño junto al título de cada sección, que abre la visita en su paso
+        self.botones_visita_secciones_ventanas()
+        #Que se vea todo (también el botón Tour) sin desplazarse en horizontal
+        self.ajustar_ancho_ventanas_desplazables()
+
+    def ajustar_ancho_ventanas_desplazables(self):
+        """Windows whose content is inside a scroll area opened narrower than that content (Sensitivity results: 760 px
+        for 1010 px of content), so a horizontal scroll bar appeared and the Tour and Print Plot buttons were hidden on
+        the right. They are made as wide as their content needs, without exceeding the screen"""
+        pantalla = QApplication.primaryScreen()
+        ancho_maximo = pantalla.availableGeometry().width() - 40 if pantalla is not None else 1800
+        for atributo in self.VENTANAS_VISITA:
+            ventana = getattr(self, atributo, None)
+            if ventana is None or ventana.layout() is None:
+                continue
+            for desplazable in ventana.findChildren(QtWidgets.QScrollArea):
+                contenido = desplazable.widget()
+                #Solo el área que ocupa la ventana (no las listas desplazables de dentro, que ya se ajustan)
+                if contenido is None or desplazable.parentWidget() is not ventana:
+                    continue
+                #Ancho que necesita: el contenido + los márgenes de la ventana + el marco del área + su barra vertical
+                #(calculado así porque, antes de mostrarse, el área aún no tiene su tamaño real)
+                margenes = ventana.layout().contentsMargins()
+                barra = desplazable.style().pixelMetric(QtWidgets.QStyle.PixelMetric.PM_ScrollBarExtent)
+                necesario = (contenido.minimumSizeHint().width() + margenes.left() + margenes.right()
+                             + 2 * desplazable.frameWidth() + barra + 4)
+                if necesario > ventana.width():
+                    ventana.resize(min(necesario, ancho_maximo), ventana.height())
+
+    def iniciar_visita(self, ventana, pasos, nombre="", indice=0):
+        VisitaGuiada(ventana, pasos, nombre).empezar(indice)
+
+    def botones_visita_secciones(self):
+        """Small Tour button next to the title of each section of Preprocessing and each card of Processing: opens the
+        tour of that tab at the step that explains that section (visitas_pasos.SECCIONES_VISITA). With Back/Next the
+        rest of the tour can still be followed from there"""
+        self.botones_visita_seccion = {}
+        for nombre, (pagina, titulo_paso) in visitas_pasos.SECCIONES_VISITA.items():
+            boton = self.boton_visita_seccion(self.dlg, nombre, "tab")
+            if boton is not None:
+                boton.clicked.connect(lambda _=False, pg=pagina, t=titulo_paso: self.visita_seccion(pg, t))
+                self.botones_visita_seccion[nombre] = boton
+
+    def boton_visita_seccion(self, ventana, nombre, donde="window"):
+        """Small Tour button (icon only) put right after the title nombre (objectName) of ventana. None if that title
+        doesn't exist or isn't in a layout"""
+        titulo = getattr(ventana, nombre, None)
+        if titulo is None:
+            return None
+        boton = self.boton_visita("", f"Explain this section: opens the tour of this {donde} at this step.")
+        boton.setObjectName(f"boton_visita_{nombre}")
+        boton.setFixedSize(26, 24)
+        def buscar(layout):
+            if layout is None:
+                return None
+            if layout.indexOf(titulo) >= 0:
+                return layout
+            for i in range(layout.count()):
+                hijo = layout.itemAt(i).layout()
+                encontrado = buscar(hijo) if hijo is not None else None
+                if encontrado is not None:
+                    return encontrado
+            return None
+        padre = titulo.parentWidget()
+        capa = buscar(padre.layout() if padre is not None else None)
+        if capa is None:
+            boton.deleteLater()
+            return None
+        #El título no se encoge por el botón (si no, se cortaba: "Sensitivity analysis met")
+        titulo.setMinimumWidth(titulo.sizeHint().width())
+        if isinstance(capa, QtWidgets.QBoxLayout) and capa.direction() in (QtWidgets.QBoxLayout.Direction.LeftToRight,
+                                                                           QtWidgets.QBoxLayout.Direction.RightToLeft):
+            #Ya está en una fila (imagen + título + estado...): el botón justo detrás del título
+            capa.insertWidget(capa.indexOf(titulo) + 1, boton)
+            return boton
+        #En una columna, una rejilla o un formulario: el título se cambia por una fila título + botón
+        fila = QHBoxLayout()
+        fila.setContentsMargins(0, 0, 0, 0)
+        fila.setSpacing(6)
+        indice = capa.indexOf(titulo)
+        if isinstance(capa, QtWidgets.QGridLayout):
+            posicion = capa.getItemPosition(indice)
+            capa.removeWidget(titulo)
+            capa.addLayout(fila, *posicion)
+        elif isinstance(capa, QtWidgets.QFormLayout):
+            posicion = capa.getItemPosition(indice)
+            capa.removeWidget(titulo)
+            capa.setLayout(posicion[0], posicion[1], fila)
+        elif isinstance(capa, QtWidgets.QBoxLayout):
+            #Con el mismo estiramiento que tenía el título (si no, el resto de la columna se recolocaba)
+            estiramiento = capa.stretch(indice)
+            capa.removeWidget(titulo)
+            capa.insertLayout(indice, fila, estiramiento)
+        else:
+            boton.deleteLater()
+            return None
+        fila.addWidget(titulo, 0, titulo.alignment() & Qt.AlignmentFlag.AlignVertical_Mask)
+        fila.addWidget(boton)
+        fila.addStretch(1)
+        return boton
+
+    def botones_visita_secciones_ventanas(self):
+        """The same small Tour buttons in the other windows with a tour (analysis set-up, results, scenarios): next to
+        the title of each section, they open the tour of that window at its step (visitas_pasos.SECCIONES_VENTANAS)"""
+        for atributo, secciones in visitas_pasos.SECCIONES_VENTANAS.items():
+            ventana = getattr(self, atributo, None)
+            if ventana is None or atributo not in self.VENTANAS_VISITA:
+                continue
+            funcion, nombre_visita = self.VENTANAS_VISITA[atributo][:2]
+            for nombre, titulo_paso in secciones.items():
+                boton = self.boton_visita_seccion(ventana, nombre)
+                if boton is None:
+                    continue
+                boton.clicked.connect(lambda _=False, v=ventana, f=funcion, n=nombre_visita, t=titulo_paso:
+                                      self.visita_ventana(v, f, n, t))
+                self.botones_visita_seccion[f"{atributo}.{nombre}"] = boton
+
+    def visita_ventana(self, ventana, funcion, nombre, titulo_paso):
+        """Tour of the window ventana (steps of visitas_pasos.funcion) starting at the step titulo_paso"""
+        pasos = getattr(visitas_pasos, funcion)(self)
+        self.iniciar_visita(ventana, pasos, nombre, visitas_pasos.indice_paso(pasos, titulo_paso))
+
+    def visita_seccion(self, pagina, titulo_paso):
+        """Tour of the tab pagina (objectName) starting at the step titulo_paso"""
+        widget = getattr(self.dlg, pagina)
+        pasos = visitas_pasos.PASOS_PESTANAS[pagina](self)
+        nombre = self.dlg.tabWidget.tabText(self.dlg.tabWidget.indexOf(widget))
+        self.iniciar_visita(self.dlg, pasos, nombre, visitas_pasos.indice_paso(pasos, titulo_paso))
+
+    def visita_completa(self):
+        self.iniciar_visita(self.dlg, visitas_pasos.pasos_completa(self), "QAnnAGNPS")
+
+    def visita_pestana_actual(self):
+        pagina = self.dlg.tabWidget.currentWidget()
+        if pagina is self.dlg.tab:
+            self.visita_completa()
+            return
+        nombre = self.dlg.tabWidget.tabText(self.dlg.tabWidget.currentIndex())
+        self.iniciar_visita(self.dlg, visitas_pasos.PASOS_PESTANAS[pagina.objectName()](self), nombre)
+
+    #Título de cada sección de Preprocessing y de cada tarjeta de Processing -> imagen (images/) que lo simboliza
+    ICONOS_SECCIONES = {
+        #Preprocessing
+        "label_watershed": "watershed.svg", "label_vegetation": "vegetation.svg", "label_peg": "gully.svg",
+        "label_29": "control_files.svg", "label_17": "soil.svg", "label_30": "run_model.svg",
+        #Processing
+        "label_titulo_watershed": "watershed.svg", "label_titulo_soils": "soil.svg",
+        "label_titulo_management": "management.svg", "label_titulo_climate": "weather.svg",
+        "label_titulo_simulation": "simulation.svg", "label_titulo_other": "other_files.svg",
+        "label_titulo_execution": "run_model.svg",
+    }
+
+    def iconos_titulos_secciones(self, tamano=26):
+        """Puts a small picture before the title of each section of the Preprocessing tab and each card of the
+        Processing tab (a watershed for the delineation, trees for the riparian buffers, a soil profile for the
+        soils...), so the tabs are easier to scan. Done by code: the .ui files and objectNames don't change"""
+        def buscar_layout(layout, widget):
+            #Layout (dentro de layout) que contiene directamente a widget
+            if layout is None:
+                return None
+            if layout.indexOf(widget) >= 0:
+                return layout
+            for indice in range(layout.count()):
+                hijo = layout.itemAt(indice).layout()
+                encontrado = buscar_layout(hijo, widget) if hijo is not None else None
+                if encontrado is not None:
+                    return encontrado
+            return None
+        for nombre, svg in self.ICONOS_SECCIONES.items():
+            titulo = getattr(self.dlg, nombre, None)
+            if titulo is None or titulo.parentWidget() is None:
+                continue
+            capa = buscar_layout(titulo.parentWidget().layout(), titulo)
+            if capa is None:
+                continue
+            icono = QLabel(titulo.parentWidget())
+            icono.setObjectName(f"icono_{nombre}")
+            icono.setPixmap(QIcon(os.path.join(self.plugin_directory, "images", svg)).pixmap(tamano, tamano))
+            icono.setFixedSize(tamano, tamano)
+            icono.setToolTip(titulo.toolTip())
+            if isinstance(capa, QHBoxLayout):
+                #El título ya está en una fila (título + estado): la imagen va delante
+                capa.insertWidget(capa.indexOf(titulo), icono)
+                continue
+            #El título está solo en una columna o en una rejilla: se cambia por una fila imagen + título
+            fila = QHBoxLayout()
+            fila.setSpacing(8)
+            fila.setContentsMargins(0, 0, 0, 0)
+            if isinstance(capa, QtWidgets.QGridLayout):
+                posicion = capa.getItemPosition(capa.indexOf(titulo))
+                capa.removeWidget(titulo)
+                capa.addLayout(fila, *posicion)
+            else:
+                indice = capa.indexOf(titulo)
+                capa.removeWidget(titulo)
+                capa.insertLayout(indice, fila)
+            fila.addWidget(icono)
+            fila.addWidget(titulo)
+            fila.addStretch(1)
+
+    def recordar_carpeta_trabajo(self):
+        #Guarda el working directory (si es una carpeta que existe) para ponerlo la próxima vez que se abra QGIS
+        carpeta = self.dlg.project.text().strip()
+        if carpeta and problema_carpeta_trabajo(carpeta) is None and os.path.isdir(carpeta):
+            QSettings().setValue(CLAVE_CARPETA_TRABAJO, os.path.normpath(carpeta))
+
+    def abrir_registro_qgis(self):
+        """Opens the QGIS log panel (Log Messages) on the "QAnnAGNPS" tab, where the errors are written"""
+        try:
+            self.iface.openMessageLog()
+        except Exception:
+            pass
+        for pestanas in self.iface.mainWindow().findChildren(QtWidgets.QTabWidget):
+            for i in range(pestanas.count()):
+                if pestanas.tabText(i) == "QAnnAGNPS":
+                    pestanas.setCurrentIndex(i)
+                    return
+
+    def poner_tooltips_botones(self):
+        """Tooltips of the buttons that only have an icon (a technician couldn't know what they do without clicking)"""
+        textos = {
+            self.dlg.scenario: "Open the scenario analysis",
+            self.dlg.calibration: "Open the calibration",
+            self.dlg.calibration_results: "Open the results of a calibration",
+            self.dlg.identifiability: "Open the identifiability analysis",
+            self.dlg.sensitivity: "Open the global sensitivity analysis (Sobol / Morris)",
+            self.dlg.results_sensitivity: "Open the results of a sensitivity analysis",
+            self.dlg.oat: "Open the one-at-a-time sensitivity analysis",
+            self.dlg.results_oat: "Open the results of a one-at-a-time analysis",
+            self.dlg.pbControl: "Open the control files of TopAGNPS and its components",
+            self.dlg.button_project: "Choose the working folder where the project is created",
+            self.output.pushButton_12: "Choose the folder with the outputs of AnnAGNPS (Processing_outputs of the project)",
+            self.output.pushButton_9: "Choose the folder with the outputs of TopAGNPS (Preprocessing_outputs of the project)",
+            self.output.file_ex: "Green tick: the folder has the outputs needed for this output type. Red cross: it doesn't",
+            self.output.open_folder: "Open the selected outputs folder in the Windows file explorer",
+            self.oat_dialog.add: "Add the parameter to the table",
+            self.oat_dialog.delete_row: "Delete the selected row of the table",
+        }
+        for dlg in (self.ctopagnps, self.cpeg, self.cagbuf, self.cagwet, self.cconcepts, self.cpothole, self.agflow):
+            textos[dlg.info] = "Open the user manual of this component (PDF)"
+        for dlg in (self.dlg_results_sensitivity, self.dlg_calibration_inputs, self.dlg_calibration_results,
+                    self.dlg_results_identifiability, self.dlg_results_oat):
+            textos[dlg.browse] = "Choose the results file (.csv)"
+        textos[self.dlg_results_sensitivity.browse_2] = "Choose the results file (.csv)"
+        capas = {"pushButton_11": "the cells (raster)", "pushButton_13": "the cells (polygons)",
+                 "pushButton_14": "the watershed boundary (raster)", "pushButton_19": "the watershed boundary (polygon)",
+                 "pushButton_22": "the reaches (raster)", "pushButton_20": "the reaches (lines)",
+                 "pushButton_21": "the upstream drainage area", "pushButton_23": "the terrain slope",
+                 "pushButton_24": "the hydraulic slope", "pushButton_25": "the terrain aspect",
+                 "pushButton_26": "the RUSLE LS factor", "pushButton_27": "the longest flow path of each cell (raster)",
+                 "pushButton_28": "the longest flow path of each cell (lines)", "pushButton_29": "the potential ephemeral gully points"}
+        for nombre, capa in capas.items():
+            textos[getattr(self.output, nombre)] = f"Add {capa} to the QGIS map"
+        #Campos de los análisis sin ayuda
+        textos[self.sensitivity_dialog.trajectories] = (
+            "Sobol: base sample size M (AnnAGNPS runs = M x (2 x number of parameters + 2)).\n"
+            "Morris: number of trajectories (AnnAGNPS runs = trajectories x (number of parameters + 1)).\n"
+            "The total number of runs is shown in Samples.")
+        textos[self.dlg_calibration.trajectories] = "Maximum number of AnnAGNPS runs of the calibration"
+        #Huecos encontrados al revisar la ayuda (punto 18): elementos sin tooltip que la visita tampoco explica
+        #Ventana de inputs: cada fichero, la carpeta de cada sección y sus botones Change / Clear selection
+        for e in ENTRADAS_PROCESAMIENTO:
+            textos[getattr(self.inputs, e.linea)] = (f"{e.seccion} of AnnAGNPS (default file name: {e.fichero})."
+                                                    + (" Required." if e.obligatorio else ""))
+        for seccion, linea in CARPETAS_SECCION.items():
+            textos[getattr(self.inputs, linea)] = (f"Folder of the {seccion} files: the file names of this section are "
+                                                  "looked for in it")
+        for letra, seccion in (("w", "watershed"), ("g", "general"), ("c", "climate"), ("s", "simulation")):
+            if hasattr(self.inputs, f"change_{letra}"):
+                textos[getattr(self.inputs, f"change_{letra}")] = f"Choose the folder of the {seccion} files"
+            if hasattr(self.inputs, f"clear_{letra}"):
+                textos[getattr(self.inputs, f"clear_{letra}")] = f"Empty every file of the {seccion} section"
+        #Calibración: ecuaciones de anchura de cárcava efímera
+        if hasattr(self.dlg_calibration, "width_equation_box"):
+            ayuda_ecuaciones = ("Ephemeral Gully Width Equation: tick the width equations the calibration can choose "
+                                "from. With several, the optimizer tries them as one more parameter; with one, it is "
+                                "used in every run.")
+            textos[self.dlg_calibration.width_equation_all] = ayuda_ecuaciones
+            for check in self.dlg_calibration.width_equation_checks.values():
+                textos[check] = ayuda_ecuaciones
+        for dialogo in (self.sensitivity_dialog, self.oat_dialog, self.dlg_calibration, self.dlg_identifiability):
+            if hasattr(dialogo, "row_curve_number"):
+                textos[dialogo.row_curve_number] = ("Curve Number Shift: the curve number (Curve_Number_ID of the runoff "
+                                                    "curve number file) whose values are shifted")
+        #Análisis de cárcavas efímeras: perfil longitudinal
+        g = self.dlg_ephemeral_gully_analysis
+        for nombre, texto in (("profile_project", "Gully Longitudinal Profile: the project whose gully is drawn (a gully "
+                                                  "ID can be a different gully in another project)"),
+                              ("profile_gully", "The ephemeral gully whose profile is drawn"),
+                              ("profile_date", "The date of the profile (the gully as it was after that event)"),
+                              ("profile_show_width", "Draw the width along the gully"),
+                              ("profile_show_depth", "Draw the depth along the gully")):
+            if hasattr(g, nombre):
+                textos[getattr(g, nombre)] = texto
+        #Botones Close de las ventanas de resultados
+        for dialogo in (self.dlg_results_identifiability, self.dlg_calibration_results):
+            if hasattr(dialogo, "pushButton_3"):
+                textos[dialogo.pushButton_3] = "Close this window"
+        for boton, texto in textos.items():
+            if not boton.toolTip().strip():
+                boton.setToolTip(texto)
+
+    def ayuda_parametro_analisis(self, nombre):
+        """(units and range, full help) of a parameter of the analysis windows, from the AnnAGNPS manual
+        (input_columns_help.json, the help of the input tables). ("", "") if unknown"""
+        nombre = " ".join(str(nombre).split("__")[0].split())
+        dic = {" ".join(k.split()): v for k, v in getattr(self, "dic_name_column", {}).items()}
+        datos = dic.get(nombre)
+        if not datos:
+            return "", ""
+        columna = datos[-1]
+        if not isinstance(columna, str):
+            #Curve Number Shift: desplaza las cuatro columnas CN_A..CN_D (números de curva, sin unidades)
+            return "shift of the curve numbers (no units)", f"{nombre}: value added to the curve numbers {', '.join(columna)} (no units)"
+        #Parámetros espaciales (control files de TopAGNPS): no están en el manual de inputs de AnnAGNPS
+        espaciales = {"CSA": "ha", "MSCL": "m", "Accum_pct": "%", "CTI_value": "no units"}
+        if datos[0] == "Spatial":
+            unidades = espaciales.get(columna, "")
+            return unidades, (f"{nombre}: {unidades}" if unidades else "")
+        normalizar = lambda texto: re.sub(r"[^a-z0-9%]", "", texto.lower())
+        clave = normalizar(columna)
+        ayuda = self.cargar_ayuda_columnas()
+        #Sección del manual del fichero del parámetro (registro de procesamiento_inputs); si no, cualquiera con esa columna
+        seccion = next((e.seccion.upper() for e in ENTRADAS_PROCESAMIENTO
+                        if hasattr(datos[0], "objectName") and e.linea == datos[0].objectName()), None)
+        info = (ayuda.get(seccion) or {}).get(clave) or next((s[clave] for s in ayuda.values() if clave in s), None)
+        if not info:
+            return "", ""
+        dominio = info.get("domain", "") or ""
+        corchetes = re.findall(r"\[([^\]]*)\]", dominio)
+        llaves = re.findall(r"\{([^}]*)\}", dominio)
+        if corchetes:
+            unidades = corchetes[0].strip()
+            #Notación del PDF del manual: oC = °C, nd = sin dimensiones
+            unidades = {"oC": "°C", "nd": "no units"}.get(unidades, unidades)
+            rango = corchetes[1].strip() if len(corchetes) > 1 else ""
+            corto = unidades + (f" · {rango}" if rango else "")
+            if llaves:
+                corto_ingles = llaves[0].strip()
+                detalle = f"Units: {unidades} (SI) or {corto_ingles} (English)" + (f". Valid range (SI): {rango}" if rango else "")
+            else:
+                detalle = f"Units: {unidades}" + (f". Valid range: {rango}" if rango else "")
+        else:
+            #Rango tal como viene en el manual (p. ej. ".000000001 to 999999999.", "-90. To 90."), con los números limpios
+            numero = r"-?(?:\d+(?:\.\d*)?|\.\d+)"
+            rango = re.search(rf"({numero})\s+to\s+({numero})", dominio, re.IGNORECASE)
+            limpio = lambda x: (("0" + x) if x.startswith(".") else x.replace("-.", "-0.")).rstrip(".")
+            rango = f"{limpio(rango.group(1))} to {limpio(rango.group(2))}" if rango else ""
+            unidades = "no units" if "(nd)" in dominio else ("degrees" if re.search(r"lat|long|decimal o", dominio, re.IGNORECASE) else "")
+            corto = ", ".join(x for x in (unidades, rango) if x)
+            detalle = f"Units and range: {dominio}" if dominio else ""
+        texto = f"{info.get('title', nombre)}: {info.get('description', '')}"
+        if detalle:
+            texto += f"\n{detalle}"
+        return corto, textwrap.fill(texto, 90, replace_whitespace=False)
+
+    def mostrar_unidades_parametro(self, dlg, campos):
+        """Shows the units and valid range of the chosen parameter in the Minimum/Maximum fields of an analysis
+        window (before, the user had to know in which units each parameter goes)"""
+        corto, ayuda = self.ayuda_parametro_analisis(dlg.parameter.text())
+        for campo in campos:
+            campo.setPlaceholderText(corto)
+            #El tooltip normal del campo es la ayuda (la validación en vivo lo restaura al quitar el rojo)
+            campo.setProperty("validacion_tooltip", ayuda)
+            if not campo.property("validacion_marcado"):
+                campo.setToolTip(ayuda)
+        dlg.parameter.setToolTip(ayuda)
+
+    def marcar_campo(self, campo, mensaje):
+        """Marks a field in red with mensaje as its tooltip (mensaje None: back to its normal style and tooltip)"""
+        if not campo.property("validacion_guardada"):
+            campo.setProperty("validacion_estilo", campo.styleSheet())
+            campo.setProperty("validacion_tooltip", campo.toolTip())
+            campo.setProperty("validacion_guardada", True)
+        if mensaje:
+            campo.setStyleSheet((campo.property("validacion_estilo") or "") +
+                                "\nQLineEdit {border: 1px solid #d9534f; background-color: #fdf2f1;}")
+            campo.setToolTip(mensaje)
+        elif campo.property("validacion_marcado"):
+            campo.setStyleSheet(campo.property("validacion_estilo") or "")
+            campo.setToolTip(campo.property("validacion_tooltip") or "")
+        campo.setProperty("validacion_marcado", bool(mensaje))
+
+    def validacion_en_vivo(self, campos, comprobar, otras_senales=()):
+        """Checks some fields while the user writes (before, a wrong value was only noticed when clicking Add, Run
+        or Save, or not at all). campos(): the fields to check now (a function, because some windows create or
+        change their fields, e.g. the distribution fields); comprobar(): {field: message} with the wrong ones.
+        otras_senales: other signals that change what is valid (e.g. the distribution combo)"""
+        def revisar(*_):
+            #Campos que ya no existen (p. ej. los de una distribución anterior, que se borran al cambiarla) se saltan
+            actuales = []
+            for c in campos():
+                try:
+                    if c is not None and c.objectName() is not None:
+                        actuales.append(c)
+                except RuntimeError:
+                    pass
+            for campo in actuales:
+                if not campo.property("validacion_conectada"):
+                    campo.textChanged.connect(revisar)
+                    campo.setProperty("validacion_conectada", True)
+            try:
+                errores = comprobar()
+            except Exception:
+                errores = {}
+            for campo in actuales:
+                self.marcar_campo(campo, errores.get(campo))
+        for senal in otras_senales:
+            senal.connect(revisar)
+        revisar()
+
+    def configurar_validacion_en_vivo(self):
+        """Fields checked while writing (see validacion_en_vivo). An empty field is not marked: it may not have been
+        filled yet, and the checks of Add/Run/Save still say what is missing"""
+        def numero(campo):
+            #(valor, mensaje): valor None si está vacío o no es un número
+            texto = campo.text().strip().replace(",", ".") if campo is not None else ""
+            if texto == "":
+                return None, None
+            try:
+                valor = float(texto)
+                if not math.isfinite(valor):
+                    raise ValueError
+                return valor, None
+            except ValueError:
+                return None, "It must be a number (use a point for decimals)"
+
+        #Ventanas de los análisis con distribución: sensibilidad e identificabilidad (y calibración, solo mín/máx)
+        def campos_analisis(dlg):
+            return lambda: [dlg.first, dlg.second, getattr(dlg, "third", None), getattr(dlg, "fourth", None)]
+        def comprobar_analisis(dlg):
+            def comprobar():
+                distribucion = dlg.distributions.currentText() if hasattr(dlg, "distributions") else "Uniform"
+                etiquetas = {"Triangular": ["min", "max", "peak"], "Normal": ["mean", "std"], "Lognormal": ["mean", "std"],
+                             "Normal truncated": ["min", "max", "mean", "std"]}.get(distribucion, ["min", "max"])
+                campos = dict(zip(etiquetas, [dlg.first, dlg.second, getattr(dlg, "third", None), getattr(dlg, "fourth", None)]))
+                errores, valores = {}, {}
+                for etiqueta, campo in campos.items():
+                    try:
+                        if campo is None or campo.objectName() is None:
+                            continue
+                    except RuntimeError:
+                        continue
+                    valores[etiqueta], mensaje = numero(campo)
+                    if mensaje:
+                        errores[campo] = mensaje
+                v = valores
+                if v.get("min") is not None and v.get("max") is not None and v["min"] >= v["max"]:
+                    errores[campos["max"]] = "The maximum must be greater than the minimum"
+                if distribucion.startswith("Logar") and v.get("min") is not None and v["min"] <= 0:
+                    errores[campos["min"]] = "For a logarithmic uniform distribution the minimum must be greater than 0"
+                if v.get("std") is not None and v["std"] <= 0:
+                    errores[campos["std"]] = "The standard deviation must be greater than 0"
+                if (distribucion == "Triangular" and None not in (v.get("min"), v.get("max"), v.get("peak"))
+                        and not v["min"] <= v["peak"] <= v["max"]):
+                    errores[campos["peak"]] = "The peak must be between the minimum and the maximum"
+                return errores
+            return comprobar
+        for dlg in (self.sensitivity_dialog, self.dlg_identifiability, self.dlg_calibration):
+            senales = (dlg.distributions.currentIndexChanged,) if hasattr(dlg, "distributions") else ()
+            self.validacion_en_vivo(campos_analisis(dlg), comprobar_analisis(dlg), senales)
+
+        #Número de trayectorias / ejecuciones / muestras: entero mayor que 0
+        def comprobar_entero(campo):
+            def comprobar():
+                texto = campo.text().strip()
+                if texto and not (texto.isdigit() and int(texto) > 0):
+                    return {campo: "It must be a whole number greater than 0"}
+                return {}
+            return comprobar
+        for dlg in (self.sensitivity_dialog, self.dlg_identifiability, self.dlg_calibration):
+            self.validacion_en_vivo(lambda c=dlg.trajectories: [c], comprobar_entero(dlg.trajectories))
+
+        #Análisis de uno en uno (OAT): mínimo < máximo y paso > 0
+        o = self.oat_dialog
+        def comprobar_oat():
+            errores, valores = {}, {}
+            for campo in (o.minimum, o.maximum, o.step):
+                valores[campo], mensaje = numero(campo)
+                if mensaje:
+                    errores[campo] = mensaje
+            if valores[o.minimum] is not None and valores[o.maximum] is not None and valores[o.minimum] >= valores[o.maximum]:
+                errores[o.maximum] = "The maximum must be greater than the minimum"
+            if valores[o.step] is not None and valores[o.step] <= 0:
+                errores[o.step] = "The step must be greater than 0"
+            return errores
+        self.validacion_en_vivo(lambda: [o.minimum, o.maximum, o.step], comprobar_oat)
+
+        #Guardar gráfico: resolución > 0 y margen >= 0
+        f = self.dlg_figure_settings
+        def comprobar_figura():
+            errores = {}
+            for campo, minimo, texto in ((f.resolution, 0, "The resolution must be a number greater than 0 (e.g. 300)"),
+                                         (f.padding, -1e-12, "The padding must be a number, 0 or greater (e.g. 0.1)")):
+                valor, mensaje = numero(campo)
+                if mensaje or (valor is not None and valor <= minimo):
+                    errores[campo] = texto
+            return errores
+        self.validacion_en_vivo(lambda: [f.resolution, f.padding], comprobar_figura)
+
+        #Fechas de Data Visualization: dd/mm/aaaa y la primera no después de la segunda
+        def fecha(campo):
+            texto = campo.text().strip()
+            if texto == "":
+                return None, None
+            try:
+                d, m, a = (int(x) for x in texto.split("/"))
+                return datetime(a, m, d), None
+            except Exception:
+                return None, "Write the date as day/month/year, e.g. 01/01/2022"
+        def comprobar_fechas():
+            (inicio, m1), (fin, m2) = fecha(self.output.lineEdit_4), fecha(self.output.lineEdit_5)
+            errores = {c: m for c, m in ((self.output.lineEdit_4, m1), (self.output.lineEdit_5, m2)) if m}
+            if inicio and fin and inicio > fin:
+                errores[self.output.lineEdit_5] = "The end date must be after the start date"
+            return errores
+        self.validacion_en_vivo(lambda: [self.output.lineEdit_4, self.output.lineEdit_5], comprobar_fechas)
+
+        #Preprocessing: área crítica y longitud mínima de cauce mayores que 0; porcentaje de acumulación 0-100
+        def comprobar_preprocesamiento():
+            errores = {}
+            for campo, texto in ((self.dlg.line_csa, "The critical source area must be greater than 0 (ha)"),
+                                 (self.dlg.line_mscl, "The minimum source channel length must be greater than 0 (m)")):
+                valor, mensaje = numero(campo)
+                if mensaje or (valor is not None and valor <= 0):
+                    errores[campo] = mensaje or texto
+            valor, mensaje = numero(self.dlg.line_accum_pct)
+            if mensaje or (valor is not None and not 0 <= valor <= 100):
+                errores[self.dlg.line_accum_pct] = mensaje or "The accumulation percentage must be between 0 and 100"
+            return errores
+        self.validacion_en_vivo(lambda: [self.dlg.line_csa, self.dlg.line_mscl, self.dlg.line_accum_pct], comprobar_preprocesamiento)
+
+        #Nombre del proyecto: es el nombre de una carpeta de Windows
+        def comprobar_nombre():
+            errores = {}
+            problema = problema_nombre_carpeta(self.dlg.name_of_project.text())
+            if problema:
+                errores[self.dlg.name_of_project] = problema
+            problema = problema_carpeta_trabajo(self.dlg.project.text())
+            if problema:
+                errores[self.dlg.project] = problema
+            return errores
+        self.validacion_en_vivo(lambda: [self.dlg.name_of_project, self.dlg.project], comprobar_nombre)
+
+        #Campos numéricos de los control files DEDNM y AgFlow
+        for dlg_control, campos_control, vacio in ((self.dednm, CAMPOS_DEDNM, False), (self.agflow, CAMPOS_AGFLOW, True)):
+            def comprobar_control(dlg_control=dlg_control, campos_control=campos_control, vacio=vacio):
+                errores = {}
+                for objeto, etiqueta, tipo in campos_control:
+                    campo = getattr(dlg_control, objeto)
+                    #Vacío solo se marca al pulsar OK (al abrir la ventana estarían todos en rojo)
+                    problema = problema_valor_numerico(campo.text(), tipo, True)
+                    if problema:
+                        errores[campo] = f"{etiqueta}: {problema}"
+                return errores
+            self.validacion_en_vivo(lambda d=dlg_control, c=campos_control: [getattr(d, o) for o, _, _ in c], comprobar_control)
+
     def select_projects_without_output_scenario(self):
         """Method to select the projects without output in scenario analysis"""
-        proyectos_seleccionados = [name for name, cb in self.checkboxes_project_scenario.items() if cb.isChecked()]
+        proyectos_seleccionados = [name for name, cb in getattr(self,"checkboxes_project_scenario",{}).items() if cb.isChecked()]
         
         proyectos_sin_output = []
         for proyecto in proyectos_seleccionados:
@@ -1799,6 +5412,10 @@ class qannagnps():
         ephemeral gully analysis "Execute" button needs before re-running AnnAGNPS. Shared by
         execute_scenario_analysis and execute_ephemeral_gully_analysis."""
         master_file = self.carpeta_guardar_proyectos+f"\\{proyecto}\\Processing_inputs\\annagnps_master.csv"
+        if not os.path.isfile(master_file):
+            raise AvisoUsuario(f"The project '{proyecto}' can't be executed: it has no AnnAGNPS inputs "
+                               f"(annagnps_master.csv is missing in {os.path.dirname(master_file)}).\n\n"
+                               "Uncheck it, or run AnnAGNPS in that project and save it again.")
         project_df = pd.read_csv(master_file,encoding = "ISO-8859-1",delimiter=",")
 
         if name_master in project_df.iloc[:,0].values:
@@ -1855,6 +5472,7 @@ class qannagnps():
 
     def execute_scenario_analysis(self):
         """Method to execute the project that don´t have the required output"""
+        self.comprobar_ningun_analisis_en_marcha("running the scenarios")
         #First select the projects that don´t have the required output
         projects_without_output = self.select_projects_without_output_scenario()
         if len(projects_without_output) == 0:
@@ -1888,7 +5506,7 @@ class qannagnps():
         total erosion) and AnnAGNPS_SIM_Ephemeral_Gully_Sections.csv (per-gully, per-section detail:
         widths, distances, etc.) - both are produced together by AnnAGNPS whenever the "Gully" column
         of the project's "Output Options - SIM" control file is set to T"""
-        proyectos_seleccionados = [name for name, cb in self.checkboxes_project_ephemeral_gully.items() if cb.isChecked()]
+        proyectos_seleccionados = [name for name, cb in getattr(self,"checkboxes_project_ephemeral_gully",{}).items() if cb.isChecked()]
 
         proyectos_sin_output = []
         for proyecto in proyectos_seleccionados:
@@ -1903,6 +5521,7 @@ class qannagnps():
     def execute_ephemeral_gully_analysis(self):
         """Method to execute the checked projects in the ephemeral gully analysis window that don't
         yet have the ephemeral gully erosion output enabled"""
+        self.comprobar_ningun_analisis_en_marcha("running the ephemeral gully analysis")
         projects_without_output = self.select_projects_without_output_ephemeral_gully()
         if len(projects_without_output) == 0:
             self.warning_message("All the projects have the required outputs, there is no need of execution",tipo="info")
@@ -1934,8 +5553,7 @@ class qannagnps():
     def dlg_scenario_analysis_show(self):
         """Method to show the scenario analysis with all the projects"""
         lista = [
-            f for f in os.listdir(self.carpeta_guardar_proyectos)
-            if os.path.isdir(os.path.join(self.carpeta_guardar_proyectos, f))
+            f for f in self.proyectos_guardados()
         ]
 
         # Si ya tienes layout en Qt Designer
@@ -1971,8 +5589,7 @@ class qannagnps():
     def update_available_projects_scenario(self):
         """Method to update the available projects in scenario analysis"""
         lista = [
-            f for f in os.listdir(self.carpeta_guardar_proyectos)
-            if os.path.isdir(os.path.join(self.carpeta_guardar_proyectos, f))
+            f for f in self.proyectos_guardados()
         ]
         
         layout = self.dlg_scenario_analysis.projects_container.layout()
@@ -2044,16 +5661,48 @@ class qannagnps():
         two columns (date, value), same format as calibration's observed data. Kept as its own
         separate file (self.scenario_observed_file), independent from calibration's own "Observed
         data" dialog, so loading one never silently changes what the other is using."""
-        try:
-            fname = QFileDialog.getOpenFileName(self.dlg_scenario_analysis,"Select observed data for scenario analysis",self.direccion,"CSV files (*.csv)")
-        except Exception:
-            fname = QFileDialog.getOpenFileName(self.dlg_scenario_analysis,"Select observed data for scenario analysis","C:\\","CSV files (*.csv)")
+        fname = QFileDialog.getOpenFileName(self.dlg_scenario_analysis,"Select observed data for scenario analysis",self.carpeta_inicio(),"CSV files (*.csv)")
         if fname[0]=="":
             return
+        if not self.comprobar_fichero_observados(fname[0]):
+            return
+        proyectos = [n for n, cb in getattr(self,"checkboxes_project_scenario",{}).items() if cb.isChecked()]
+        problema = self.problema_periodo_observados(fname[0], proyectos)
+        if problema:
+            self.warning_message(problema[0] + ("\n\nThey are drawn, but none of them can be compared with the simulated values: choose "
+                                 "observed data of the simulation period." if problema[1] else
+                                 "\n\nThe observed values outside the period are drawn, but there is no "
+                                 "simulated value to compare them with."), tipo="warning")
         self.scenario_observed_file = fname[0]
         self.dlg_scenario_analysis.observed_path.setText(os.path.basename(fname[0]))
         self.dlg_scenario_analysis.observed_path.setToolTip(fname[0])
         self.update_scenario_analysis_graph()
+
+
+    def comprobar_fichero_observados(self, ruta):
+        """True if the observed data file has at least one row with a date (dd/mm/yyyy) and a number; if not,
+        a notice saying what is wrong (before, the file was accepted and simply nothing was drawn)"""
+        try:
+            df = self.leer_datos_observados(ruta)
+        except ValueError as e:
+            self.warning_message(str(e))
+            return False
+        except Exception:
+            self.warning_message(f"The observed data file can't be read:\n{ruta}\n\nIt must be a CSV file with two "
+                                 "columns: the date (dd/mm/yyyy) and the observed value.")
+            return False
+        fechas = pd.to_datetime(df['date'], format='%d/%m/%Y', errors='coerce')
+        valores = pd.to_numeric(df['value'], errors='coerce')
+        validas = int((fechas.notna() & valores.notna()).sum())
+        if validas == 0:
+            self.warning_message("No row of the observed data file has a valid date (dd/mm/yyyy) and a number:\n"
+                                 f"{ruta}\n\nThe first column must be the date, e.g. 25/03/2022, and the second "
+                                 "one the observed value, e.g. 1.25.")
+            return False
+        if len(df) - validas > 1:
+            self.warning_message(f"{len(df) - validas - 1} rows of the observed data file have been ignored because "
+                                 "their date (dd/mm/yyyy) or their value (a number) couldn't be read.", tipo="warning")
+        return True
 
 
     def clear_observed_scenario(self):
@@ -2312,7 +5961,7 @@ class qannagnps():
     def update_scenario_analysis_graph(self,date_changed=False):
         """Method to udpate the graph of scenario analysis"""
         #Obtain data for all the checkboxes
-        proyectos_seleccionados = [name for name, cb in self.checkboxes_project_scenario.items() if cb.isChecked()]
+        proyectos_seleccionados = [name for name, cb in getattr(self,"checkboxes_project_scenario",{}).items() if cb.isChecked()]
 
         dictionary_results = {}
         output_label = None
@@ -2357,8 +6006,7 @@ class qannagnps():
     def update_available_projects_ephemeral_gully(self):
         """Method to update the available projects in the ephemeral gully analysis window"""
         lista = [
-            f for f in os.listdir(self.carpeta_guardar_proyectos)
-            if os.path.isdir(os.path.join(self.carpeta_guardar_proyectos, f))
+            f for f in self.proyectos_guardados()
         ]
 
         layout = self.dlg_ephemeral_gully_analysis.projects_container.layout()
@@ -2516,12 +6164,18 @@ class qannagnps():
         """Method to select the (optional) observed ephemeral gully erosion data file - a CSV with
         two columns (date, value), same format as scenario analysis's/calibration's observed data.
         Kept as its own separate file (self.ephemeral_gully_observed_file)."""
-        try:
-            fname = QFileDialog.getOpenFileName(self.dlg_ephemeral_gully_analysis,"Select observed ephemeral gully erosion data",self.direccion,"CSV files (*.csv)")
-        except Exception:
-            fname = QFileDialog.getOpenFileName(self.dlg_ephemeral_gully_analysis,"Select observed ephemeral gully erosion data","C:\\","CSV files (*.csv)")
+        fname = QFileDialog.getOpenFileName(self.dlg_ephemeral_gully_analysis,"Select observed ephemeral gully erosion data",self.carpeta_inicio(),"CSV files (*.csv)")
         if fname[0]=="":
             return
+        if not self.comprobar_fichero_observados(fname[0]):
+            return
+        proyectos = [n for n, cb in getattr(self,"checkboxes_project_ephemeral_gully",{}).items() if cb.isChecked()]
+        problema = self.problema_periodo_observados(fname[0], proyectos)
+        if problema:
+            self.warning_message(problema[0] + ("\n\nThey are drawn, but none of them can be compared with the simulated values: choose "
+                                 "observed data of the simulation period." if problema[1] else
+                                 "\n\nThe observed values outside the period are drawn, but there is no "
+                                 "simulated value to compare them with."), tipo="warning")
         self.ephemeral_gully_observed_file = fname[0]
         self.dlg_ephemeral_gully_analysis.observed_path.setText(os.path.basename(fname[0]))
         self.dlg_ephemeral_gully_analysis.observed_path.setToolTip(fname[0])
@@ -2577,7 +6231,7 @@ class qannagnps():
         dlg = self.dlg_ephemeral_gully_analysis
         _,key,output_label,chart_type,_ = self.ephemeral_gully_selected_output()
         dlg.frame_profile_picker.setVisible(chart_type=="profile")
-        proyectos_seleccionados = [name for name, cb in self.checkboxes_project_ephemeral_gully.items() if cb.isChecked()]
+        proyectos_seleccionados = [name for name, cb in getattr(self,"checkboxes_project_ephemeral_gully",{}).items() if cb.isChecked()]
 
         if chart_type=="line":
             dictionary_results = {}
@@ -2706,7 +6360,7 @@ class qannagnps():
             n = len(sorted_desc)
             cum_x = np.arange(1,n+1)/n*100
             cum_y = np.cumsum(sorted_desc)/sorted_desc.sum()*100
-            gini = 1-2*np.trapz(cum_y/100,cum_x/100)
+            gini = 1-2*integrar_trapecio(cum_y/100,cum_x/100)
             ax.plot(cum_x,cum_y,color=self.scenario_project_color(proyecto),linewidth=2,
                 solid_capstyle='round',zorder=2,label=f"{proyecto} (Gini={gini:.2f})")
 
@@ -3015,32 +6669,40 @@ class qannagnps():
 
     def save_figures(self):
         """Method to save figures to the computer"""
+        if not hasattr(self,"information_figure_save"):
+            return
         
         dialog =  self.information_figure_save[0]
         canvas =  self.information_figure_save[1]
-        file_path, _ = QFileDialog.getSaveFileName(dialog, "Save graph", 
-                                           os.path.join("C:\\", "graph.png"), 
+        #Ruta propuesta: la que trae la ventana del gráfico (Data Visualization) o C:\graph.png
+        ruta_inicial = self.information_figure_save[2] if len(self.information_figure_save) > 2 else os.path.join(self.carpeta_inicio(), "graph.png")
+        file_path, _ = QFileDialog.getSaveFileName(dialog, "Save graph",
+                                           ruta_inicial,
                                             "PNG Files (*.png);;JPEG Files (*.jpg *.jpeg);;PDF Files (*.pdf);;All Files (*)")
         if file_path:
             #Change background color to white
-            canvas.figure.set_facecolor('white')
             fig = canvas.figure
             axes = fig.get_axes()
-            for axe in axes: 
+            #Colores de fondo originales, para dejarlos igual después (antes se ponían siempre en gris #f0f0f0,
+            #también en gráficos que eran blancos)
+            fondo_original = fig.get_facecolor()
+            fondos_ejes = [axe.get_facecolor() for axe in axes]
+            canvas.figure.set_facecolor('white')
+            for axe in axes:
                 axe.set_facecolor('white')
             
-            dpi_value = float(self.dlg_figure_settings.resolution.text())
+            dpi_value = numero_texto(self.dlg_figure_settings.resolution.text())
             transparent = self.dlg_figure_settings.transparent.isChecked()
             tight = self.dlg_figure_settings.tight.isChecked()
-            padding = float(self.dlg_figure_settings.padding.text())
+            padding = numero_texto(self.dlg_figure_settings.padding.text())
             canvas.figure.savefig(file_path, dpi = dpi_value,bbox_inches='tight' if tight else None, 
                                          transparent=transparent, 
                                          pad_inches=padding)
         
             #Change background color again to original
-            canvas.figure.set_facecolor('#f0f0f0')
-            for axe in axes: 
-                axe.set_facecolor('#f0f0f0')
+            canvas.figure.set_facecolor(fondo_original)
+            for axe, fondo in zip(axes, fondos_ejes):
+                axe.set_facecolor(fondo)
             canvas.draw()
     
     
@@ -3056,7 +6718,8 @@ class qannagnps():
             candidate = self.dlg.project.text()+"\\"+project+f"\\{subfolder}"
             if os.path.isdir(candidate):
                 return candidate
-        return "C:\\"
+        #Si no existe, la carpeta del proyecto o el working directory (antes "C:\\")
+        return self.carpeta_inicio(subfolder)
 
     def browse_files_sensitivity_results(self,information):
         """Method to select the file for sensitivity analysis graph between the local files for Morris and Sobol"""
@@ -3086,10 +6749,7 @@ class qannagnps():
 
     def browse_inputs_calibration(self):
         """Method to browse inputs for calibration"""
-        try:
-            fname = QFileDialog.getOpenFileName(self.dlg_calibration_inputs, f"Select Inputs for calibration",self.direccion, "CSV files (*.csv)")
-        except:
-            fname = QFileDialog.getOpenFileName(self.dlg_calibration_inputs, f"Select Inputs for calibration","C:\\" , "CSV files (*.csv)")
+        fname = QFileDialog.getOpenFileName(self.dlg_calibration_inputs, f"Select Inputs for calibration",self.carpeta_inicio("Calibration"), "CSV files (*.csv)")
         #Disconnect signal
         self.dlg_calibration_inputs.lineEdit.textChanged.disconnect(self.update_graph_calibration_inputs)
         if fname[0]!="":
@@ -3102,10 +6762,7 @@ class qannagnps():
     
     def browse_results_calibration(self):
         """Method to browse Results for calibration"""
-        try:
-            fname = QFileDialog.getOpenFileName(self.dlg_calibration_results, f"Select Results for calibration",self.direccion+"\\Calibration", "CSV files (*.csv)")
-        except:
-            fname = QFileDialog.getOpenFileName(self.dlg_calibration_results, f"Select Results for calibration","C:\\" , "CSV files (*.csv)")
+        fname = QFileDialog.getOpenFileName(self.dlg_calibration_results, f"Select Results for calibration",self.carpeta_inicio("Calibration"), "CSV files (*.csv)")
         #Disconnect signal
         self.dlg_calibration_results.results.textChanged.disconnect(self.update_graph_calibration_results)
         if fname[0]!="":
@@ -3121,8 +6778,15 @@ class qannagnps():
         path = self.dlg_calibration_results.results.text()
         if os.path.exists(path) and os.path.isfile(path):
             #First add the text
-            with open(path, "r") as archivo:
+            with open(path, "r", encoding="utf-8-sig", errors="replace") as archivo:
                 lineas = archivo.readlines()
+            #Fichero que no es un informe de calibración del plugin (vacío, otro CSV...): antes daba un error de max()
+            if not any("Best combination results:" in l for l in lineas) or not any(l[:5]=="date," for l in lineas):
+                self.dlg_calibration_results.textEdit.setPlainText("")
+                self.warning_message("Please select a calibration results file: the .csv that the Calibration writes in "
+                                     "the Calibration folder of the project (it has the best combination of parameters and "
+                                     "the observed and simulated series).")
+                return
             contenido = ""
             times = []
             observed = []
@@ -3270,7 +6934,18 @@ class qannagnps():
             # 2. Conversión y Limpieza
             df['date'] = pd.to_datetime(df['date'], format='%d/%m/%Y', errors='coerce')
             df['value'] = pd.to_numeric(df['value'], errors='coerce')
+            filas_leidas = len(df)
             df = df.dropna().sort_values('date')
+            #Filas que no se han podido leer (fecha o valor mal escritos). La de cabecera siempre se descarta
+            if len(df) == 0:
+                self.canvas_calibration_inputs_graph.draw()
+                self.warning_message("No row of the observed data file has a valid date (dd/mm/yyyy) and a number:\n"
+                                     f"{file_path}\n\nThe first column must be the date, e.g. 25/03/2022, and the second "
+                                     "one the observed value, e.g. 1.25.")
+                return
+            if filas_leidas - len(df) > 1:
+                self.warning_message(f"{filas_leidas - len(df) - 1} rows of the observed data file have been ignored because "
+                                     "their date (dd/mm/yyyy) or their value (a number) couldn't be read.", tipo="warning")
 
             # 3. Agregación temporal (diaria/mensual/anual), según lo elegido en el diálogo
             #Length/width/active count are state/snapshot values (like their counterparts in
@@ -3441,6 +7116,16 @@ class qannagnps():
     
     def delete_control_file(self,doc):
         #Metod to delete control file
+        #Se pregunta antes: se borraba al primer clic, sin vuelta atrás (y en TopAGNPS/PEG/AgBuf también se vaciaban
+        #los campos de la pestaña Preprocessing)
+        ventana = doc.window()
+        respuesta = QMessageBox.question(
+            ventana, "Delete control file",
+            f"Delete the {ventana.windowTitle() or 'control file'} from Preprocessing_inputs?\n\n"
+            "Its values will be lost and the module won't run until the file is created again.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        if respuesta != QMessageBox.StandardButton.Yes:
+            return
         try:
             if doc==self.ctopagnps.delete_2:
                 self.ctopagnps.close()
@@ -3507,59 +7192,22 @@ class qannagnps():
             pass
        
     def instantiate_buffer(self):
-        #Metod to select the layer of buffer that is going to be used
-        selectedLayer = self.capa_seleccionada(self.dlg.comboBox_2)
-        if selectedLayer is not None:
-            self.fichero_buf =  selectedLayer.dataProvider().dataSourceUri()
-            buf_directory, self.nombre_buf = os.path.split(self.fichero_buf)
-            #Create file if it doesn't exist (solo si ya se ha elegido la carpeta de trabajo)
-            if hasattr(self,"direccion") and not os.path.exists(self.direccion+"\\Preprocessing_inputs"+"\\AGBUF.CSV"):
-                self.create_preprocessing_inputs_folder()
-                control_file = pd.DataFrame(data = {"BUFFER":[self.nombre_buf],"VEGETATION":"",
-                                    "C_THRESHOLD":"","R_THRESHOLD":"",
-                                    "UNITS":"","ASC_PATH":"",
-                                    "CSV_PATH":""})
-                control_file.to_csv(self.direccion+"\\Preprocessing_inputs"+"\\"+"AGBUF.csv", index=False, float_format='%.5f')
-            
-        #Add name of Buffer to AGBUF.csv if this file exists
-        try: #when opening the plugin self.direccion doesnt exist
-            if os.path.exists(self.direccion+"\\Preprocessing_inputs"+"\\AGBUF.CSV"):
-                if selectedLayer is None:self.nombre_buf=""
-                topagnps_control_file = pd.read_csv(self.direccion+"\\Preprocessing_inputs"+"\\AGBUF.CSV",encoding = "ISO-8859-1",delimiter=",")
-                asignar_celda(topagnps_control_file, "BUFFER", self.nombre_buf)
-                topagnps_control_file = quitar_forest_grass_vacios(topagnps_control_file)
-                topagnps_control_file.to_csv(self.direccion+"\\Preprocessing_inputs"+"\\AGBUF.CSV", index=False, float_format='%.5f')
-        except:
-            pass
-        
-        
+        """Buffer raster chosen in the Preprocessing tab: only its file is noted (copied to Preprocessing_inputs when
+        executing). AGBUF.csv is written when executing (guardar_campos_preprocesamiento), from what the tab shows and
+        "Simulate riparian buffers": before, it was changed at every change of the list (also when loading a project or
+        a folder), and an AGBUF.csv of a previous use of the folder kept rasters that the tab no longer showed"""
+        capa = self.capa_seleccionada(self.dlg.comboBox_2)
+        if capa is not None:
+            self.fichero_buf = capa.dataProvider().dataSourceUri()
+            self.nombre_buf = os.path.basename(self.fichero_buf)
+
     def instantiate_vegetation(self):
-        #Metod to select the layer of vegetation that is going to be used
-        selectedLayer = self.capa_seleccionada(self.dlg.comboBox_3)
-        if selectedLayer is not None:
-            self.fichero_veg =  selectedLayer.dataProvider().dataSourceUri()
-            veg_directory, self.nombre_veg = os.path.split(self.fichero_veg)
-            #Create file if it doesn't exist (solo si ya se ha elegido la carpeta de trabajo)
-            if hasattr(self,"direccion") and not os.path.exists(self.direccion+"\\Preprocessing_inputs"+"\\AGBUF.CSV"):
-                self.create_preprocessing_inputs_folder()
-                control_file = pd.DataFrame(data = {"BUFFER":"","VEGETATION":[self.nombre_veg],
-                                    "C_THRESHOLD":"","R_THRESHOLD":"",
-                                    "UNITS":"","ASC_PATH":"",
-                                    "CSV_PATH":""})
-                control_file.to_csv(self.direccion+"\\Preprocessing_inputs"+"\\"+"AGBUF.csv", index=False, float_format='%.5f')
-                
-        #Add name of Buffer to AGBUF.csv if this file exists
-        try: #when opening the plugin self.direccion doesnt exist
-            if os.path.exists(self.direccion+"\\Preprocessing_inputs"+"\\AGBUF.CSV"):
-                if selectedLayer is None:self.nombre_veg=""
-                topagnps_control_file = pd.read_csv(self.direccion+"\\Preprocessing_inputs"+"\\AGBUF.CSV",encoding = "ISO-8859-1",delimiter=",")
-                asignar_celda(topagnps_control_file, "VEGETATION", self.nombre_veg)
-                topagnps_control_file = quitar_forest_grass_vacios(topagnps_control_file)
-                topagnps_control_file.to_csv(self.direccion+"\\Preprocessing_inputs"+"\\AGBUF.CSV", index=False, float_format='%.5f')
-        except:
-            pass
-            
-                
+        #Igual que instantiate_buffer, con el raster de vegetación
+        capa = self.capa_seleccionada(self.dlg.comboBox_3)
+        if capa is not None:
+            self.fichero_veg = capa.dataProvider().dataSourceUri()
+            self.nombre_veg = os.path.basename(self.fichero_veg)
+
     def instantiate_soil(self):
         #Metod to select the layer of soil that is going to be used
         selectedLayer = self.capa_seleccionada(self.dlg.cbSoil)
@@ -3583,17 +7231,24 @@ class qannagnps():
     
     def add_project_folder_text_changed(self):
         #Metod to add project folder if text was changed
+        #Un cambio de Processing aún sin guardar es del proyecto anterior: se guarda en él antes de cambiar de carpeta
+        if hasattr(self, "temporizador_guardar_ficheros") and self.temporizador_guardar_ficheros.isActive():
+            self.temporizador_guardar_ficheros.stop()
+            self.guardar_ficheros_procesamiento()
         self.direccion = str(self.dlg.project.text())+"\\"+self.dlg.name_of_project.text()
         #Asignar los valores de los control files a los diálogos (también a "Watershed delineation", que es
         #de otro proyecto lo que hubiera escrito)
         self.cargar_campos_preprocesamiento()
         self.asignar_valores_control_dialogo()
         #Poner el nombre de la carpeta en los outputs
-        self.output.lineEdit.setText(self.direccion+r"\Processing_outputs")
-        self.output.lineEdit_2.setText(self.direccion+r"\Preprocessing_outputs")
+        self.output.lineEdit.setText(os.path.normpath(self.direccion+r"\Processing_outputs"))
+        self.output.lineEdit_2.setText(os.path.normpath(self.direccion+r"\Preprocessing_outputs"))
         #Update existing control files
         self.show_existing_control_files()
-    
+        #Ficheros de Processing que tenía el proyecto (si existe): un momento después del último cambio
+        if hasattr(self, "temporizador_restaurar_ficheros"):
+            self.temporizador_restaurar_ficheros.start()
+
     def actualizar_completer_proyecto(self):
         #Pone en el autocompletado del nombre del proyecto las carpetas que hay en el working directory
         carpeta = self.dlg.project.text().strip()
@@ -3605,12 +7260,32 @@ class qannagnps():
                 pass
         self.completer_proyecto.model().setStringList(carpetas)
 
+    def carpeta_inicio(self, *subcarpetas):
+        """Folder where a file browser opens: the first that exists of <project folder>/<subcarpeta> (in the order
+        given, e.g. "Processing_inputs/climate", "Processing_inputs"), the project folder, the working directory or
+        the default working directory (carpeta_trabajo_por_defecto). Before, many browsers opened in "C/" (not a
+        valid path, so Qt opened any folder) or in the working directory"""
+        candidatas = []
+        direccion = getattr(self, "direccion", "")
+        if direccion:
+            candidatas += [os.path.join(direccion, *s.split("/")) for s in subcarpetas if s]
+            candidatas.append(direccion)
+        candidatas += [self.dlg.project.text().strip(), carpeta_trabajo_por_defecto()]
+        for candidata in candidatas:
+            if candidata and os.path.isdir(candidata):
+                return os.path.normpath(candidata)
+        return ""
+
+    def es_carpeta_generica(self, carpeta):
+        #True si la carpeta es el working directory o la del proyecto (lo que se pone por defecto en las carpetas de
+        #las secciones del diálogo de inputs), no una carpeta elegida a propósito
+        normalizar = lambda c: os.path.normcase(os.path.normpath(c.strip())) if c and c.strip() else None
+        return normalizar(carpeta) in {normalizar(self.dlg.project.text()), normalizar(getattr(self, "direccion", ""))}
+
     def add_topagnps_input(self,type_input):
         #Metod to add topagnps inputs with pushbutton
-        if hasattr(self,"direccion"):
-            fname = QFileDialog.getOpenFileName(self.inputs,f"Select {type_input} file",self.direccion)
-        else:
-            fname = QFileDialog.getOpenFileName(self.inputs,f"Select {type_input} file","C/")
+        #Se abre en Preprocessing_inputs del proyecto (si existe), donde suelen estar el DEM y las capas
+        fname = QFileDialog.getOpenFileName(self.inputs,f"Select {type_input} file",self.carpeta_inicio("Preprocessing_inputs"))
         if fname[0]!="":
             dic = {"DEM":self.dlg.comboBox,"buffer":self.dlg.comboBox_2,"vegetation":self.dlg.comboBox_3,"soil":self.dlg.cbSoil,"management":self.dlg.cbMan}
             combo = dic[type_input]
@@ -3618,38 +7293,42 @@ class qannagnps():
             if type_input=="DEM" or type_input=="buffer" or type_input=="vegetation":
                 layer = QgsRasterLayer(fname[0],type_input)
                 if not layer.isValid():
-                    iface.messageBar().pushMessage("Please select a raster file",level=Qgis.MessageLevel.Warning)
+                    self.warning_message("Please select a raster file")
                     return
             else:
                 layer = QgsVectorLayer(fname[0],type_input)
                 if not layer.isValid():
-                    iface.messageBar().pushMessage("Please select a vector file",level=Qgis.MessageLevel.Warning)
+                    self.warning_message("Please select a vector file")
                     return
                     
             #Al insertar la capa se actualizan solos los desplegables (actualizar_combos_capas) manteniendo lo elegido en los demás
-            QgsProject.instance().addMapLayer(layer, False)
-            root = QgsProject.instance().layerTreeRoot()
-            root.insertLayer(0, layer)
+            self.anadir_capa_ordenada(layer, type_input.lower())
 
             #Se elige la capa nueva en su desplegable
             self.seleccionar_capa_combo(combo, layer.id())
+            if type_input in ("buffer", "vegetation"):
+                self.dlg.check_agbuf.setChecked(True)
         
         
     def add_project_folder(self):
         #Metod to add the folder of project to line
-        fname = QFileDialog.getExistingDirectory(self.dlg, "Select folder", "C/")
+        #Se abre en el working directory actual (o en el de por defecto), no en "C/", que no es una ruta válida
+        actual = self.dlg.project.text().strip()
+        inicio = actual if actual and os.path.isdir(actual) else carpeta_trabajo_por_defecto()
+        fname = QFileDialog.getExistingDirectory(self.dlg, "Select folder", inicio)
         #Condiciones en donde si se elige un archivo y la carpeta coincide con la de su sección, solo se pone el nombre del archivo, sino toda la dirección.
         if fname!="":
-            self.dlg.project.setText(fname)
+            self.dlg.project.setText(os.path.normpath(fname))
+            self.recordar_carpeta_trabajo()
         #Make project directory
         self.direccion = str(self.dlg.project.text())+"\\"+self.dlg.name_of_project.text()
         #Poner el nombre de la carpeta en los outputs
-        self.output.lineEdit.setText(self.direccion+r"\Processing_outputs")
-        self.output.lineEdit_2.setText(self.direccion+r"\Preprocessing_outputs")
+        self.output.lineEdit.setText(os.path.normpath(self.direccion+r"\Processing_outputs"))
+        self.output.lineEdit_2.setText(os.path.normpath(self.direccion+r"\Preprocessing_outputs"))
         #Pone la dirección del proyecto en las direcciones de las carpetas de los inputs de annagnps
         self.files_directory()
-        #Put the epsg of the project
-        self.epsg = QgsProject.instance().crs().authid()
+        #CRS de trabajo: el del DEM elegido (si no hay, el del proyecto de QGIS). Ver crs_preprocesamiento
+        self.epsg = self.crs_preprocesamiento()
         
     def obtener_codificacion(self,archivo_csv):
         #Metod to detect code type of csv. If I dont do this ' character gives an error for example in Global IDs, Factors and Flags. 
@@ -3864,8 +7543,14 @@ class qannagnps():
             
         else:
             file_path = file_input(button)
-            if self.dic_line_table[button].text() == "-- Provided by TopAGNPS --":
-                file_path = self.direccion+"\\Preprocessing_outputs"+"\\"+ os.path.basename(self.file_input(self.dic_line_table[button]))
+            if self.dic_line_table[button].text() == TEXTO_TOPAGNPS:
+                #El fichero de TopAGNPS está en la carpeta del proyecto, así que hace falta haberlo elegido
+                if self.dlg.project.text().strip()=="" or self.dlg.name_of_project.text().strip()=="":
+                    self.warning_message("Choose the working directory and the name of the project first (About tab): "
+                                         "the file created by TopAGNPS is in its Preprocessing_outputs folder.")
+                    return
+                carpeta_proyecto = self.dlg.project.text()+"\\"+self.dlg.name_of_project.text()
+                file_path = carpeta_proyecto+"\\Preprocessing_outputs"+"\\"+ os.path.basename(self.file_input(self.dic_line_table[button]))
             if os.path.exists(file_path) and os.path.getsize(file_path)>0: 
                 #Add files and columns
                 #Add columns
@@ -3900,7 +7585,7 @@ class qannagnps():
                 #This is to put the annagnps inputs in the front
                 self.table_inputs_front()
                     
-            elif not os.path.exists(file_path) and self.dic_line_table[button].text() != "-- Provided by TopAGNPS --":
+            elif not os.path.exists(file_path) and self.dic_line_table[button].text() != TEXTO_TOPAGNPS:
                 self.existing.label.setText("{} does not exist".format(file_path))
                 self.existing.show()
         
@@ -3984,7 +7669,7 @@ class qannagnps():
         #First we instantiate the variable of the dialog
         table_input = getattr(self, f"table_input_{numero_table_input}")
         #Then we determine the file path
-        if self.dic_line_table[button].text()=="-- Provided by TopAGNPS --":
+        if self.dic_line_table[button].text()==TEXTO_TOPAGNPS:
             file_path = self.direccion+"\\Preprocessing_outputs"+"\\"+os.path.basename(self.file_input(self.dic_line_table[button]))    
         elif os.path.isabs(self.dic_line_table[button].text()):
             file_path =  self.dic_line_table[button].text()
@@ -3997,7 +7682,7 @@ class qannagnps():
             file_path = self.dic_folder[self.dic_line_table[button]].text()+"/"+name_file
             #Create folder if it doesn´t exist
             os.makedirs(os.path.dirname(file_path), exist_ok=True)
-            with open(file_path, 'w', newline='') as csv_file:
+            with open(file_path, 'w', newline='', encoding="ISO-8859-1") as csv_file:
                 csv_writer = csv.writer(csv_file)
                 # Get column names from the table
                 column_names = [table_input.tableWidget.horizontalHeaderItem(col).text() for col in range(table_input.tableWidget.columnCount())]
@@ -4007,7 +7692,7 @@ class qannagnps():
                     row_data = []
                     for col in range(table_input.tableWidget.columnCount()):
                         try: #this is because if there is not data in the cell then it gives error
-                            row_data.append(table_input.tableWidget.item(row, col).text())
+                            row_data.append(procesamiento_inputs.texto_annagnps(table_input.tableWidget.item(row, col).text())) #sin comas: AnnAGNPS no entiende las comillas
                         except:
                             row_data.append("")
                     csv_writer.writerow(row_data)
@@ -4029,7 +7714,7 @@ class qannagnps():
                         row_data = []
                         for col in range(table_input.tableWidget.columnCount()):
                             try: #this is because if there is not data in the cell then it gives error
-                                row_data.append(table_input.tableWidget.item(row, col).text())
+                                row_data.append(procesamiento_inputs.texto_annagnps(table_input.tableWidget.item(row, col).text())) #sin comas: AnnAGNPS no entiende las comillas
                             except:
                                 row_data.append("")
                         csv_writer.writerow(row_data)
@@ -4037,9 +7722,11 @@ class qannagnps():
                 table_input.close()
                 self.table_inputs_front()
             except:
-                iface.messageBar().pushMessage(f"Please close {file_path} to update data",level=Qgis.MessageLevel.Warning,duration = 10)
+                self.warning_message(f"Please close {file_path} to update data")
                 return
-    
+        #Los estados de las tarjetas de Processing dependen del contenido de los ficheros (IDs, número de celdas...)
+        self.programar_actualizacion_tarjetas()
+
     def filas_seleccionadas_tabla(self,tabla):
         #Filas con alguna celda seleccionada, ordenadas
         return sorted({indice.row() for indice in tabla.selectedIndexes()})
@@ -4416,6 +8103,23 @@ class qannagnps():
     #Para comprobar otra relación basta con añadir una línea
     REFERENCIAS_TABLAS = {
         "mansched.csv": ("Mgmt_Schd_ID","manfield.csv","Mgmt_Schd_ID","Management Field","schedules"),
+        #Suelos y campos de manejo que usan las celdas (también con el fichero de celdas creado por TopAGNPS)
+        "soil.csv": ("Soil_ID","annagnps_cell_data_section.csv","Soil_ID","Cell","soils"),
+        "manfield.csv": ("Field_ID","annagnps_cell_data_section.csv","Mgmt_Field_ID","Cell","management fields"),
+        #Lo que usa el calendario de manejo (Management Schedule)
+        "crop.csv": ("Crop_ID","mansched.csv","New_Crop_ID","Management Schedule","crops"),
+        "crop_growth.csv": ("Crop_Growth_ID","crop.csv","Crop_ID","Crop","crops"),
+        "non_crop.csv": ("Non-Crop_ID","mansched.csv","New_Non-Crop_ID","Management Schedule","non-crops"),
+        "manoper.csv": ("Mgmt_Operation_ID","mansched.csv","Mgmt_Operation_ID","Management Schedule","operations"),
+        "run_curve.csv": ("Curve_Number_ID","mansched.csv","Curve_Number_ID","Management Schedule","curve numbers"),
+        "contour.csv": ("Contour_ID","mansched.csv","Contour_ID","Management Schedule","contours"),
+        "strip_crop.csv": ("Strip_Crop_ID","mansched.csv","Strip_Crop_ID","Management Schedule","strip crops"),
+        "fert_app.csv": ("Application_ID","mansched.csv","Fertilizer_Application_ID","Management Schedule","fertilizer applications"),
+        "irr_app.csv": ("Application_ID","mansched.csv","Irrigation_Application_ID","Management Schedule","irrigation applications"),
+        "fert_ref.csv": ("Reference_ID","fert_app.csv","Name_ID","Fertilizer Application","fertilizers"),
+        "pest_ref.csv": ("Pesticide_Reference_ID","pest_app.csv","Reference_ID","Pesticide Application","pesticides"),
+        "tile_drain.csv": ("Tile_Drain_ID","manfield.csv","Tile_Drain_ID","Management Field","tile drains"),
+        "soil_init.csv": ("Initial_Soil_Conditions_ID","soil.csv","Initial_Soil_Conditions_ID","Soil","initial soil conditions"),
     }
 
     def valores_columna_input(self,nombre_archivo,columna):
@@ -4434,12 +8138,16 @@ class qannagnps():
                 if normalizar(columna) not in cabeceras:
                     return None
                 col = cabeceras.index(normalizar(columna))
-                return {tabla.item(f,col).text().strip() for f in range(tabla.rowCount())
-                        if tabla.item(f,col) and tabla.item(f,col).text().strip()}
+                return {procesamiento_inputs.normalizar_id(tabla.item(f,col).text()) for f in range(tabla.rowCount())
+                        if tabla.item(f,col) and procesamiento_inputs.normalizar_id(tabla.item(f,col).text())}
         linea = self.dic_line_table[boton]
         if linea.text() == "":
             return None
-        ruta = linea.text() if os.path.isabs(linea.text()) else self.dic_folder[linea].text()+"/"+linea.text()
+        #file_input: también el fichero que crea TopAGNPS (TEXTO_TOPAGNPS)
+        try:
+            ruta = self.file_input(linea)
+        except Exception:
+            return None
         try:
             with open(ruta,"r",encoding=self.obtener_codificacion(ruta)) as archivo:
                 filas = list(csv.reader(archivo))
@@ -4451,7 +8159,9 @@ class qannagnps():
         if normalizar(columna) not in cabeceras:
             return None
         col = cabeceras.index(normalizar(columna))
-        return {fila[col].strip() for fila in filas[1:] if len(fila) > col and fila[col].strip()}
+        #IDs normalizados: el plugin escribe el fichero de celdas con decimales ("1.00000" es el ID "1")
+        return {procesamiento_inputs.normalizar_id(fila[col]) for fila in filas[1:]
+                if len(fila) > col and procesamiento_inputs.normalizar_id(fila[col])}
 
     def preparar_referencias_tabla(self,table_input,button):
         #Si este archivo tiene IDs que otro usa (REFERENCIAS_TABLAS), muestra la línea de estado bajo la barra
@@ -4479,8 +8189,8 @@ class qannagnps():
         #(usados, definidos, faltan, no usados) de los IDs de la regla; usados es None si no se pudo leer el otro archivo
         tabla = table_input.tableWidget
         col = table_input.columna_referencia
-        definidos = {tabla.item(f,col).text().strip() for f in range(tabla.rowCount())
-                     if tabla.item(f,col) and tabla.item(f,col).text().strip()}
+        definidos = {procesamiento_inputs.normalizar_id(tabla.item(f,col).text()) for f in range(tabla.rowCount())
+                     if tabla.item(f,col) and procesamiento_inputs.normalizar_id(tabla.item(f,col).text())}
         usados = table_input.ids_referencia
         if usados is None:
             return None,definidos,set(),set()
@@ -4586,7 +8296,7 @@ class qannagnps():
             if valor is None or valor in faltan:
                 return
             for fila in range(tabla.rowCount()):
-                if tabla.item(fila,col) and tabla.item(fila,col).text().strip() == valor:
+                if tabla.item(fila,col) and procesamiento_inputs.normalizar_id(tabla.item(fila,col).text()) == valor:
                     if tabla.isRowHidden(fila):
                         table_input.filtros_columnas.clear()
                         table_input.filter.clear()
@@ -4666,7 +8376,7 @@ class qannagnps():
                 #Un calendario por schedule: con muchos, el gráfico crece hacia abajo y se desplaza
                 d.scroll = QtWidgets.QScrollArea()
                 d.scroll.setWidgetResizable(True)
-                d.scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+                d.scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
                 d.scroll.setWidget(d.canvas)
                 layout.addWidget(d.scroll)
                 d.label_variable.setText("Schedule")
@@ -4794,28 +8504,53 @@ class qannagnps():
         ax = figura.add_subplot()
         self.estilo_ejes_grafico(ax)
         variable = d.combo_variable.currentData()
+        def precipitacion_arriba(ax_precip,y,fraccion):
+            #Hietograma: la precipitación cuelga desde arriba (eje invertido, el 0 arriba). Ocupa la parte de arriba
+            #del gráfico (fraccion de la altura) para dejar sitio debajo a las temperaturas
+            maximo = max(y,default=0) or 1
+            ax_precip.set_ylim(maximo/fraccion,0)
+            ax_precip.spines["top"].set_visible(True)
+            ax_precip.spines["top"].set_color("#c3ccd4")
+            ax_precip.spines["bottom"].set_visible(False)
         if variable == "__precip_temp__":
             lineas = []
-            if "Precip" in d.cabeceras:
-                x,y = serie("Precip")
-                lineas.append(ax.bar(x,y,width=ancho,color="#3f6ea5",alpha=0.85,label="Precipitation"))
-                ax.set_ylabel("Precipitation"+unidades("Precip"),color="#2c3e50",fontsize=9)
             temperaturas = [c for c in ["Max_Air_Temperature","Min_Air_Temperature"] if c in d.cabeceras]
+            #Temperaturas en el eje de la izquierda (abajo) y precipitación en el de la derecha, invertido (arriba)
             if temperaturas:
-                ax2 = ax.twinx()
-                ax2.spines["top"].set_visible(False)
-                ax2.spines["right"].set_color("#c3ccd4")
-                ax2.tick_params(colors="#2c3e50",labelsize=8)
+                minimo_t,maximo_t = None,None
                 for columna,color in zip(temperaturas,["#c0392b","#2e86c1"]):
                     x,y = serie(columna)
-                    lineas += ax2.plot(x,y,color=color,linewidth=0.8 if periodo == "Daily" else 1.6,label=self.VARIABLES_CLIMA[columna][0])
-                ax2.set_ylabel("Temperature"+unidades(temperaturas[0]),color="#2c3e50",fontsize=9)
-            ax.legend(lineas,[l.get_label() for l in lineas],loc="upper left",fontsize=8,frameon=False,ncol=3)
+                    lineas += ax.plot(x,y,color=color,linewidth=0.8 if periodo == "Daily" else 1.6,label=self.VARIABLES_CLIMA[columna][0])
+                    if y:
+                        minimo_t = min(y) if minimo_t is None else min(minimo_t,min(y))
+                        maximo_t = max(y) if maximo_t is None else max(maximo_t,max(y))
+                ax.set_ylabel("Temperature"+unidades(temperaturas[0]),color="#2c3e50",fontsize=9)
+                if minimo_t is not None and "Precip" in d.cabeceras:
+                    #Las temperaturas, en la mitad de abajo (arriba quedan las barras de precipitación)
+                    rango = (maximo_t-minimo_t) or 1
+                    ax.set_ylim(minimo_t-rango*0.05,maximo_t+rango*1.35)
+            if "Precip" in d.cabeceras:
+                ax_p = ax.twinx() if temperaturas else ax
+                if temperaturas:
+                    ax_p.spines["right"].set_color("#c3ccd4")
+                    ax_p.tick_params(colors="#2c3e50",labelsize=8)
+                    #Las barras, detrás de las líneas de temperatura
+                    ax.set_zorder(ax_p.get_zorder()+1)
+                    ax.patch.set_visible(False)
+                    ax_p.set_facecolor("#ffffff")
+                x,y = serie("Precip")
+                lineas.insert(0,ax_p.bar(x,y,width=ancho,color="#3f6ea5",alpha=0.85,label="Precipitation"))
+                ax_p.set_ylabel("Precipitation"+unidades("Precip"),color="#2c3e50",fontsize=9)
+                precipitacion_arriba(ax_p,y,0.45 if temperaturas else 1.05)
+            ax.legend(lineas,[l.get_label() for l in lineas],loc="lower left",bbox_to_anchor=(0,1.01),
+                      fontsize=8,frameon=False,ncol=3,borderaxespad=0)
         elif variable is not None:
             x,y = serie(variable)
             nombre = self.VARIABLES_CLIMA[variable][0]
             if self.VARIABLES_CLIMA[variable][3] == "sum":
                 ax.bar(x,y,width=ancho,color="#3f6ea5",alpha=0.85)
+                if variable == "Precip":
+                    precipitacion_arriba(ax,y,1.05)
             else:
                 ax.plot(x,y,color="#3f6ea5",linewidth=0.8 if periodo == "Daily" else 1.6)
             ax.set_ylabel(nombre+unidades(variable),color="#2c3e50",fontsize=9)
@@ -5000,37 +8735,79 @@ class qannagnps():
         table_input.ayuda_columnas = [seccion.get(clave) for clave in claves]
         for col,info in enumerate(table_input.ayuda_columnas):
             if info is not None:
-                tabla.horizontalHeaderItem(col).setToolTip(self.texto_ayuda_columna(info,cabeceras[col]))
-        #Altura fija de tres líneas para la ayuda, para que la tabla no cambie de tamaño al moverse por ella
-        table_input.label_column_help.setMinimumHeight(table_input.label_column_help.fontMetrics().lineSpacing()*3)
+                #Recortada: hay descripciones de miles de caracteres; entera, en la ayuda bajo la tabla ("Show more")
+                texto = self.texto_ayuda_columna(info,cabeceras[col],maximo=700)
+                if len(info["description"]) > 700:
+                    texto += "<br><span style='color:#8a96a3;'>Select a cell of this column and press “Show more” below the table to read it all.</span>"
+                tabla.horizontalHeaderItem(col).setToolTip(texto)
+        #Altura mínima de tres líneas para la ayuda (ver mostrar_ayuda_columna)
         self.mostrar_ayuda_columna(table_input,-1)
 
-    def texto_ayuda_columna(self,info,cabecera,maximo=None):
-        #Texto (HTML) de la ayuda de una columna; con maximo, la descripción se recorta a ese número de caracteres
+    def texto_ayuda_columna(self,info,cabecera,maximo=None,enlace=""):
+        #Texto (HTML) de la ayuda de una columna; con maximo, la descripción se recorta a ese número de caracteres.
+        #enlace (HTML) va justo detrás de la descripción ("Show more"/"Show less" de mostrar_ayuda_columna)
         descripcion = info["description"]
         if maximo is not None and len(descripcion) > maximo:
             descripcion = descripcion[:maximo].rsplit(" ",1)[0]+" …"
         titulo = html.escape(info["title"] or cabecera)
         texto = f"<b>{titulo}</b> <span style='color:#8a96a3;'>({html.escape(cabecera)})</span>"
         if descripcion:
-            texto += "<br>"+html.escape(descripcion).replace("\n","<br>")
+            texto += "<br>"+html.escape(descripcion).replace("\n","<br>")+(" "+enlace if enlace else "")
         if info["domain"]:
             texto += f"<br><i>Units / allowed values: {html.escape(info['domain'])}</i>"
         return texto
 
-    def mostrar_ayuda_columna(self,table_input,columna):
-        #Ayuda de la columna de la celda actual, bajo la tabla (la descripción completa está en el tooltip de la cabecera)
+    def mostrar_ayuda_columna(self,table_input,columna,expandida=False):
+        #Ayuda de la columna de la celda actual, bajo la tabla. Si la descripción es larga se recorta y se añade el
+        #enlace "Show more" que la despliega entera ahí mismo ("Show less" la vuelve a recoger). Al cambiar de columna
+        #se recoge, para que la tabla no cambie de tamaño al moverse por ella
         tabla = table_input.tableWidget
         etiqueta = table_input.label_column_help
+        table_input.ayuda_columna_actual = columna
+        if not getattr(table_input,"ayuda_desplazable",None):
+            #La etiqueta se mete en un área con barra de desplazamiento: desplegada, hay descripciones de miles de
+            #caracteres que si no dejarían la tabla sin sitio
+            desplazable = QtWidgets.QScrollArea()
+            desplazable.setWidgetResizable(True)
+            desplazable.setFrameShape(QFrame.Shape.NoFrame)
+            desplazable.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            etiqueta.parentWidget().layout().replaceWidget(etiqueta, desplazable)
+            desplazable.setWidget(etiqueta)
+            etiqueta.setMinimumHeight(0)
+            etiqueta.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+            table_input.ayuda_desplazable = desplazable
+            etiqueta.setOpenExternalLinks(False)
+            etiqueta.linkActivated.connect(lambda enlace, t=table_input: self.mostrar_ayuda_columna(
+                t, t.ayuda_columna_actual, expandida=(enlace == "mas")))
+        desplazable = table_input.ayuda_desplazable
         if columna < 0 or columna >= len(table_input.ayuda_columnas):
             etiqueta.setText("Select a cell, or hover over a column header, to see what the field means.")
-            return
-        info = table_input.ayuda_columnas[columna]
-        cabecera = tabla.horizontalHeaderItem(columna).text() if tabla.horizontalHeaderItem(columna) else ""
-        if info is None:
-            etiqueta.setText(f"<b>{html.escape(cabecera)}</b>: no description found in Input_Specifications.pdf.")
         else:
-            etiqueta.setText(self.texto_ayuda_columna(info,cabecera,maximo=220))
+            info = table_input.ayuda_columnas[columna]
+            cabecera = tabla.horizontalHeaderItem(columna).text() if tabla.horizontalHeaderItem(columna) else ""
+            if info is None:
+                etiqueta.setText(f"<b>{html.escape(cabecera)}</b>: no description found in Input_Specifications.pdf.")
+            else:
+                maximo = 220
+                estilo = "color:#2a82da; text-decoration:none;"
+                if len(info["description"]) > maximo and expandida:
+                    etiqueta.setText(self.texto_ayuda_columna(info,cabecera,
+                                     enlace=f"<a href='menos' style='{estilo}'><b>Show less ▴</b></a>"))
+                elif len(info["description"]) > maximo:
+                    etiqueta.setText(self.texto_ayuda_columna(info,cabecera,maximo=maximo,
+                                     enlace=f"<a href='mas' style='{estilo}'><b>Show more ▾</b></a>"))
+                else:
+                    etiqueta.setText(self.texto_ayuda_columna(info,cabecera))
+        #Altura: la del texto, con un mínimo de tres líneas (para que la tabla no cambie de tamaño al moverse por
+        #ella) y un máximo de 8 (lo demás con la barra de desplazamiento, para que la tabla no se quede sin sitio)
+        def ajustar_altura():
+            linea = etiqueta.fontMetrics().lineSpacing()
+            ancho = desplazable.viewport().width() or desplazable.width()
+            alto = etiqueta.heightForWidth(ancho) if ancho > 0 else etiqueta.sizeHint().height()
+            desplazable.setFixedHeight(min(max(linea*3, alto), linea*8) + 2)
+            desplazable.verticalScrollBar().setValue(0)
+        ajustar_altura()
+        QTimer.singleShot(0, ajustar_altura)
 
     def general_output(self):
         #Método para añadir los outputs generales al diálogo
@@ -5071,36 +8848,50 @@ class qannagnps():
         if self.error:
             self.error = False
             return
-        #Se pone el epsg del proyecto
-        self.epsg = QgsProject.instance().crs().authid()
-        #Se borran todos los archivos previos creados que se puedan 
-        ficheros = os.listdir(os.path.dirname(self.output.lineEdit.text()))
-        delete_files = [x for x in ficheros if x[:16]=="cell_runoff_all_" or x[:16]=="cell_runoff_cell"]
+        #CRS de las celdas: el del DEM con el que se ejecutó TopAGNPS (AnnAGNPS_Cell_IDs.asc está en su malla y no tiene
+        #.prj). Antes era el del proyecto de QGIS: con el proyecto en otro CRS (p. ej. Web Mercator por un fondo de
+        #OpenStreetMap) las celdas se etiquetaban con un CRS que no era el suyo y salían en otro sitio o daban error
+        carpeta_resultados = os.path.normpath(self.output.lineEdit.text())
+        #El ráster de las celdas lo crea TopAGNPS en Preprocessing_outputs del proyecto (antes se buscaba solo en la
+        #carpeta del proyecto y siempre daba "not found")
+        celdas_asc = self.ruta_celdas_topagnps(carpeta_resultados)
+        if celdas_asc is None:
+            self.warning_message("The map needs the raster of the cells, AnnAGNPS_Cell_IDs.asc, created by TopAGNPS in the "
+                                 "Preprocessing_outputs folder of the project:\n"
+                                 f"{os.path.join(os.path.dirname(carpeta_resultados), 'Preprocessing_outputs')}\n\n"
+                                 "Run the preprocessing of this project first.")
+            return
+        crs_salidas = self.crs_salidas_topagnps(carpeta_resultados)
+        if not crs_salidas.isValid():
+            raise AvisoUsuario("The coordinate reference system (CRS) of the AnnAGNPS cells is not known: the DEM "
+                               "has none and the QGIS project has none either.\n\nSet the CRS of the QGIS project "
+                               "(Project > Properties > CRS) to the one of the DEM and try again.")
+        self.epsg = crs_salidas.authid()
+        wkt_salidas = crs_salidas.toWkt(getattr(QgsCoordinateReferenceSystem, "WKT_PREFERRED_GDAL", 3))
+        #Las capas se guardan en Processing_outputs\Vectorial_outputs (como el mapa del Overview), no sueltas en la
+        #carpeta del proyecto
+        carpeta_capas = os.path.join(carpeta_resultados, "Vectorial_outputs")
+        os.makedirs(carpeta_capas, exist_ok=True)
+        #Se borran todos los archivos previos creados que se puedan (los que estén cargados en QGIS no se pueden)
+        delete_files = [x for x in os.listdir(carpeta_capas) if x[:16]=="cell_runoff_all_" or x[:16]=="cell_runoff_cell"]
         for d in delete_files:
             try:
-                os.remove(os.path.dirname(self.output.lineEdit.text())+f"\\{d}")
+                os.remove(os.path.join(carpeta_capas, d))
             except:
                 pass
         #Función para importar ficheros
         def fichero(fich):
-            return os.path.dirname(self.output.lineEdit.text())+f"\\{fich}"
-        #Si no está el archivo AnnAGNPS_Cell_IDs.asc, entonces dar error
-        if not path.exists(fichero("AnnAGNPS_Cell_IDs.asc")):
-            iface.messageBar().pushMessage(f"AnnAGNPS_Cell_IDs.asc not found: AnnAGNPS_Cell_IDs.asc file must be in {os.path.dirname(self.output.lineEdit.text())}",level=Qgis.MessageLevel.Warning)
-            return
-        #Función para cambiar de coordenadas
-        def change_coordinates(filename,outputname):
-            input_raster = gdal.Open(fichero(filename))
-            output_raster = fichero(outputname)
-            warp = gdal.Warp(output_raster,input_raster,dstSRS=self.epsg)
-            warp = None # Closes the files
+            return os.path.join(carpeta_capas, fich)
         #Ahora se ponen los datos espaciales en QGIS
         c = 0
         while True:
             c+=1
             if not os.path.exists(fichero(f"cell_runoff_all_{c}.gpkg")) and not os.path.exists(fichero(f"cell_runoff_all_out_{c}.gpkg")): #para que luego no de error cuando se intente guardar porque ya existe el archivo
-                change_coordinates("AnnAGNPS_Cell_IDs.asc","cell_1.asc")
-                vectorizar_raster(fichero("cell_1.asc"), fichero(f"cell_runoff_all_{c}.gpkg"))
+                #Ráster de las celdas con el CRS del DEM, en una carpeta temporal
+                temporal = os.path.join(tempfile.mkdtemp(prefix="qannagnps_"), "celdas.tif")
+                warp = gdal.Warp(temporal, gdal.Open(celdas_asc), dstSRS=wkt_salidas)
+                warp = None # Closes the files
+                vectorizar_raster(temporal, fichero(f"cell_runoff_all_{c}.gpkg"))
                 break
         #Esta función es para crear una copia de archivo y que las columnas se añadan ahí
         def copiar_archivo(input_file,output):
@@ -5111,7 +8902,7 @@ class qannagnps():
         try:
             copiar_archivo(f"cell_runoff_all_{c}.gpkg",f"cell_runoff_all_out_{c}.gpkg")
         except:
-            iface.messageBar().pushMessage("Some error with CRS has ocurred: Please select another CRS for the project",level=Qgis.MessageLevel.Warning)
+            self.warning_message("The layer of cells could not be created in the CRS of the DEM. Check that the DEM of the project has a valid CRS (Layer properties > Source).")
             return
         if self.data_type == "Runoff":
             name_layer = "Runoff(mm)"
@@ -5181,19 +8972,59 @@ class qannagnps():
             layer = QgsVectorLayer(fichero(f"cell_runoff_cell_out_{c}.gpkg"),name_layer)
             ids_delete = [f.id() for f in layer.getFeatures() if int(f["Cell_ID"])!=np.int64(self.cell)]
             layer.dataProvider().deleteFeatures(ids_delete)
-        QgsProject.instance().addMapLayer(layer)
-        
-        #Poner etiquetas
-        label_settings = QgsPalLayerSettings()
-        label_settings.enabled = True
-        label_settings.fieldName = "Cell_ID"
-        text_format = QgsTextFormat()
-        text_format.setFont(QFont("Arial", 12))
-        text_format.setSize(15)
-        label_settings.setFormat(text_format)
-        layer.setLabeling(QgsVectorLayerSimpleLabeling(label_settings))
-        layer.setLabelsEnabled(True)
+        #Nombre legible en la leyenda: variable, unidades y periodo
+        unidad = "mm" if self.data_type == "Runoff" else str(getattr(self, "units", "")).strip().strip("[]()")
+        nombres = {"Runoff": "Runoff", "Subtotal": "Total sediment yield", "Gully": "Gully sediment yield",
+                   "Pond": "Pond sediment yield", "Sheet & Rill": "Sheet & rill sediment yield",
+                   "Nitrogen": "Nitrogen yield", "Carbon": "Organic carbon yield", "Phosphorus": "Phosphorus yield"}
+        periodo = f"{self.output.lineEdit_4.text()} - {self.output.lineEdit_5.text()}"
+        celda = "" if self.cell == "All cells" else f", cell {self.cell}"
+        layer.setName(f"{nombres.get(self.data_type, self.data_type)} ({unidad}){celda}, {periodo}")
+        #Colores por el total del periodo (sin etiquetas: con muchas celdas tapaban el mapa)
+        self.estilo_capa_celdas(layer, "Total", self.RAMPAS_MAPA_CELDAS.get(self.data_type, "YlOrBr"), unidad)
+        self.anadir_capa_ordenada(layer, "resultado")
         layer.triggerRepaint()
+
+    #Rampa de colores de cada resultado en los mapas de celdas
+    RAMPAS_MAPA_CELDAS = {"Runoff": "Blues", "Subtotal": "YlOrBr", "Gully": "YlOrBr", "Pond": "YlOrBr",
+                          "Sheet & Rill": "YlOrBr", "Nitrogen": "Greens", "Carbon": "Oranges", "Phosphorus": "Purples"}
+
+    def estilo_capa_celdas(self, capa, campo, nombre_rampa, unidad=""):
+        """Colours capa (cells of AnnAGNPS) by campo: 5 classes (Jenks) with the colour ramp nombre_rampa, values with
+        2 decimals and the unit in the legend, thin white borders between cells and no labels. With one cell, or
+        when every cell has the same value, one colour (the dark end of the ramp)"""
+        rampa = QgsStyle.defaultStyle().colorRamp(nombre_rampa)
+        if rampa is not None:
+            #Sin el extremo casi blanco de la rampa: las celdas de la clase más baja se perdían con el fondo blanco
+            inicio = 0.18
+            rampa = QgsGradientColorRamp(rampa.color(inicio), rampa.color(1.0), False,
+                                         [QgsGradientStop(i / 4, rampa.color(inicio + (1 - inicio) * i / 4)) for i in (1, 2, 3)])
+        valores = {f[campo] for f in capa.getFeatures() if f[campo] is not None}
+        def bordes(simbolo):
+            #Bordes finos y blancos entre celdas (los negros de serie tapaban las celdas pequeñas)
+            if simbolo.symbolLayerCount():
+                simbolo.symbolLayer(0).setStrokeColor(QColor("#ffffff"))
+                simbolo.symbolLayer(0).setStrokeWidth(0.15)
+            return simbolo
+        if len(valores) < 2:
+            simbolo = QgsFillSymbol.createSimple({})
+            simbolo.setColor(rampa.color(0.75) if rampa is not None else QColor("#3a78c2"))
+            capa.setRenderer(QgsSingleSymbolRenderer(bordes(simbolo)))
+        else:
+            renderizador = QgsGraduatedSymbolRenderer(campo)
+            metodo = QgsClassificationJenks()
+            metodo.setLabelPrecision(2)
+            metodo.setLabelTrimTrailingZeroes(True)
+            if unidad:
+                metodo.setLabelFormat(f"%1 - %2 {unidad}")
+            renderizador.setClassificationMethod(metodo)
+            renderizador.updateClasses(capa, min(5, len(valores)))
+            if rampa is not None:
+                renderizador.updateColorRamp(rampa)
+            for i, rango in enumerate(renderizador.ranges()):
+                renderizador.updateRangeSymbol(i, bordes(rango.symbol().clone()))
+            capa.setRenderer(renderizador)
+        capa.setLabelsEnabled(False)
         
     def import_df_spatial(self):
         #Método para obtener el dataframe para los outputs espaciales
@@ -5205,16 +9036,19 @@ class qannagnps():
             date_in = datetime(int(date_in.split("/")[2]),int(date_in.split("/")[1]),int(date_in.split("/")[0]))
             date_fin = datetime(int(date_fin.split("/")[2]),int(date_fin.split("/")[1]),int(date_fin.split("/")[0]))
         except:
-            iface.messageBar().pushMessage("Please select correct dates",level=Qgis.MessageLevel.Warning)
+            self.warning_message("Please write correct dates in Data Visualization, as dd/mm/yyyy (e.g. 01/01/2022), or click on \"Reset cells and dates\".")
             self.error = True
+            return
+        if self.problema_fechas_output():
             return
         #Se obtienen los datos ordenados
         if self.data_type == "Runoff":
             path = self.output.lineEdit.text()+"\\AnnAGNPS_SIM_Insitu_Soil_Moisture_Daily_Cell_Data.csv"
             try:
-                df_raw = self.df_section_output(path,delete_second=True).iloc[2:,]
+                #Leído una sola vez (salidas_annagnps guarda los datos numéricos en memoria)
+                df_raw = salidas_annagnps.leer_salida(path, True)
             except:
-                iface.messageBar().pushMessage(f"{path} has not a correct format",level=Qgis.MessageLevel.Warning)
+                self.warning_message(f"{path} does not have the correct format")
                 self.error = True
                 return
             df = pd.DataFrame(data = {"Year": df_raw["Year"].astype(int),"Month": df_raw["Month"].astype(int),"Day": df_raw["Day"].astype(int),"Cell": df_raw["ID"].astype(int),"Runoff": df_raw["Depth"].astype(float),"RSS": df_raw["Rainfall"].astype(float) + df_raw["Snowfall"].astype(float) + df_raw["Snowmelt"].astype(float) + df_raw["Irrigation"].astype(float)})
@@ -5222,9 +9056,9 @@ class qannagnps():
             dic_outputs = {"Subtotal":["AnnAGNPS_EV_Sediment_yield_(mass).csv"],"Gully":["AnnAGNPS_EV_Sediment_yield_(mass).csv"],"Pond":["AnnAGNPS_EV_Sediment_yield_(mass).csv"],"Sheet & Rill":["AnnAGNPS_EV_Sediment_yield_(mass).csv"],"Nitrogen":["AnnAGNPS_EV_Nitrogen_yield_(mass).csv"],"Carbon":["AnnAGNPS_EV_Organic_Carbon_yield_(mass).csv"],"Phosphorus":["AnnAGNPS_EV_Phosphorus_yield_(mass).csv"]}
             path = self.output.lineEdit.text()+f"\\{dic_outputs[self.data_type][0]}"
             try:
-                df_raw = self.df_section_output(path,delete_second=False)
+                df_raw = salidas_annagnps.leer_salida(path, False)
             except:
-                iface.messageBar().pushMessage(f"{path} has not a correct format",level=Qgis.MessageLevel.Warning)
+                self.warning_message(f"{path} does not have the correct format")
                 self.error = True
                 return
             self.units = df_raw.columns[-1][-4:]
@@ -5290,6 +9124,10 @@ class qannagnps():
             df = df[df.Cell==np.int64(self.cell)]
         #Aquí se filtra por fecha
         df = df[(df.Fecha>=date_in)&(df.Fecha<=date_fin)]
+        if len(df) == 0:
+            self.aviso_sin_datos_output()
+            self.error = True
+            return
 
         #Creación del dataframe final
         cells = np.unique(df.Cell)
@@ -5299,7 +9137,7 @@ class qannagnps():
         for i in cells:
             df_month = df[df.Cell==i]
             df_month = df_month.groupby('Fecha').mean(numeric_only=True)[["Runoff"]]
-            df_month = df_month.resample('M').sum()
+            df_month = df_month.resample(FREQ_MES).sum()
             df_month = df_month.groupby(df_month.index.month).sum()
             resultado_concat = pd.DataFrame()
             for m in df_month.index:
@@ -5312,7 +9150,7 @@ class qannagnps():
         for i in cells:
             df_year = df[df.Cell==i]
             df_year = df_year.groupby('Fecha').mean(numeric_only=True)[["Runoff"]]
-            df_year = df_year.resample("Y").sum()
+            df_year = df_year.resample(FREQ_ANIO).sum()
             df_year = df_year.groupby(df_year.index.year).sum()
             resultado_concat = pd.DataFrame()
             for m in df_year.index:
@@ -5353,8 +9191,45 @@ class qannagnps():
             self.lowest_anual= min(year_average, key=lambda x: x [1])
         return resultado_final
 
-    def import_df(self,data_type,core,sensitivity=False):
+    def import_df(self,data_type,core=None,sensitivity=False):
+        """import_df_base + avisos comprensibles en Data Visualization: fechas al revés o sin datos en el periodo
+        (antes daban errores de pandas en cada gráfico)"""
+        if not sensitivity and self.problema_fechas_output():
+            return
+        df = self.import_df_base(data_type,core,sensitivity)
+        if not sensitivity and not self.error and df is not None and len(df) == 0:
+            self.aviso_sin_datos_output()
+            self.error = True
+            return
+        return df
+
+    def problema_fechas_output(self):
+        """True (con aviso) si la fecha inicial de Data Visualization es posterior a la final"""
+        try:
+            ini = datetime.strptime(self.output.lineEdit_4.text().strip(), "%d/%m/%Y")
+            fin = datetime.strptime(self.output.lineEdit_5.text().strip(), "%d/%m/%Y")
+        except ValueError:
+            return False
+        if ini > fin:
+            self.warning_message("The start date is after the end date (Data Visualization). Swap them, or click on "
+                                 "\"Reset cells and dates\" to use the whole period of the outputs.")
+            self.error = True
+            return True
+        return False
+
+    def aviso_sin_datos_output(self):
+        self.warning_message("There are no results for the selected cell between these dates (Data Visualization).\n\n"
+                             "The dates must be inside the simulation period: click on \"Reset cells and dates\" to use "
+                             "the whole period of the outputs.")
+
+    def import_df_base(self,data_type,core=None,sensitivity=False):
         #Método para importar el df que se usará en los outputs
+        #Carpeta de los outputs: la del visor de outputs (Processing_outputs elegida) o, en sensibilidad y
+        #calibración, la del Core_N. Antes se usaba siempre la del Core_N y los gráficos del visor fallaban
+        if sensitivity:
+            carpeta_outputs = self.direccion_sensitivity+f"\\Core_{core}"+"\\Processing_outputs"
+        else:
+            carpeta_outputs = self.output.lineEdit.text()
         #Dar error si no se han escogido las fechas bien. Solo cuando no se esté haciendo el analisis de sensibilidad
         if not sensitivity:
             date_in = self.output.lineEdit_4.text()
@@ -5363,13 +9238,13 @@ class qannagnps():
                 date_in = datetime(int(date_in.split("/")[2]),int(date_in.split("/")[1]),int(date_in.split("/")[0]))
                 date_fin = datetime(int(date_fin.split("/")[2]),int(date_fin.split("/")[1]),int(date_fin.split("/")[0]))
             except:
-                self.warning_message("Please select correct dates")
+                self.warning_message("Please write correct dates in Data Visualization, as dd/mm/yyyy (e.g. 01/01/2022), or click on \"Reset cells and dates\".")
                 self.error = True
                 return 
         #Primero si se ha elegido Runoff
         if data_type == "Runoff":
             #Se obtienen los datos ordenados
-            path = self.direccion_sensitivity+f"\\Core_{core}"+"\\Processing_outputs"+"\\AnnAGNPS_SIM_Insitu_Soil_Moisture_Daily_Cell_Data.csv"
+            path = carpeta_outputs+"\\AnnAGNPS_SIM_Insitu_Soil_Moisture_Daily_Cell_Data.csv"
             
             if not os.path.exists(path):
                 #Sensitivity/calibration runs suppress this popup (sensitivity=True) - the caller
@@ -5381,9 +9256,13 @@ class qannagnps():
                 return
 
             if sensitivity: #cuando se hace el análisis de sensibilidad la ruta es otra
-                path = self.direccion_sensitivity+f"\\Core_{core}"+"\\Processing_outputs"+"\\AnnAGNPS_SIM_Insitu_Soil_Moisture_Daily_Cell_Data.csv"
+                path = carpeta_outputs+"\\AnnAGNPS_SIM_Insitu_Soil_Moisture_Daily_Cell_Data.csv"
             try:
-                df_raw = self.df_section_output(path,delete_second=True).iloc[2:,]
+                #Visor de resultados: datos ya leídos en memoria (salidas_annagnps); sensibilidad/calibración, como antes
+                if sensitivity:
+                    df_raw = self.df_section_output(path,delete_second=True).iloc[2:,]
+                else:
+                    df_raw = salidas_annagnps.leer_salida(path, True)
             except:
                 if not sensitivity:
                     self.warning_message(f"{path} has not a correct format")
@@ -5406,7 +9285,10 @@ class qannagnps():
                 self.cell = "All cells"
             #Función para importar los datos que no son Runoff
             def dataframe_creation(path,subtotal_column, erosion = False, source = None):
-                df_raw = self.df_section_output(path,delete_second=False,data_type = data_type)
+                if sensitivity:
+                    df_raw = self.df_section_output(path,delete_second=False,data_type = data_type)
+                else:
+                    df_raw = salidas_annagnps.leer_salida(path, False)
                 units = df_raw.columns[-1][-4:]
                 subtotal_column = subtotal_column+" "+units
                 if erosion:
@@ -5442,9 +9324,9 @@ class qannagnps():
                 return df
             #Se ponen aquí los inputs dependiendo de lo que se haya escogido
             if data_type == "Gully" or data_type == "Pond" or data_type == "Sheet & Rill" or data_type == "Subtotal":
-                path =  self.direccion_sensitivity+f"\\Core_{core}"+"\\Processing_outputs"+"\\AnnAGNPS_EV_Sediment_yield_(mass).csv"
+                path =  carpeta_outputs+"\\AnnAGNPS_EV_Sediment_yield_(mass).csv"
                 if sensitivity: #cuando se hace el análisis de sensibilidad la ruta es otra
-                    path = self.direccion_sensitivity+f"\\Core_{core}"+"\\Processing_outputs"+"\\AnnAGNPS_EV_Sediment_yield_(mass).csv"
+                    path = carpeta_outputs+"\\AnnAGNPS_EV_Sediment_yield_(mass).csv"
                 column_name = "Subtotals"
                 try:
                     df = dataframe_creation(path,column_name,erosion = True, source = data_type)
@@ -5454,9 +9336,9 @@ class qannagnps():
                     self.error = True
                     return
             if data_type == "Nitrogen":
-                path = self.direccion_sensitivity+f"\\Core_{core}"+"\\Processing_outputs"+"\\AnnAGNPS_EV_Nitrogen_yield_(mass).csv"
+                path = carpeta_outputs+"\\AnnAGNPS_EV_Nitrogen_yield_(mass).csv"
                 if sensitivity: #cuando se hace el análisis de sensibilidad la ruta es otra
-                    path = self.direccion_sensitivity+f"\\Core_{core}"+"\\Processing_outputs"+"\\AnnAGNPS_EV_Nitrogen_yield_(mass).csv"
+                    path = carpeta_outputs+"\\AnnAGNPS_EV_Nitrogen_yield_(mass).csv"
                 column_name = "Subtotal N"
                 try:
                     df = dataframe_creation(path,column_name)
@@ -5466,9 +9348,9 @@ class qannagnps():
                     self.error = True
                     return
             if data_type == "Carbon":
-                path =  self.direccion_sensitivity+f"\\Core_{core}"+"\\Processing_outputs"+"\\AnnAGNPS_EV_Organic_Carbon_yield_(mass).csv"
+                path =  carpeta_outputs+"\\AnnAGNPS_EV_Organic_Carbon_yield_(mass).csv"
                 if sensitivity: #cuando se hace el análisis de sensibilidad la ruta es otra
-                    path = self.direccion_sensitivity+f"\\Core_{core}"+"\\Processing_outputs"+"\\AnnAGNPS_EV_Organic_Carbon_yield_(mass).csv"
+                    path = carpeta_outputs+"\\AnnAGNPS_EV_Organic_Carbon_yield_(mass).csv"
                 column_name = "Subtotal C"
                 try:
                     df = dataframe_creation(path,column_name)
@@ -5478,9 +9360,9 @@ class qannagnps():
                     self.error = True
                     return
             if data_type == "Phosphorus":
-                path =  self.direccion_sensitivity+f"\\Core_{core}"+"\\Processing_outputs"+"\\AnnAGNPS_EV_Phosphorus_yield_(mass).csv"
+                path =  carpeta_outputs+"\\AnnAGNPS_EV_Phosphorus_yield_(mass).csv"
                 if sensitivity: #cuando se hace el análisis de sensibilidad la ruta es otra
-                    path = self.direccion_sensitivity+f"\\Core_{core}"+"\\Processing_outputs"+"\\AnnAGNPS_EV_Phosphorus_yield_(mass).csv"
+                    path = carpeta_outputs+"\\AnnAGNPS_EV_Phosphorus_yield_(mass).csv"
                 column_name = "Subtotal P" 
                 try:
                     df = dataframe_creation(path,column_name)
@@ -5511,13 +9393,15 @@ class qannagnps():
             result['RSS'] = result['RSS_Ponderado'] / result['Drainage']
             df_graph = result[['Fecha', 'Runoff', 'RSS']]
             df_graph.set_index('Fecha', inplace=True)
-            df_graph = df_graph.resample('M').sum()
+            df_graph = df_graph.resample(FREQ_MES).sum()
             df_graph = df_graph.groupby(df_graph.index.month).sum()
         else:
             df_graph = df.groupby(df.index).sum(numeric_only=True)
-            df_graph = df_graph.resample('M').sum()
+            df_graph = df_graph.resample(FREQ_MES).sum()
             df_graph = df_graph.groupby(df_graph.index.month).sum()
-        df_graph.index = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+        #Nombre de cada mes que haya en el periodo (antes se ponían siempre los 12 y fallaba con periodos más cortos)
+        nombres_mes = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+        df_graph.index = [nombres_mes[int(m) - 1] for m in df_graph.index]
         if self.data_type == "Runoff":
             #Se crea el gráfico
             plt.rcParams["figure.figsize"] = [10, 8]
@@ -5610,10 +9494,9 @@ class qannagnps():
             plt.title(f"Total erosion yield per month in {titulo}", y=1.05, fontsize=16)
         else:
             plt.title(f"{self.data_type} yield per month in {titulo}", y=1.05, fontsize=16)
-        #Guardar gráfico
-        plt.savefig(self.output.lineEdit.text()+f"\\Month_{self.data_type}.png",transparent=False,bbox_inches = "tight",dpi=300)
-        #Abrir el gráfico 
-        os.startfile(self.output.lineEdit.text()+f"\\Month_{self.data_type}.png")
+        #Se enseña en una ventana del plugin (antes se guardaba como PNG en la carpeta de outputs y se abría
+        #con el visor de imágenes de Windows); se guarda solo si el usuario quiere, con Print Plot
+        self.mostrar_grafico_output(plt.gcf(), f"Month_{self.data_type}")
         
     def output_year(self,data_type):
         #Método para que por año de lo que se esté pidiendo (escorrentía, erosión o nutrientes)
@@ -5635,11 +9518,11 @@ class qannagnps():
             result['RSS'] = result['RSS_Ponderado'] / result['Drainage']
             df_graph = result[['Fecha', 'Runoff', 'RSS']]
             df_graph.set_index('Fecha', inplace=True)
-            df_graph = df_graph.resample('Y').sum()
+            df_graph = df_graph.resample(FREQ_ANIO).sum()
             df_graph = df_graph.groupby(df_graph.index.year).sum()
         else:
             df_graph = df.groupby(df.index).sum(numeric_only=True)
-            df_graph = df_graph.resample('Y').sum()
+            df_graph = df_graph.resample(FREQ_ANIO).sum()
             df_graph = df_graph.groupby(df_graph.index.year).sum()
         df_graph.index = [str(x) for x in df_graph.index]
         #Se crea el gráfico
@@ -5692,10 +9575,9 @@ class qannagnps():
             else:
                 titulo = "all cells"
             plt.title(f"Runoff and water inputs per year in {titulo}", y=1.05, fontsize=16)
-            #Guardar gráfico
-            plt.savefig(self.output.lineEdit.text()+"\\Year_runoff.png",transparent=False,bbox_inches = "tight",dpi=300)
-            #Abrir el gráfico 
-            os.startfile(self.output.lineEdit.text()+"\\Year_runoff.png")
+            #Se enseña en una ventana del plugin (antes se guardaba como PNG en la carpeta de outputs y se abría
+            #con el visor de imágenes de Windows); se guarda solo si el usuario quiere, con Print Plot
+            self.mostrar_grafico_output(plt.gcf(), "Year_runoff")
         else:
             plt.rcParams["figure.figsize"] = [10, 8]
             fig = plt.figure()
@@ -5736,15 +9618,14 @@ class qannagnps():
             else:
                 titulo = "all cells"
             if self.data_type == "Gully" or self.data_type == "Pond" or self.data_type == "Sheet & Rill":
-                plt.title(f"{self.data_type} erosion yield per month in {titulo}", y=1.05, fontsize=16)
+                plt.title(f"{self.data_type} erosion yield per year in {titulo}", y=1.05, fontsize=16)
             elif self.data_type == "Subtotal":
-                plt.title(f"Total erosion yield per month in {titulo}", y=1.05, fontsize=16)
+                plt.title(f"Total erosion yield per year in {titulo}", y=1.05, fontsize=16)
             else:
-                plt.title(f"{self.data_type} yield per month in {titulo}", y=1.05, fontsize=16)
-            #Guardar gráfico
-            plt.savefig(self.output.lineEdit.text()+f"\\Year_{self.data_type}.png",transparent=False,bbox_inches = "tight",dpi=300)
-            #Abrir el gráfico 
-            os.startfile(self.output.lineEdit.text()+f"\\Year_{self.data_type}.png")
+                plt.title(f"{self.data_type} yield per year in {titulo}", y=1.05, fontsize=16)
+            #Se enseña en una ventana del plugin (antes se guardaba como PNG en la carpeta de outputs y se abría
+            #con el visor de imágenes de Windows); se guarda solo si el usuario quiere, con Print Plot
+            self.mostrar_grafico_output(plt.gcf(), f"Year_{self.data_type}")
 
     def output_season(self,data_type):
         #Método para que aparezca por estación de lo que se esté pidiendo (escorrentía, erosión o nutrientes)
@@ -5833,10 +9714,9 @@ class qannagnps():
             else:
                 titulo = "all cells"
             plt.title(f"Runoff and water inputs per season in {titulo}", y=1.05, fontsize=16)
-            #Guardar gráfico
-            plt.savefig(self.output.lineEdit.text()+f"\\Season_{self.data_type}.png",transparent=False,bbox_inches = "tight",dpi=300)
-            #Abrir el gráfico 
-            os.startfile(self.output.lineEdit.text()+f"\\Season_{self.data_type}.png")
+            #Se enseña en una ventana del plugin (antes se guardaba como PNG en la carpeta de outputs y se abría
+            #con el visor de imágenes de Windows); se guarda solo si el usuario quiere, con Print Plot
+            self.mostrar_grafico_output(plt.gcf(), f"Season_{self.data_type}")
         else:
             df_graph = pd.DataFrame({'Fecha': df_graph.index, 'Yield': df_graph.values})
             numeric_columns = df_graph.select_dtypes(include='number')
@@ -5882,15 +9762,14 @@ class qannagnps():
             else:
                 titulo = "all cells"
             if self.data_type == "Gully" or self.data_type == "Pond" or self.data_type == "Sheet & Rill":
-                plt.title(f"{self.data_type} erosion yield per month in {titulo}", y=1.05, fontsize=16)
+                plt.title(f"{self.data_type} erosion yield per season in {titulo}", y=1.05, fontsize=16)
             elif self.data_type == "Subtotal":
-                plt.title(f"Total erosion yield per month in {titulo}", y=1.05, fontsize=16)
+                plt.title(f"Total erosion yield per season in {titulo}", y=1.05, fontsize=16)
             else:
-                plt.title(f"{self.data_type} yield per month in {titulo}", y=1.05, fontsize=16)
-            #Guardar gráfico
-            plt.savefig(self.output.lineEdit.text()+f"\\Season_{self.data_type}.png",transparent=False,bbox_inches = "tight",dpi=300)
-            #Abrir el gráfico 
-            os.startfile(self.output.lineEdit.text()+f"\\Season_{self.data_type}.png")
+                plt.title(f"{self.data_type} yield per season in {titulo}", y=1.05, fontsize=16)
+            #Se enseña en una ventana del plugin (antes se guardaba como PNG en la carpeta de outputs y se abría
+            #con el visor de imágenes de Windows); se guarda solo si el usuario quiere, con Print Plot
+            self.mostrar_grafico_output(plt.gcf(), f"Season_{self.data_type}")
         
     def output_top(self,data_type):
         #Método para que aparezca el top 10 días de lo que se esté pidiendo (escorrentía, erosión o nutrientes)
@@ -5925,14 +9804,13 @@ class qannagnps():
             table_data = {'Date': top_runoff_dates, 'Runoff (mm)': round(top_runoff,2)}
             table_df = pd.DataFrame(table_data)
             #Se crea el grafico
-            plt.rcParams["figure.figsize"] = [10, 8]
+            plt.rcParams["figure.figsize"] = [9, 5.5]
             fig, ax = plt.subplots()
             # Ajustar el formato de las fechas en el DataFrame
             table_df['Date'] = table_df['Date'].dt.strftime('%Y-%m-%d')
-            table = ax.table(cellText=table_df.values, colLabels=table_df.columns, loc='center', cellLoc='center', colColours=['#f5f5f5'] * len(table_df.columns))
+            table = ax.table(cellText=table_df.values, colLabels=table_df.columns, cellLoc='center', bbox=[0.04, 0.02, 0.92, 0.86], colColours=['#f5f5f5'] * len(table_df.columns))
             table.auto_set_font_size(False)
             table.set_fontsize(12)
-            table.scale(1, 1.5)
             # Ocultar ejes x e y
             ax.axis('off')
             #Título del gráfico
@@ -5940,11 +9818,10 @@ class qannagnps():
                 titulo = f"Cell {self.cell}"
             else:
                 titulo = "all cells"
-            plt.suptitle(f"Top 10 days with the highest runoff in {titulo} ", y=0.75, fontsize=16)
-            #Guardar gráfico
-            plt.savefig(self.output.lineEdit.text()+"\\Top_runoff.png",transparent=False,bbox_inches = "tight",dpi=300)
-            #Abrir el gráfico 
-            os.startfile(self.output.lineEdit.text()+"\\Top_runoff.png")
+            plt.suptitle(f"Top 10 days with the highest runoff in {titulo} ", y=0.97, fontsize=16)
+            #Se enseña en una ventana del plugin (antes se guardaba como PNG en la carpeta de outputs y se abría
+            #con el visor de imágenes de Windows); se guarda solo si el usuario quiere, con Print Plot
+            self.mostrar_grafico_output(plt.gcf(), "Top_runoff")
         else:
             if len(df_graph[df_graph>0])>10:
                 n_top_values = 10
@@ -5960,20 +9837,19 @@ class qannagnps():
                 table_data = {'Date': top_runoff_dates, f"{self.data_type} yield (kg)": round(top_runoff,2)}
             table_df = pd.DataFrame(table_data)
             #Se crea el grafico
-            plt.rcParams["figure.figsize"] = [10, 8]
+            plt.rcParams["figure.figsize"] = [9, 5.5]
             fig, ax = plt.subplots()
             # Ajustar el formato de las fechas en el DataFrame
             table_df['Date'] = table_df['Date'].dt.strftime('%Y-%m-%d')
             #Se sustituye la columna entera: con pandas 3, meter texto con iloc[:,1] en una columna float64 da TypeError
             table_df[table_df.columns[1]] = table_df.iloc[:,1].apply(lambda x: f'{x:,.2f}')
             try:
-                table = ax.table(cellText=table_df.values, colLabels=table_df.columns, loc='center', cellLoc='center', colColours=['#f5f5f5'] * len(table_df.columns))
+                table = ax.table(cellText=table_df.values, colLabels=table_df.columns, cellLoc='center', bbox=[0.04, 0.02, 0.92, 0.86], colColours=['#f5f5f5'] * len(table_df.columns))
             except:
-                iface.messageBar().pushMessage("No day with value higher than 0",level=Qgis.MessageLevel.Warning)
+                self.warning_message("No day with value higher than 0")
                 return
             table.auto_set_font_size(False)
             table.set_fontsize(12)
-            table.scale(1, 1.5)
             # Ocultar ejes x e y
             ax.axis('off')
             #Título del gráfico
@@ -5982,15 +9858,14 @@ class qannagnps():
             else:
                 titulo = "all cells"
             if self.data_type == "Gully" or self.data_type == "Pond" or self.data_type == "Sheet & Rill":
-                plt.suptitle(f"Top 10 days with the highest {self.data_type} erosion yield in {titulo} ", y=0.75, fontsize=16)
+                plt.suptitle(f"Top 10 days with the highest {self.data_type} erosion yield in {titulo} ", y=0.97, fontsize=16)
             elif self.data_type == "Subtotal":
-                plt.suptitle(f"Top 10 days with the highest total erosion yield in {titulo} ", y=0.75, fontsize=16)
+                plt.suptitle(f"Top 10 days with the highest total erosion yield in {titulo} ", y=0.97, fontsize=16)
             else:
-                plt.suptitle(f"Top 10 days with the highest {self.data_type} yield in {titulo} ", y=0.75, fontsize=16)
-            #Guardar gráfico
-            plt.savefig(self.output.lineEdit.text()+f"\\Top_{self.data_type}.png",transparent=False,bbox_inches = "tight",dpi=300)
-            #Abrir el gráfico 
-            os.startfile(self.output.lineEdit.text()+f"\\Top_{self.data_type}.png")
+                plt.suptitle(f"Top 10 days with the highest {self.data_type} yield in {titulo} ", y=0.97, fontsize=16)
+            #Se enseña en una ventana del plugin (antes se guardaba como PNG en la carpeta de outputs y se abría
+            #con el visor de imágenes de Windows); se guarda solo si el usuario quiere, con Print Plot
+            self.mostrar_grafico_output(plt.gcf(), f"Top_{self.data_type}")
         
     def output_evolution(self,data_type):
         #Método para que aparezca la evolución de lo que se esté pidiendo (escorrentía, erosión o nutrientes)
@@ -6027,8 +9902,9 @@ class qannagnps():
             ax1 = ax0.twinx()
             ax2 = ax0.twinx()
             #Se crean los dibujos
-            ax0.bar(df_graph.index, df_graph['Runoff'], width =6 ,color='tab:blue', alpha=1, label='Runoff')
-            ax1.bar(df_graph.index, df_graph['RSS'], width =6 ,color='tab:red', alpha=0.8, label='Rainfall + Snowfall + Snowmelt + Irrigation')
+            #Barras diarias: con años de simulación, líneas verticales (miles de rectángulos tardaban más de 10 s)
+            salidas_annagnps.barras_diarias(ax0, df_graph.index, df_graph['Runoff'], 'tab:blue', 'Runoff')
+            salidas_annagnps.barras_diarias(ax1, df_graph.index, df_graph['RSS'], 'tab:red', 'Rainfall + Snowfall + Snowmelt + Irrigation', alfa=0.8)
             ax2.plot(np.array(df_graph.index), np.array(acumulado_runoff) ,color="green", linestyle='--', label='Accumulated runoff')
             #Labels de los ejes
             ax0.set_xlabel("Date",size = 15,family="arial",weight = "bold",color = "black")
@@ -6061,9 +9937,8 @@ class qannagnps():
                          xytext=(-50, 10), textcoords='offset points',
                          fontsize=11, color='black', weight='bold')
             #Formato eje x
-            ax0.xaxis.set_major_locator(mdates.YearLocator(base=1, month=1, day=1))
-            ax0.xaxis.set_major_formatter(mdates.DateFormatter('%Y'))
-            ax0.xaxis.set_minor_locator(mdates.MonthLocator())
+            #Un año de cada 1, 2 o 5 según los años del periodo (con 20 años se pisaban las etiquetas)
+            salidas_annagnps.eje_x_anios(ax0, df_graph.index)
             #Leyenda
             legend = fig.legend(bbox_to_anchor=(0.19,0.57,0.3,0.3),framealpha=0.7)
             legend.legendPatch.set_edgecolor("black")
@@ -6078,10 +9953,9 @@ class qannagnps():
             else:
                 titulo = "all cells"
             plt.title(f"Evolution of runoff and water inputs in {titulo}", y=1.05, fontsize=16)
-            #Guardar gráfico
-            plt.savefig(self.output.lineEdit.text()+"\\Runoff_evolution.png",transparent=False,bbox_inches = "tight",dpi=300)
-            #Abrir el gráfico 
-            os.startfile(self.output.lineEdit.text()+"\\Runoff_evolution.png")
+            #Se enseña en una ventana del plugin (antes se guardaba como PNG en la carpeta de outputs y se abría
+            #con el visor de imágenes de Windows); se guarda solo si el usuario quiere, con Print Plot
+            self.mostrar_grafico_output(plt.gcf(), "Runoff_evolution")
         else:
             #Se crean los ejes
             plt.rcParams["figure.figsize"] = [10, 8]
@@ -6089,7 +9963,7 @@ class qannagnps():
             ax0 = plt.subplot()
             ax2 = ax0.twinx()
             #Se crean los dibujos
-            ax0.bar(df_graph.index, df_graph, width =6 ,color='tab:blue', alpha=1, label=f'{self.data_type} yield ')
+            salidas_annagnps.barras_diarias(ax0, df_graph.index, df_graph, 'tab:blue', f'{self.data_type} yield ')
             ax2.plot(np.array(df_graph.index), np.array(acumulado_runoff) ,color="green", linestyle='--', label='Accumulated runoff')
              #Labels de los ejes
             ax0.set_xlabel("Date",size = 15,family="arial",weight = "bold",color = "black")
@@ -6123,9 +9997,8 @@ class qannagnps():
                              xytext=(-50, 10), textcoords='offset points',
                              fontsize=11, color='black', weight='bold')
             #Formato eje x
-            ax0.xaxis.set_major_locator(mdates.YearLocator(base=1, month=1, day=1))
-            ax0.xaxis.set_major_formatter(mdates.DateFormatter('%Y'))
-            ax0.xaxis.set_minor_locator(mdates.MonthLocator())
+            #Un año de cada 1, 2 o 5 según los años del periodo (con 20 años se pisaban las etiquetas)
+            salidas_annagnps.eje_x_anios(ax0, df_graph.index)
             #Leyenda
             legend = fig.legend(bbox_to_anchor=(0.03,0.57,0.3,0.3),framealpha=0.7)
             legend.legendPatch.set_edgecolor("black")
@@ -6142,10 +10015,9 @@ class qannagnps():
                 plt.title(f"Evolution of total yield erosion in {titulo}", y=1.05, fontsize=16)
             else:
                 plt.title(f"Evolution of {self.data_type} yield in {titulo}", y=1.05, fontsize=16)
-            #Guardar gráfico
-            plt.savefig(self.output.lineEdit.text()+f"\\Evolution_{self.data_type}.png",transparent=False,bbox_inches = "tight",dpi=300)
-            #Abrir el gráfico 
-            os.startfile(self.output.lineEdit.text()+f"\\Evolution_{self.data_type}.png")
+            #Se enseña en una ventana del plugin (antes se guardaba como PNG en la carpeta de outputs y se abría
+            #con el visor de imágenes de Windows); se guarda solo si el usuario quiere, con Print Plot
+            self.mostrar_grafico_output(plt.gcf(), f"Evolution_{self.data_type}")
                 
     def output_exist(self):
         #Método para que se diga si existe el output o no
@@ -6155,22 +10027,25 @@ class qannagnps():
                 #Se cambia el icono
                 path_icon = os.path.join(self.plugin_directory, "images/yes_file.svg")
                 self.output.file_ex.setIcon(QIcon(path_icon))
-                #Se cambia el next step
-                if self.filter_clicked:
-                    self.output.label_9.setText("NEXT STEP: select cells and period of time you want to study. Then select the outputs you want to show.")
-                else:
-                    self.output.label_9.setText("NEXT STEP: click on 'Add cells and dates' button.")
                 self.file_exist = True
+                self.botones_graficos_output(True)
+                #Celdas y fechas del fichero, sin tener que pulsar el botón del filtro
+                self.rellenar_filtros_output()
+                self.output.label_9.setText("Choose the cell and the period (by default, all cells and all the dates "
+                                            "of the outputs), then click on the graph or table you want to see.")
                 
             else:
                 #Se cambia el icono
                 path_icon = os.path.join(self.plugin_directory, "images/no_file.svg")
                 self.output.file_ex.setIcon(QIcon(path_icon))
                 if self.output.lineEdit.text()!="":
-                    self.output.label_9.setText(f"NEXT STEP: the folder you have selected does not contain the {file} file.It is necessary to make a execution where the {column} column of the {input_file} file is set to T.")
+                    self.output.label_9.setText(f"The folder you have selected does not contain the {file} file. "
+                                                f"Run AnnAGNPS with the {column} column of the {input_file} file set to T, "
+                                                "or choose the Processing_outputs folder of the project.")
                 else:
-                    self.output.label_9.setText(f"NEXT STEP: select the folder in which {file} is located.")
+                    self.output.label_9.setText(f"Select the folder in which {file} is located (Processing_outputs of the project).")
                 self.file_exist = False
+                self.botones_graficos_output(False)
         #Se ponen las condiciones
         if self.data_type == "Runoff":
             function_output_exist("AnnAGNPS_SIM_Insitu_Soil_Moisture_Daily_Cell_Data.csv","Insitu_Soil_Moisture_Daily","OUTPUT OPTIONS DATA - SIM")
@@ -6191,7 +10066,7 @@ class qannagnps():
             first_column = "Gregorian"
         else:
             first_column = "Month"
-        file = open(fichero)
+        file = open(fichero, encoding="ISO-8859-1")
         csvreader = csv.reader(file)
         rows = []
         for row in csvreader:
@@ -6225,36 +10100,70 @@ class qannagnps():
                 path = self.output.lineEdit.text()+"\\AnnAGNPS_EV_Organic_Carbon_yield_(mass).csv"
             if self.data_type=="Phosphorus":
                 path = self.output.lineEdit.text()+"\\AnnAGNPS_EV_Phosphorus_yield_(mass).csv"
-            #Se importan los datos
-            df_raw = self.df_section_output(path,delete_second=True).iloc[2:,]
+            #Si el fichero aún no se ha leído, no se lee aquí (congelaba la ventana segundos): la página del resultado
+            #lo lee en segundo plano y después vuelve a rellenar los filtros (refrescar_detalle_salida)
+            if not salidas_annagnps.en_cache(path) and hasattr(self, "paginas_salidas"):
+                self.filtros_salida_pendientes = True
+                return None
+            #Se importan los datos (ya en memoria)
+            df_raw = salidas_annagnps.leer_salida(path, self.data_type == "Runoff")
+            cells, inicio, fin = salidas_annagnps.celdas_y_fechas(df_raw, self.data_type == "Runoff")
             #Se ponen las celdas en el combobox
             #Primero se borran los elementos que puede haber en el combobox y luego se pone
             self.output.run_cell.clear()
-            if self.data_type=="Runoff":
-                cells = [str(x) for x in np.unique(df_raw.ID)]
-            else:
-                cells = [str(x) for x in np.unique(df_raw["Cell ID"])]
-            #Esto es para quitar estos elementos que a veces están en erosión y en nutrientes
-            for i in ["Bed & Bank","Landscape","Watershed"]:
-                try:
-                    cells.remove(i)
-                except:
-                    pass
             cells.insert(0,"All cells")
             self.output.run_cell.addItems(cells)
             #Se ponen las fechas
-            self.output.lineEdit_4.setText(f"{df_raw.Day.iloc[0]}/{df_raw.Month.iloc[0]}/{df_raw.Year.iloc[0]}")
-            self.output.lineEdit_5.setText(f"{df_raw.Day.iloc[-1]}/{df_raw.Month.iloc[-1]}/{df_raw.Year.iloc[-1]}")
-            #Se cambia el next step
+            self.output.lineEdit_4.setText(inicio)
+            self.output.lineEdit_5.setText(fin)
             self.filter_clicked = 1
-            self.output.label_9.setText("NEXT STEP: select cells and period of time you want to study. Then select the outputs you want to show.")
-        except:
-            pass
+            self.filtros_salida_pendientes = False
+            return path
+        except Exception:
+            return None
+
+    def botones_graficos_output(self, activos):
+        """Enables the graph/table buttons of Data Visualization only when the selected folder has the outputs they
+        need (before, they could be clicked and nothing happened)"""
+        botones = [self.output.pushButton, self.output.pushButton_15, self.output.pushButton_16, self.output.pushButton_17,
+                   self.output.pushButton_18, self.output.spatial_run, self.output.general_run, self.output.filter_run]
+        for boton in botones:
+            boton.setEnabled(activos)
+            if not boton.property("tooltip_original_guardado"):
+                boton.setProperty("tooltip_original", boton.toolTip())
+                boton.setProperty("tooltip_original_guardado", True)
+            boton.setToolTip(boton.property("tooltip_original") if activos else
+                             "First choose a folder with the AnnAGNPS outputs of this type (see Next step)")
+
+    def rellenar_filtros_output(self, forzar=False):
+        """Fills the cells and dates of Data Visualization with those of the outputs file, as soon as a folder with
+        it is chosen (before, the user had to click on the filter button). If the user has changed the dates and only
+        the output type changes, their cell and dates are kept. forzar (filter button): back to all cells and the whole
+        simulation"""
+        celda = self.output.run_cell.currentText()
+        fechas = (self.output.lineEdit_4.text(), self.output.lineEdit_5.text())
+        fechas_cambiadas = fechas != getattr(self, "fechas_filtro_auto", ("", "")) and all(fechas)
+        fichero = self.identify_cells_dates()
+        if not fichero:
+            return
+        self.fechas_filtro_auto = (self.output.lineEdit_4.text(), self.output.lineEdit_5.text())
+        #Calendarios de la página del resultado: solo fechas del periodo de los resultados
+        if hasattr(self, "fechas_salida"):
+            self.limites_calendario_salida()
+        if forzar:
+            return
+        if self.output.run_cell.findText(celda) >= 0:
+            self.output.run_cell.setCurrentText(celda)
+        if fechas_cambiadas:
+            self.output.lineEdit_4.setText(fechas[0])
+            self.output.lineEdit_5.setText(fechas[1])
 
         
     def dem_output_file(self,output_type):
         #Método para seleccionar la carpeta de 
-        fname = QFileDialog.getExistingDirectory(self.output, "Select folder", "C/")
+        #Se abre en la carpeta de salidas del proyecto de ese modelo
+        fname = QFileDialog.getExistingDirectory(self.output, "Select folder",
+            self.carpeta_inicio("Processing_outputs" if output_type == "AnnAGNPS" else "Preprocessing_outputs"))
         try:#este try es porque si cierras el diálogo de la carpeta para buscar archivos da error
             if output_type == "AnnAGNPS":
                 if fname[0]!="":
@@ -6267,10 +10176,7 @@ class qannagnps():
                 
     def change_color_outputs(self,button):
         #Método para cambiar el color de los labels que indican qué outpus se quiere mostrar
-        button.setStyleSheet("background-color: #99ff99")
-        for i in self.output_selection:
-            if i!=button:
-                i.setStyleSheet("background-color: #87CEEB;")
+        self.marcar_output_elegido(button)
         #Se le dice al plugin cuál es la elección de output
         self.data_type = self.output_selection[button]
         #Se ejecuta el método para que se vea si existe el archivo
@@ -6286,16 +10192,16 @@ class qannagnps():
                 return self.dic_folder[line].text()+"/"+line.text() 
         if self.border == False:
             for i in self.lines_dialog:
-                    if i.text()!="" and path.exists(file_input(i)) and i.text()!="-- Provided by TopAGNPS --":
-                        i.setStyleSheet("QLineEdit {border: 3px solid #00FF00; }\n QLineEdit { background-color: rgb(196, 240, 119) ; }")
-                    elif i.text()!="" and not path.exists(file_input(i)) and i.text()!="-- Provided by TopAGNPS --":
-                        i.setStyleSheet("QLineEdit {border: 3px solid red;}\n QLineEdit { background-color: rgb(196, 240, 119) ; }")
+                    if i.text()!="" and path.exists(file_input(i)) and i.text()!=TEXTO_TOPAGNPS:
+                        i.setStyleSheet("QLineEdit {border: 2px solid #5fae5a; }\n QLineEdit { background-color: #dcf1d4; }")
+                    elif i.text()!="" and not path.exists(file_input(i)) and i.text()!=TEXTO_TOPAGNPS:
+                        i.setStyleSheet("QLineEdit {border: 2px solid #d9534f;}\n QLineEdit { background-color: #dcf1d4; }")
         if self.border == True:
             for i in self.lines_dialog:
-                if i.text()!="" and i.text()!="-- Provided by TopAGNPS --":
-                    i.setStyleSheet("QLineEdit { background-color: rgb(196, 240, 119) ; }")
-                elif i.text()!="-- Provided by TopAGNPS --":
-                    i.setStyleSheet("QLineEdit { background-color: rgb(250, 159, 160) ; }")
+                if i.text()!="" and i.text()!=TEXTO_TOPAGNPS:
+                    i.setStyleSheet("QLineEdit { background-color: #dcf1d4; }")
+                elif i.text()!=TEXTO_TOPAGNPS:
+                    i.setStyleSheet("QLineEdit { background-color: #f9dede; }")
         if self.border == True: self.border =False #esto es para que sepa que en el plugin no están puestos los bordes
         else : self.border =True
         
@@ -6310,20 +10216,19 @@ class qannagnps():
             label.setPixmap(scaled_pixmap)
         #Upna
         put_image("images/upna.png",self.dlg.upna_label,100)
-        put_image("images/upna.png",self.output.upna_label,100)
+        #En la ventana de resultados van al pie del menú lateral: más pequeños
+        put_image("images/upna.png",self.output.upna_label,84)
         self.dlg.upna_label.mousePressEvent  = self.url_upna
         self.output.upna_label.mousePressEvent  = self.url_upna
         #Usda
         put_image("images/usda.png",self.dlg.usda_label,100)
-        put_image("images/usda.png",self.output.usda_label,100)
+        put_image("images/usda.png",self.output.usda_label,72)
         self.dlg.usda_label.mousePressEvent  = self.url_usda
         self.output.usda_label.mousePressEvent  = self.url_usda
         #Nombre - centrado y grande en la cabecera del About (sin el icono cuadrado al lado, que
         #junto al wordmark ancho-y-corto de logo.png -1459x358px, ratio ~4.08:1- quedaba desequilibrado)
         put_image("images/logo.png",self.dlg.label_7,340)
-        #AnnAGNPS input
-        input_icon = os.path.join(self.plugin_directory, "images/annagnps_input.svg")
-        self.dlg.pb_ann.setIcon(QIcon(input_icon))
+        #AnnAGNPS input: pb_ann ("All AnnAGNPS input files (advanced)" de la pestaña Processing) ya lleva texto, sin icono
         #Modify control files
         input_icon = os.path.join(self.plugin_directory, "images/annagnps_input.svg")
         self.dlg.pbControl.setIcon(QIcon(input_icon))
@@ -6337,6 +10242,7 @@ class qannagnps():
         #Getting Started popup (About tab) - kept as a popup instead of inline text so the About
         #tab stays compact
         self.dlg.button_getting_started.clicked.connect(self.show_getting_started)
+        self.crear_botones_ejemplo()
         #Runoff output
         runoff = [self.output.pushButton,self.output.pushButton_15,self.output.pushButton_16,self.output.pushButton_17,self.output.pushButton_18]
         icon = os.path.join(self.plugin_directory, "images/bar_graph.svg")
@@ -6354,20 +10260,20 @@ class qannagnps():
         self.dlg_identifiability.add.setIcon(QIcon(os.path.join(self.plugin_directory, "images/add.svg")))
         self.dlg_identifiability.delete_row.setIcon(QIcon(os.path.join(self.plugin_directory, "images/remove.svg")))
         #Sensitivity analysis
-        self.dlg.sensitivity.setIcon(QIcon(os.path.join(self.plugin_directory, "images/balance.svg")))
-        self.dlg.results_sensitivity.setIcon(QIcon(os.path.join(self.plugin_directory, "images/bar_graph.svg")))
+        self.dlg.sensitivity.setIcon(QIcon(os.path.join(self.plugin_directory, "images/analysis_sensitivity.svg")))
+        self.dlg.results_sensitivity.setIcon(QIcon(os.path.join(self.plugin_directory, "images/results_sensitivity.svg")))
         #One-at-a-time analysis
-        self.dlg.oat.setIcon(QIcon(os.path.join(self.plugin_directory, "images/balance.svg")))
-        self.dlg.results_oat.setIcon(QIcon(os.path.join(self.plugin_directory, "images/bar_graph.svg")))
+        self.dlg.oat.setIcon(QIcon(os.path.join(self.plugin_directory, "images/analysis_oat.svg")))
+        self.dlg.results_oat.setIcon(QIcon(os.path.join(self.plugin_directory, "images/results_oat.svg")))
         self.oat_dialog.add.setIcon(QIcon(os.path.join(self.plugin_directory, "images/add.svg")))
         self.oat_dialog.delete_row.setIcon(QIcon(os.path.join(self.plugin_directory, "images/remove.svg")))
         #Identifiability analysis
-        self.dlg.identifiability.setIcon(QIcon(os.path.join(self.plugin_directory, "images/balance.svg")))
+        self.dlg.identifiability.setIcon(QIcon(os.path.join(self.plugin_directory, "images/analysis_identifiability.svg")))
         #Calibration
-        self.dlg.calibration.setIcon(QIcon(os.path.join(self.plugin_directory, "images/balance.svg")))
-        self.dlg.calibration_results.setIcon(QIcon(os.path.join(self.plugin_directory, "images/bar_graph.svg")))
+        self.dlg.calibration.setIcon(QIcon(os.path.join(self.plugin_directory, "images/analysis_calibration.svg")))
+        self.dlg.calibration_results.setIcon(QIcon(os.path.join(self.plugin_directory, "images/results_calibration.svg")))
         #Scenario analysis
-        self.dlg.scenario.setIcon(QIcon(os.path.join(self.plugin_directory, "images/general.svg")))
+        self.dlg.scenario.setIcon(QIcon(os.path.join(self.plugin_directory, "images/analysis_scenario.svg")))
         #Information of control files
         self.ctopagnps.info.setIcon(QIcon(os.path.join(self.plugin_directory, "images/documentation.svg")))
         self.cpeg.info.setIcon(QIcon(os.path.join(self.plugin_directory, "images/documentation.svg")))
@@ -6424,8 +10330,8 @@ class qannagnps():
         #Método para poner si se va a usar el output de topagnps para cell, EG, reach y riparian buffer data
         dic = {self.inputs.checkBox:self.inputs.l_3,self.inputs.checkBox_2:self.inputs.l_5,self.inputs.checkBox_3:self.inputs.l_10,self.inputs.checkBox_4:self.inputs.l_41,self.inputs.checkBox_5:self.inputs.l_13}
         if check.isChecked():
-            dic[check].setText("-- Provided by TopAGNPS --")
-        elif str(dic[check].text())=="-- Provided by TopAGNPS --":
+            dic[check].setText(TEXTO_TOPAGNPS)
+        elif str(dic[check].text())==TEXTO_TOPAGNPS:
             dic[check].setText("")
             
     def change_sensitivity_color(self,linea):
@@ -6436,9 +10342,12 @@ class qannagnps():
         
     def overwrite_file(self):
         #Metod to create file with the name of existing file. If we are using the input table tool then close the dialog. 
+        if not getattr(self,"overwriting_input",False) and not hasattr(self,"file_to_overwrite"):
+            self.overwrite.close()
+            return
         if not self.overwriting_input: #we are overwriting in CSV file creation mode
             #Se crea el nuevo archivo y se abre
-            with open(self.file_to_overwrite, mode="w", newline="") as archivo:
+            with open(self.file_to_overwrite, mode="w", newline="", encoding="ISO-8859-1") as archivo:
                 writer = csv.writer(archivo)
                 writer.writerow(self.dic_boton_columnas[self.boton_to_overwrite])
             os.startfile(self.file_to_overwrite)
@@ -6472,7 +10381,7 @@ class qannagnps():
         #Método para que se abra el archivo que contiene los datos de las secciones de AnnAGNPS
         if self.dic_botones[boton].text()!="":
             try:
-                if self.dic_botones[boton].text()=="-- Provided by TopAGNPS --":
+                if self.dic_botones[boton].text()==TEXTO_TOPAGNPS:
                     #El archivo que escribe TopAGNPS (Preprocessing_outputs), el mismo que usa la ejecución
                     file_path = self.file_input(self.dic_botones[boton])
                     if os.path.exists(file_path):
@@ -6486,7 +10395,7 @@ class qannagnps():
                 else:
                     os.startfile(self.dic_folder[self.dic_botones[boton]].text()+"/"+self.dic_botones[boton].text())
             except:
-                if self.dic_botones[boton].text()!="-- Provided by TopAGNPS --":
+                if self.dic_botones[boton].text()!=TEXTO_TOPAGNPS:
                     if os.path.isabs(self.dic_botones[boton].text()):
                         self.existing.label.setText(f"{str(self.dic_botones[boton].text())} does not exist")
                     else:
@@ -6504,7 +10413,7 @@ class qannagnps():
                     self.overwrite.show()
                 else:
                     #Se crea el nuevo archivo y se abre
-                    with open(file_path, mode="w", newline="") as archivo:
+                    with open(file_path, mode="w", newline="", encoding="ISO-8859-1") as archivo:
                         writer = csv.writer(archivo)
                         writer.writerow(self.dic_boton_columnas[boton])
                     os.startfile(file_path)
@@ -6516,16 +10425,16 @@ class qannagnps():
     def change_colors(self,linea):
         #Método para cambiar el color de las lineas de los inputs de AnnAGNPS según haya o no texto escrito
         if linea.text()!="":
-            linea.setStyleSheet("QLineEdit { background-color: rgb(196, 240, 119) ; }")
+            linea.setStyleSheet("QLineEdit { background-color: #dcf1d4; }")
         else:
-            linea.setStyleSheet("QLineEdit { background-color: rgb(250, 159, 160) ; }")
+            linea.setStyleSheet("QLineEdit { background-color: #f9dede; }")
 
     def setDirectory(self):
         #Método para que cuando se seleccione el DEM ya se tenga en todo el código la dirección y el epsg. También se ponen la dirección de las carpetas en el diálogo de los outputs y se asigna el nombre del dem en Topagnps.csv. 
         selectedLayer = self.capa_seleccionada(self.dlg.comboBox)
         if selectedLayer is not None:
             try:
-                self.epsg = QgsProject.instance().crs().authid()
+                self.epsg = self.crs_preprocesamiento()
                 #Se crean las variables con los datos de la capa
                 self.fichero_mdt =  selectedLayer.dataProvider().dataSourceUri()
                 try:
@@ -6581,6 +10490,12 @@ class qannagnps():
                 self.dlg.check_peg.setChecked(control_file is not None)
                 if control_file is None:
                     control_file = self.leer_control_file_preprocesamiento(PEG_DESACTIVADO)
+            if control == "AGBUF.csv":
+                self.sincronizar_check_agbuf()
+                if control_file is None:
+                    control_file = self.leer_control_file_preprocesamiento(AGBUF_DESACTIVADO)
+            if control_file is None and control in CONTROL_FILES_OPCIONALES:
+                control_file = self.leer_control_file_preprocesamiento(nombre_sin_usar(control))
             if control_file is None:
                 self.marcar_campos_por_defecto(control)
                 continue
@@ -6690,8 +10605,9 @@ class qannagnps():
         valores_pendientes_preprocesamiento). Called when executing, not while typing, so the control files
         only change when the user actually runs the preprocessing. Fields that weren't edited aren't written,
         so a value set in the advanced control file dialogs isn't wiped by an empty field. TOPAGNPS.csv is
-        created if it doesn't exist yet; AGBUF.csv isn't (its existence is what makes TopAGNPS run AgBuf, and
-        it's created when the buffer/vegetation rasters are selected). PEG.csv exists only while "Simulate
+        created if it doesn't exist yet. AGBUF.csv exists only while "Simulate riparian buffers" is checked (its
+        existence is what makes TopAGNPS run AgBuf), with the buffer and vegetation rasters chosen in the tab;
+        unchecking it sets the file aside as AGBUF_disabled.csv, like PEG.csv. PEG.csv exists only while "Simulate
         ephemeral gullies" is checked: unchecking it sets the file aside as PEG_disabled.csv (so the advanced
         options aren't lost) and checking it again brings it back. Everything is checked before writing
         anything; returns False (after warning the user) if something is wrong, so the execution can be stopped."""
@@ -6700,13 +10616,24 @@ class qannagnps():
         except ValueError as e:
             self.warning_message(f"Error in Preprocessing input data\n{e}",tipo="error")
             return False
-        #Vegetación sin AGBUF.csv: no se ejecutaría AgBuf y lo escrito no serviría de nada
-        if "AGBUF.csv" in valores and self.leer_control_file_preprocesamiento("AGBUF.csv") is None:
-            if any(texto != "" for texto in valores["AGBUF.csv"].values()):
-                self.warning_message("Error in Vegetation\nTo use the forest, grass and threshold values, select "
-                    "the buffer and vegetation rasters too (AgBuf needs both).",tipo="error")
+        #Riparian buffers: AGBUF.csv refleja lo que enseña la pestaña. Con "Simulate riparian buffers" marcado se escriben
+        #los dos rasters elegidos (hacen falta los dos); sin marcar, AGBUF.csv se aparta y AgBuf no se ejecuta
+        simular_agbuf = self.dlg.check_agbuf.isChecked()
+        capa_buffer = self.capa_seleccionada(self.dlg.comboBox_2)
+        capa_vegetacion = self.capa_seleccionada(self.dlg.comboBox_3)
+        if simular_agbuf:
+            faltan = [n for n, c in (("buffer", capa_buffer), ("vegetation", capa_vegetacion)) if c is None]
+            if faltan:
+                self.warning_message("Error in Riparian buffers (vegetation)\n\n'Simulate riparian buffers' is checked, "
+                    f"but the {' and '.join(faltan)} raster{'s are' if len(faltan) > 1 else ' is'} not selected: AgBuf "
+                    "needs both.\n\nSelect them, or uncheck 'Simulate riparian buffers' if there are no riparian "
+                    "buffers.",tipo="error")
                 return False
-            del valores["AGBUF.csv"]
+            self.instantiate_buffer()
+            self.instantiate_vegetation()
+            valores.setdefault("AGBUF.csv",{}).update({"BUFFER": self.nombre_buf, "VEGETATION": self.nombre_veg})
+        else:
+            valores.pop("AGBUF.csv",None)
         #Cárcavas efímeras
         simular_peg = self.dlg.check_peg.isChecked()
         fichero_puntos = None
@@ -6728,10 +10655,24 @@ class qannagnps():
             os.replace(ruta_peg_desactivado, ruta_peg)
         if not simular_peg and os.path.exists(ruta_peg):
             os.replace(ruta_peg, ruta_peg_desactivado)
+        #AGBUF.csv: se recupera el apartado (con sus opciones) al marcar, o se aparta al desmarcar
+        ruta_agbuf, ruta_agbuf_desactivado = carpeta+"\\AGBUF.csv", carpeta+"\\"+AGBUF_DESACTIVADO
+        if simular_agbuf and not os.path.exists(ruta_agbuf):
+            if os.path.exists(ruta_agbuf_desactivado):
+                os.replace(ruta_agbuf_desactivado, ruta_agbuf)
+            else:
+                recuperar_control_file(carpeta, "AGBUF.csv")
+        if not simular_agbuf:
+            if os.path.exists(ruta_agbuf):
+                os.replace(ruta_agbuf, ruta_agbuf_desactivado)
+            elif os.path.exists(carpeta+"\\"+nombre_sin_usar("AGBUF.csv")):
+                os.replace(carpeta+"\\"+nombre_sin_usar("AGBUF.csv"), ruta_agbuf_desactivado)
         if fichero_puntos and os.path.normcase(os.path.abspath(fichero_puntos)) != os.path.normcase(os.path.abspath(carpeta+"\\"+os.path.basename(fichero_puntos))):
             shutil.copyfile(fichero_puntos, carpeta+"\\"+os.path.basename(fichero_puntos))
         nuevos = {"TOPAGNPS.csv":lambda: self.nuevo_control_file_topagnps(getattr(self,"name_mdt","")),
-                  "PEG.csv":lambda: pd.DataFrame({columna:[""] for columna in COLUMNAS_PEG})}
+                  "PEG.csv":lambda: pd.DataFrame({columna:[""] for columna in COLUMNAS_PEG}),
+                  "AGBUF.csv":lambda: pd.DataFrame({columna:[""] for columna in
+                                                    ["BUFFER","VEGETATION","C_THRESHOLD","R_THRESHOLD","UNITS","ASC_PATH","CSV_PATH"]})}
         for control, columnas in valores.items():
             control_file = self.leer_control_file_preprocesamiento(control)
             if control_file is None:
@@ -6753,6 +10694,54 @@ class qannagnps():
             linea.setModified(False)
         self.show_existing_control_files()
         return True
+
+    def sincronizar_check_agbuf(self):
+        """'Simulate riparian buffers' checked when AgBuf would run: AGBUF.csv exists in Preprocessing_inputs with
+        both rasters. One without them (or set aside) leaves it unchecked"""
+        carpeta = os.path.join(getattr(self, "direccion", ""), "Preprocessing_inputs")
+        existe = hasattr(self, "direccion") and os.path.isfile(os.path.join(carpeta, "AGBUF.csv"))
+        simular = bool(existe and not control_file_sin_datos(carpeta, "AGBUF.csv"))
+        self.dlg.check_agbuf.setChecked(simular)
+        if simular:
+            self.mostrar_rasters_agbuf(carpeta)
+
+    def mostrar_rasters_agbuf(self, carpeta):
+        """Chooses in the Preprocessing tab the buffer and vegetation rasters that AGBUF.csv uses (loading them from
+        Preprocessing_inputs, unticked in the layer panel, if they aren't in QGIS), so the tab never hides rasters that
+        AgBuf will use (e.g. an AGBUF.csv left by a previous use of the folder)"""
+        valores = valores_control_file(os.path.join(carpeta, "AGBUF.csv")) or {}
+        for combo, clave in ((self.dlg.comboBox_2, "BUFFER"), (self.dlg.comboBox_3, "VEGETATION")):
+            nombre = valores.get(clave, "")
+            if not nombre or self.capa_seleccionada(combo) is not None:
+                continue
+            ruta = nombre if os.path.isabs(nombre) else os.path.join(carpeta, nombre)
+            if not os.path.isfile(ruta):
+                continue
+            capa = next((c for c in QgsProject.instance().mapLayers().values() if self.misma_fuente(c.source(), ruta)), None)
+            if capa is None:
+                opciones = QgsRasterLayer.LayerOptions()
+                dem = self.capa_seleccionada(self.dlg.comboBox)
+                opciones.skipCrsValidation = dem is not None and dem.crs().isValid()
+                capa = QgsRasterLayer(ruta, os.path.splitext(os.path.basename(nombre))[0], "gdal", opciones)
+                if not capa.isValid():
+                    continue
+                if not capa.crs().isValid() and dem is not None:
+                    capa.setCrs(dem.crs())
+                self.anadir_capa_ordenada(capa, "buffer" if clave == "BUFFER" else "vegetation", visible=False)
+            self.actualizar_combos_capas()
+            self.seleccionar_capa_combo(combo, capa.id())
+
+    def cambio_simular_buffers(self, checked):
+        #Los rasters y valores de AgBuf solo se pueden escribir si se van a simular los riparian buffers
+        for widget in [self.dlg.comboBox_2, self.dlg.pb_buffer, self.dlg.comboBox_3, self.dlg.pb_vegetation,
+                       self.dlg.line_forest, self.dlg.line_grass, self.dlg.line_c_threshold, self.dlg.line_r_threshold]:
+            widget.setEnabled(checked)
+
+    def raster_vegetacion_elegido(self, *_):
+        #El usuario ha elegido un raster de buffer o de vegetación: quiere simular los riparian buffers
+        #(y si los ha quitado los dos, no)
+        hay_raster = self.capa_seleccionada(self.dlg.comboBox_2) is not None or self.capa_seleccionada(self.dlg.comboBox_3) is not None
+        self.dlg.check_agbuf.setChecked(hay_raster)
 
     def cambio_simular_carcavas(self, checked):
         #Los datos de PEG solo se pueden escribir si se van a simular las cárcavas efímeras
@@ -6785,9 +10774,18 @@ class qannagnps():
         else:
             self.userCrsDisplayPrecision = 3
         self.canvasCrsDisplayPrecision = None
-        self.iface.mapCanvas().destinationCrsChanged.connect(self.setSourceCrs)
+        lienzo = self.iface.mapCanvas()
+        #Una sola conexión (antes se añadía una más cada vez que se pedía el outlet)
+        if not getattr(self, "crs_lienzo_conectado", False):
+            lienzo.destinationCrsChanged.connect(self.setSourceCrs)
+            self.crs_lienzo_conectado = True
         self.setSourceCrs()
-        self.mapTool = Coordinate(self.iface.mapCanvas())
+        #Herramienta que tenía el usuario (mano, identificar...), para devolvérsela al clicar el outlet
+        anterior = lienzo.mapTool()
+        if anterior is not None and anterior is not getattr(self, "mapTool", None):
+            self.herramienta_antes_outlet = anterior
+        self.esperando_outlet = True
+        self.mapTool = Coordinate(lienzo)
         self.mapTool.mouseMoved.connect(self.mouseMoved)
         self.mapTool.mouseClicked.connect(self.mouseClicked)
         self.startCapturing()
@@ -6824,6 +10822,38 @@ class qannagnps():
             except:
                 pass
                 
+    PROPIEDAD_SIN_ETIQUETAS = "qannagnps/sin_etiquetas"
+
+    def etiquetar_capa_columna(self, combo_capa, combo_columna):
+        """Labels the soil (or management) layer with the column chosen for it, so the soil type (or management) of
+        each polygon is seen on the map. Only when the column is chosen by the user or loaded from a saved project
+        (not when the column list is just filled); labels set by the user with another field are kept"""
+        capa = self.capa_seleccionada(combo_capa)
+        columna = combo_columna.currentText()
+        if not isinstance(capa, QgsVectorLayer) or columna not in capa.fields().names():
+            return
+        if capa.labelsEnabled() and capa.customProperty("qannagnps/etiqueta") is None:
+            return
+        #Capas con demasiados polígonos para etiquetarlas (parcelas de la PAC): se dejan sin etiquetas
+        if str(capa.customProperty(self.PROPIEDAD_SIN_ETIQUETAS, False)).lower() in ("true", "1"):
+            return
+        ajustes = QgsPalLayerSettings()
+        ajustes.enabled = True
+        ajustes.fieldName = columna
+        formato = QgsTextFormat()
+        formato.setSize(9)
+        formato.setColor(QColor("#1f2d3d"))
+        contorno = QgsTextBufferSettings()
+        contorno.setEnabled(True)
+        contorno.setSize(0.8)
+        contorno.setColor(QColor("white"))
+        formato.setBuffer(contorno)
+        ajustes.setFormat(formato)
+        capa.setLabeling(QgsVectorLayerSimpleLabeling(ajustes))
+        capa.setLabelsEnabled(True)
+        capa.setCustomProperty("qannagnps/etiqueta", columna)
+        capa.triggerRepaint()
+
     def cambios_manejo(self):
         #Función para que aparezca el nombre de las columnas al seleccionar la capa de usos
         self.dlg.cbColumnMan.clear()
@@ -6845,7 +10875,7 @@ class qannagnps():
                 if path.exists(self.direccion+"\\Preprocessing_inputs"+"/AGBUF.csv"):
                     self.fichero_buf =  selectedLayer.dataProvider().dataSourceUri()
                     buffer_directory, self.name_buffer  = os.path.split(self.fichero_buf)
-                    control = pd.read_csv(self.direccion+"\\Preprocessing_inputs"+"/AGBUF.csv",encoding = "ISO-8859-1",delimiter=",")
+                    control = pd.read_csv(self.direccion+"\\Preprocessing_inputs"+"/AGBUF.csv",encoding = "ISO-8859-1",delimiter=",",dtype=str)  #como texto (sin -99.00000)
                     nombre_buffer_control = control.columns[[x.lower() for x in control.columns].index("buffer")]#esto es para poner cómo se llama el buffer en el control file
                     asignar_celda(control, nombre_buffer_control, self.name_buffer)
                     control = quitar_forest_grass_vacios(control)
@@ -6864,7 +10894,7 @@ class qannagnps():
                 if path.exists(self.direccion+"\\Preprocessing_inputs"+"/AGBUF.csv"):
                     self.fichero_veg =  selectedLayer.dataProvider().dataSourceUri()
                     vegetation_directory, self.name_vegetation  = os.path.split(self.fichero_veg)
-                    control = pd.read_csv(self.direccion+"\\Preprocessing_inputs"+"/AGBUF.csv",encoding = "ISO-8859-1",delimiter=",")
+                    control = pd.read_csv(self.direccion+"\\Preprocessing_inputs"+"/AGBUF.csv",encoding = "ISO-8859-1",delimiter=",",dtype=str)  #como texto (sin -99.00000)
                     nombre_veg_control = control.columns[[x.lower() for x in control.columns].index("vegetation")]#esto es para poner cómo se llama el vegetation en el control file
                     asignar_celda(control, nombre_veg_control, self.name_vegetation)
                     control = quitar_forest_grass_vacios(control)
@@ -6880,6 +10910,20 @@ class qannagnps():
         if not layer_id:
             return None
         return QgsProject.instance().mapLayer(layer_id)
+
+    def tipo_capa_por_combo(self, capa):
+        """Type of orden_capas of a layer without it saved (from an older project, or added by the user): the one of
+        the Preprocessing drop-down where it is chosen, or None"""
+        for combo, tipo in ((self.dlg.comboBox, "dem"), (self.dlg.cbSoil, "soil"), (self.dlg.cbMan, "management"),
+                            (self.dlg.comboBox_2, "buffer"), (self.dlg.comboBox_3, "vegetation")):
+            if combo.currentData() == capa.id():
+                return tipo
+        return None
+
+    def anadir_capa_ordenada(self, capa, tipo, visible=True):
+        """Adds the layer to QGIS in its place of the layer panel by its type (orden_capas): e.g. the vegetation of
+        the buffers over the management map, and the DEM under everything. Returns the layer tree node"""
+        return orden_capas.anadir_capa(capa, tipo, visible, self.tipo_capa_por_combo)
 
     def seleccionar_capa_combo(self, combo, layer_id):
         #Elige en el desplegable la capa con ese id. Si no está, se queda vacío.
@@ -6915,6 +10959,26 @@ class qannagnps():
 
     def unload(self):
         """Removes the plugin menu item and icon from QGIS GUI."""
+        #Un cambio de Processing de hace menos de un momento (temporizador_guardar_ficheros) se guarda ya en el proyecto
+        try:
+            if self.temporizador_guardar_ficheros.isActive():
+                self.temporizador_guardar_ficheros.stop()
+                self.guardar_ficheros_procesamiento()
+        except Exception:
+            pass
+        #Si se esperaba el outlet, se devuelve la herramienta de mapa; y se suelta la señal del lienzo (al recargar el
+        #complemento seguía llamando al objeto viejo)
+        self.esperando_outlet = False
+        try:
+            self.restaurar_herramienta_mapa()
+        except Exception:
+            pass
+        if getattr(self, "crs_lienzo_conectado", False):
+            try:
+                self.iface.mapCanvas().destinationCrsChanged.disconnect(self.setSourceCrs)
+            except (TypeError, RuntimeError):
+                pass
+            self.crs_lienzo_conectado = False
         layer_tree_root = QgsProject.instance().layerTreeRoot()
         for signal in (layer_tree_root.addedChildren, layer_tree_root.removedChildren, layer_tree_root.nameChanged):
             try:
@@ -6950,7 +11014,1979 @@ class qannagnps():
         self.dlg.activateWindow()
         self.ejecucion_condicion=0
         
+    #PESTAÑA PROCESSING: TARJETAS (Watershed, Soils, Land management, Climate, Simulation)
+    #Cada fila de fichero de una tarjeta es una vista del campo self.inputs.l_* del diálogo "AnnAGNPS Inputs", que sigue
+    #siendo la fuente de verdad (guardar/cargar proyecto, sensibilidad, calibración, escenarios). Qué fichero va en qué
+    #tarjeta está en el registro de procesamiento_inputs.py (ENTRADAS_PROCESAMIENTO)
+    TARJETAS_PROCESAMIENTO = ("watershed","soils","management","climate","simulation")
+    #Iconos de estado (images/) y gravedad de cada nivel
+    ICONOS_ESTADO_PROCESAMIENTO = {"ok":"check_ok.svg","info":"info_small.svg","warning":"warning_small.svg","error":"message_error.svg"}
+    GRAVEDAD_ESTADO = {None:0,"ok":1,"info":2,"warning":3,"error":4}
+    #Cómo llamar en los avisos a los IDs que define cada fichero (los que usa otro fichero, DEPENDENCIAS_PROCESAMIENTO)
+    NOMBRES_IDS_PROCESAMIENTO = {"Crop Data":"crops","Non-Crop Data":"non-crops","Management Operation Data":"operations",
+        "Runoff Curve Number Data":"curve numbers","Contour Data":"contours","Strip Crop Data":"strip crops",
+        "Fertilizer Application Data":"fertilizer applications","Irrigation Application Data":"irrigation applications",
+        "Pesticide Application Data":"pesticide applications","Fertilizer Reference Data":"fertilizers",
+        "Pesticide Reference Data":"pesticides","Tile Drain Data":"tile drains",
+        "Soil Initial Conditions Data":"initial soil conditions"}
+
+    def configurar_tarjetas_procesamiento(self):
+        """Builds the file rows of the cards of the Processing tab from the registry and wires them to the line edits
+        of the AnnAGNPS Inputs dialog (both ways), the simulation fields and the buttons of the tab."""
+        dlg = self.dlg
+        self.filas_procesamiento = {}
+        self.campos_proc_editados = set()
+        self.campos_proc_automaticos = set() #fechas de simulación puestas desde el clima (cargar_campos_procesamiento)
+        self.cargando_campos_proc = False
+        self.temporizador_tarjetas = QTimer()
+        self.temporizador_tarjetas.setSingleShot(True)
+        self.temporizador_tarjetas.setInterval(250)
+        self.temporizador_tarjetas.timeout.connect(self.actualizar_tarjetas_procesamiento)
+        for tarjeta in self.TARJETAS_PROCESAMIENTO:
+            #Primero los obligatorios, luego el resto en el orden del registro
+            entradas = sorted((e for e in ENTRADAS_PROCESAMIENTO if e.tarjeta == tarjeta),
+                              key=lambda e: (not e.obligatorio, ENTRADAS_PROCESAMIENTO.index(e)))
+            for e in entradas:
+                fila = self.crear_fila_procesamiento(e)
+                getattr(dlg, f"vl_filas_{tarjeta}").addWidget(fila["widget"])
+                self.filas_procesamiento[e.seccion] = fila
+        #Cualquier cambio de fichero o de carpeta de sección vuelve a calcular los estados
+        for linea in [getattr(self.inputs, e.linea) for e in ENTRADAS_PROCESAMIENTO] + [getattr(self.inputs, c) for c in CARPETAS_SECCION.values()]:
+            linea.textChanged.connect(lambda _: self.programar_actualizacion_tarjetas())
+        #Al cambiar de proyecto lo escrito en Simulation era del otro proyecto: se vuelve a leer de sus ficheros
+        for linea in [dlg.project, dlg.name_of_project]:
+            linea.textChanged.connect(lambda _: (self.campos_proc_editados.clear(), self.programar_actualizacion_tarjetas()))
+            #Proyecto nuevo: casillas de la ventana Outputs marcadas (al abrir uno guardado, restaurar_campos_procesamiento
+            #pone después las suyas)
+            linea.textChanged.connect(lambda _: self.poner_salidas_visor())
+        dlg.tabWidget.currentChanged.connect(lambda _: self.actualizar_tarjetas_procesamiento() if dlg.tabWidget.currentWidget() is dlg.tab_3 else None)
+
+        #Watershed: usar los ficheros de TopAGNPS
+        dlg.cb_proc_topagnps.clicked.connect(self.usar_topagnps_procesamiento)
+        for e in ENTRADAS_PROCESAMIENTO:
+            if e.topagnps:
+                getattr(self.inputs, e.topagnps).stateChanged.connect(lambda _: self.sincronizar_casilla_topagnps())
+        self.sincronizar_casilla_topagnps()
+
+        #Simulation: campos que se escriben en sus ficheros al ejecutar
+        for nombre in (dlg.date_sim_start, dlg.date_sim_end):
+            nombre.setMinimumDate(QDate(1900,1,1))
+            nombre.setSpecialValueText("Not set")
+            nombre.setDate(nombre.minimumDate())
+            #Sin fecha puesta ("Not set" es el 1/1/1900), el calendario se abría en 1900: se abre en el mes actual
+            calendario = nombre.calendarWidget()
+            if calendario is not None:
+                calendario.installEventFilter(self.filtro_calendario_simulacion())
+        dlg.date_sim_start.dateChanged.connect(lambda _: self.campo_proc_editado("date_sim_start"))
+        dlg.date_sim_end.dateChanged.connect(lambda _: self.campo_proc_editado("date_sim_end"))
+        dlg.combo_output_units.currentIndexChanged.connect(lambda _: self.campo_proc_editado("combo_output_units"))
+        dlg.line_watershed_name.textEdited.connect(lambda _: self.campo_proc_editado("line_watershed_name"))
+        dlg.line_watershed_name.setPlaceholderText("Not set")
+        self.aplicar_placeholder_gris([dlg.line_watershed_name] + [fila["linea"] for fila in self.filas_procesamiento.values()])
+
+        #Clima: importar los datos de una estación meteorológica (CSV con sus propios nombres de columna)
+        self.boton_importar_clima = QtWidgets.QPushButton(" Import from weather station data...")
+        self.boton_importar_clima.setIcon(QIcon(os.path.join(self.plugin_directory, "images", "weather.svg")))
+        self.boton_importar_clima.setToolTip("Create the daily climate file of AnnAGNPS from the CSV of a weather station "
+                                             "(any column names, \",\" or \";\", decimal comma or point)")
+        #Clima: descargarlo de un servicio mundial (ERA5 por Open-Meteo o NASA POWER) para un punto (descarga_clima.py)
+        self.boton_descargar_clima = QtWidgets.QPushButton(" Download from the internet...")
+        self.boton_descargar_clima.setIcon(QIcon(os.path.join(self.plugin_directory, "images", "download_climate.svg")))
+        self.boton_descargar_clima.setObjectName("pb_download_climate")
+        self.boton_descargar_clima.setToolTip("No weather station? Download the daily climate of a point (ERA5 reanalysis "
+                                              "or NASA POWER, anywhere in the world, free) and create the climate files")
+        fila_boton = QHBoxLayout()
+        fila_boton.addWidget(self.boton_importar_clima)
+        fila_boton.addWidget(self.boton_descargar_clima)
+        fila_boton.addStretch(1)
+        dlg.vl_filas_climate.addLayout(fila_boton)
+        self.boton_importar_clima.clicked.connect(self.importar_clima_estacion)
+        self.boton_descargar_clima.clicked.connect(self.abrir_descarga_clima)
+        self.apply_flat_icon_style([self.boton_importar_clima, self.boton_descargar_clima])
+        self.boton_importar_clima.setIconSize(QSize(16,16))
+        self.boton_descargar_clima.setIconSize(QSize(16,16))
+
+        #Manejo: ver los calendarios como una línea temporal
+        self.boton_calendario = QtWidgets.QPushButton(" View the schedules as a timeline...")
+        self.boton_calendario.setIcon(QIcon(os.path.join(self.plugin_directory, "images", "calendar.svg")
+                                            if os.path.exists(os.path.join(self.plugin_directory, "images", "calendar.svg"))
+                                            else os.path.join(self.plugin_directory, "images", "table.svg")))
+        self.boton_calendario.setToolTip("Draw each management schedule over the years of the rotation: when each crop "
+                                         "is in the field and the date of every operation, fertilization, irrigation...")
+        #Manejo: editor de rotaciones (cultivo de cada año con desplegables o arrastrando, cultivos con su calendario
+        #precargado y editable, esquema en vivo). En su propia fila: con el otro botón no cabía en la tarjeta estrecha
+        self.boton_rotaciones = QtWidgets.QPushButton(" Crop rotation editor...")
+        self.boton_rotaciones.setIcon(QIcon(os.path.join(self.plugin_directory, "images", "management.svg")))
+        self.boton_rotaciones.setToolTip("Make the management schedules the easy way: put a crop in each year (drag it or "
+                                         "choose it), each crop with its typical calendar that you can edit, and choose "
+                                         "the fields of the management map that follow each rotation")
+        fila_boton = QHBoxLayout()
+        fila_boton.addWidget(self.boton_rotaciones)
+        fila_boton.addStretch(1)
+        dlg.vl_filas_management.addLayout(fila_boton)
+        fila_boton = QHBoxLayout()
+        fila_boton.addWidget(self.boton_calendario)
+        fila_boton.addStretch(1)
+        dlg.vl_filas_management.addLayout(fila_boton)
+        self.boton_calendario.clicked.connect(self.ver_calendario_manejo)
+        self.boton_rotaciones.clicked.connect(self.abrir_editor_rotaciones)
+        self.apply_flat_icon_style([self.boton_calendario, self.boton_rotaciones])
+        self.boton_calendario.setIconSize(QSize(16,16))
+        self.boton_rotaciones.setIconSize(QSize(16,16))
+
+        #Empezar desde el ejemplo de AnnAGNPS: rellena los ficheros que faltan con los de la cuenca de ejemplo
+        self.boton_ejemplo = QtWidgets.QPushButton(" Start from example...")
+        self.boton_ejemplo.setIcon(QIcon(os.path.join(self.plugin_directory, "images", "documentation.svg")))
+        self.boton_ejemplo.setIconSize(QSize(16,16))
+        self.boton_ejemplo.setToolTip("Fill the files that are not set yet with the ones of the AnnAGNPS example watershed "
+                                      "(Ohio, USA): soils, management, crops, climate, simulation... Then change them with "
+                                      "the table button so they fit your watershed.")
+        dlg.hl_proc_otros.insertWidget(0, self.boton_ejemplo)
+        #"All AnnAGNPS input files (advanced)" en su propia fila debajo: los tres botones en una fila no cabían en
+        #una ventana estrecha (la tarjeta baja a 430 px) y Qt encogía este, cortando su texto
+        dlg.hl_proc_otros.removeWidget(dlg.pb_ann)
+        fila_avanzado = QHBoxLayout()
+        fila_avanzado.setSpacing(4)
+        fila_avanzado.addWidget(dlg.pb_ann)
+        fila_avanzado.addStretch(1)
+        padre = dlg.hl_proc_otros.parent()
+        padre.insertLayout(padre.indexOf(dlg.hl_proc_otros) + 1, fila_avanzado)
+        for boton in (self.boton_ejemplo, dlg.pb_ann, dlg.pb_import_master):
+            boton.setMinimumWidth(boton.sizeHint().width())
+        self.apply_flat_icon_style([self.boton_ejemplo])
+        self.boton_ejemplo.clicked.connect(self.empezar_desde_ejemplo)
+
+        #Resultados que necesita la ventana Outputs (escorrentía, sedimento, N, P y C orgánico por suceso): marcados por
+        #defecto, para que no se olvide activarlos en las Output Options (sin ellas AnnAGNPS solo escribe AnnAGNPS_AA.csv)
+        try:
+            self.crear_casillas_salidas_visor()
+        except Exception as e:
+            QgsMessageLog.logMessage(f"The check boxes of the Outputs window results could not be created: {e}", "QAnnAGNPS", Qgis.Warning)
+
+        #Botones
+        dlg.pb_proc_outputs.clicked.connect(self.abrir_opciones_salida)
+        dlg.pb_import_master.clicked.connect(self.add_master)
+        dlg.pb_check_inputs.clicked.connect(self.mostrar_comprobacion_inputs)
+        #Aviso de que el Execute también ejecuta TopAGNPS
+        dlg.lbl_nota_topagnps.setVisible(dlg.cbTop.isChecked())
+        dlg.cbTop.toggled.connect(dlg.lbl_nota_topagnps.setVisible)
+        dlg.cbTop.toggled.connect(lambda _: self.programar_actualizacion_tarjetas())
+        for etiqueta in [dlg.label_proc_ayuda, dlg.lbl_nota_topagnps] + [getattr(dlg, f"lbl_resumen_{t}") for t in self.TARJETAS_PROCESAMIENTO]:
+            etiqueta.setStyleSheet("color: #55606b;")
+        #Leyenda de los iconos de estado (antes solo se sabía qué significaban pasando el ratón por encima)
+        icono = lambda nivel: (f'<img src="{os.path.join(self.plugin_directory, "images", self.ICONOS_ESTADO_PROCESAMIENTO[nivel])}" '
+                               'width="12" height="12" style="vertical-align:middle;">')
+        dlg.label_proc_ayuda.setTextFormat(Qt.TextFormat.RichText)
+        dlg.label_proc_ayuda.setText(
+            "Required files are marked with <span style='color:#c0392b;'>*</span>. The files are only checked and "
+            "written when you press Execute.<br>"
+            f"{icono('error')} missing or wrong &nbsp; {icono('warning')} to check &nbsp; "
+            f"{icono('info')} created when you press Execute &nbsp; {icono('ok')} ready<br>"
+            "Hover over an icon to see why.")
+        self.actualizar_tarjetas_procesamiento()
+
+    def crear_fila_procesamiento(self, e):
+        #Fila de un fichero en su tarjeta: [estado] etiqueta (* si es obligatorio) ... [campo][buscar][tabla]
+        linea_input = getattr(self.inputs, e.linea)
+        widget = QWidget()
+        widget.setObjectName(f"fila_{e.linea}")
+        layout = QHBoxLayout(widget)
+        layout.setContentsMargins(0,0,0,0)
+        layout.setSpacing(4)
+        estado = QLabel()
+        estado.setFixedSize(16,16)
+        etiqueta = QLabel()
+        texto = html.escape(e.etiqueta) + (' <span style="color:#c0392b;">*</span>' if e.obligatorio else "")
+        etiqueta.setText(f"<b>{texto}</b>")
+        ayuda = (f"{e.seccion} of AnnAGNPS (default file name: {e.fichero})."
+                 + (" Required." if e.obligatorio else "")
+                 + (" Tick 'Use the files created by TopAGNPS' to use the one created in Preprocessing." if e.topagnps else ""))
+        etiqueta.setToolTip(ayuda)
+        linea = QLineEdit(linea_input.text())
+        linea.setFixedWidth(150)
+        linea.setPlaceholderText("Not set")
+        linea.setToolTip(ayuda)
+        #Sincronización: lo que escribe el usuario en la tarjeta va al diálogo de inputs, y cualquier cambio en el
+        #diálogo de inputs (buscar, master, cargar proyecto...) se ve en la tarjeta. textEdited solo salta al escribir
+        #el usuario, así que no hay bucle
+        linea.textEdited.connect(linea_input.setText)
+        linea_input.textChanged.connect(lambda t, l=linea: l.setText(t) if l.text() != t else None)
+        buscar = QtWidgets.QPushButton()
+        buscar.setIcon(QIcon(os.path.join(self.plugin_directory,"images","folder.svg")))
+        buscar.setToolTip("Choose the file on your computer")
+        tabla = QtWidgets.QPushButton()
+        tabla.setIcon(QIcon(os.path.join(self.plugin_directory,"images","table.svg")))
+        tabla.setToolTip("Edit the file as a table (or create it if it is not set)")
+        for boton in (buscar, tabla):
+            boton.setFixedWidth(28)
+            boton.setIconSize(QSize(16,16))
+            boton.setProperty("browseButton",True)
+        buscar.clicked.connect(lambda _, l=linea_input: self.search_document(l))
+        tabla.clicked.connect(lambda _, b=getattr(self.inputs, e.tabla): self.table_inputs(b))
+        layout.addWidget(estado)
+        layout.addWidget(etiqueta)
+        layout.addStretch(1)
+        #Ficheros que puede crear TopAGNPS: casilla propia en su fila, para usar el de TopAGNPS en unos y un fichero
+        #propio en otros (antes solo había la casilla de la tarjeta, que los cambiaba todos a la vez). Es la misma que
+        #la casilla "Provided by TopAGNPS" del diálogo de inputs: se sincronizan en los dos sentidos
+        casilla_top = None
+        if e.topagnps:
+            casilla_inputs = getattr(self.inputs, e.topagnps)
+            casilla_top = QCheckBox("TopAGNPS")
+            casilla_top.setChecked(casilla_inputs.isChecked())
+            casilla_top.setToolTip(f"Use the {e.etiqueta.lower()} file created by TopAGNPS in the Preprocessing tab "
+                                   "(Preprocessing_outputs folder). Untick it to choose your own file.")
+            casilla_top.clicked.connect(casilla_inputs.setChecked)
+            casilla_inputs.toggled.connect(lambda marcado, c=casilla_top: c.setChecked(marcado) if c.isChecked() != marcado else None)
+            layout.addWidget(casilla_top)
+        layout.addWidget(linea)
+        layout.addWidget(buscar)
+        layout.addWidget(tabla)
+        return {"widget":widget,"estado":estado,"linea":linea,"entrada":e,"botones":(buscar,tabla),"casilla_top":casilla_top}
+
+    def abrir_editor_rotaciones(self):
+        """Crop rotation editor (editor_rotaciones.py): rotations built year by year from a crop library, saved in the
+        project, written as management files joined to the ones set in Processing"""
+        self.comprobar_proyecto_elegido()
+        ventana = getattr(self, "ventana_rotaciones", None)
+        if ventana is not None and ventana.isVisible():
+            ventana.raise_()
+            ventana.activateWindow()
+            return
+        lineas = {"manfield": self.inputs.l_34, "mansched": self.inputs.l_36, "non_crop": self.inputs.l_37,
+                  "run_curve": self.inputs.l_42, "crop": self.inputs.l_26, "crop_growth": self.inputs.l_27,
+                  "manoper": self.inputs.l_35, "fert_app": self.inputs.l_29, "fert_ref": self.inputs.l_30}
+        rutas_base = {}
+        for clave, linea in lineas.items():
+            if linea.text().strip():
+                try:
+                    rutas_base[clave] = self.file_input(linea)
+                except Exception:
+                    pass
+        #Field_ID del mapa de manejo elegido en Preprocessing
+        campos, aviso = [], ""
+        capa = self.capa_seleccionada(self.dlg.cbMan)
+        columna = self.dlg.cbColumnMan.currentText().strip()
+        if capa is None or not columna or capa.fields().indexFromName(columna) < 0:
+            aviso = ("No management map (with its Field_ID column) is chosen in Preprocessing, so the rotations can't be "
+                     "given to fields yet. You can make them now and choose the fields later.")
+        else:
+            valores = capa.uniqueValues(capa.fields().indexFromName(columna))
+            campos = sorted({str(v).strip() for v in valores if v is not None and str(v).strip() not in ("", "NULL")},
+                            key=lambda v: (len(v), v))
+        carpeta = os.path.join(self.direccion, "Processing_inputs", "general")
+
+        def terminado(rutas, texto):
+            for clave, ruta in rutas.items():
+                self.poner_fichero_procesamiento(lineas[clave], ruta)
+            self.actualizar_tarjetas_procesamiento()
+            self.warning_message(texto + "\n\nThe files are set in the Land management section of Processing. "
+                                 "\"View the schedules as a timeline\" draws them with every event.", tipo="success")
+
+        self.ventana_rotaciones = editor_rotaciones.crear_ventana(
+            self.inputs, self.modern_panel_stylesheet([]),
+            os.path.join(self.direccion, "Processing_inputs", editor_rotaciones.FICHERO_ESTADO), campos, rutas_base,
+            carpeta, terminado, aviso)
+        self.ventana_rotaciones.show()
+
+    def ver_calendario_manejo(self):
+        """Window with the management schedules drawn as a timeline (calendario_manejo.py)"""
+        ruta = lambda seccion: self.ruta_input_procesamiento(ENTRADA_POR_SECCION[seccion])
+        existe = lambda r: r if r and os.path.isfile(r) else None
+        calendario = existe(ruta("Management Schedule Data"))
+        if not calendario:
+            raise AvisoUsuario("Set the management schedule file first (Land management card): the timeline is drawn from it.")
+        campos, celdas = existe(ruta("Management Field Data")), existe(ruta("Cell Data"))
+        #Con muchos calendarios se eligen antes los que se dibujan (todos juntos no se podían leer y tardaban minutos)
+        resumen = calendario_manejo.resumen_calendarios(calendario, campos, celdas)
+        elegidos = None
+        if len(resumen) > calendario_manejo.MAX_CALENDARIOS:
+            elegidos = self.elegir_calendarios(resumen)
+            if not elegidos:
+                return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            figura, avisos = calendario_manejo.figura_calendario(calendario, existe(ruta("Management Operation Data")),
+                                                                 campos, celdas, elegidos=elegidos)
+        except ValueError as error:
+            raise AvisoUsuario(str(error))
+        finally:
+            QApplication.restoreOverrideCursor()
+        if elegidos is not None:
+            figura.suptitle(f"Management schedules ({len(elegidos)} of {len(resumen)})", fontsize=12, color="#2c3e50")
+        #A su tamaño, con barras de desplazamiento (encajada en la ventana, con muchos años o calendarios no se leía)
+        self.mostrar_grafico_output(figura, "Management_schedules", carpeta=os.path.dirname(calendario), desplazable=True)
+        if avisos:
+            self.warning_message("\n".join(avisos), tipo="warning")
+
+    def elegir_calendarios(self, resumen):
+        """Dialog to choose the management schedules of the timeline when there are many. resumen: list of
+        (schedule, events, fields, cells) of calendario_manejo.resumen_calendarios. The ones used by more cells come
+        first and checked. Returns the chosen names, or None if cancelled"""
+        maximo = calendario_manejo.MAX_CALENDARIOS
+        orden = sorted(resumen, key=lambda r: (-(r[3] or 0), -len(r[2]), r[0]))
+        dialogo = QtWidgets.QDialog(self.dlg)
+        dialogo.setWindowTitle("Management schedules to draw")
+        dialogo.setStyleSheet(self.modern_panel_stylesheet([]))
+        dialogo.resize(520, 560)
+        disposicion = QVBoxLayout(dialogo)
+        explicacion = QLabel(f"The file has {len(resumen)} management schedules. Choose the ones to draw (up to about "
+                             f"{maximo} can be read at once); the ones used by more cells are first.")
+        explicacion.setWordWrap(True)
+        disposicion.addWidget(explicacion)
+        buscar = QLineEdit()
+        buscar.setPlaceholderText("Filter by schedule or field ID")
+        buscar.setClearButtonEnabled(True)
+        disposicion.addWidget(buscar)
+        lista = QtWidgets.QListWidget()
+        for i, (nombre, eventos, campos, celdas) in enumerate(orden):
+            detalle = [f"{eventos} events"]
+            if campos:
+                detalle.append(f"{len(campos)} field{'s' if len(campos) != 1 else ''}")
+            if celdas is not None:
+                detalle.append(f"{celdas} cells")
+            elemento = QtWidgets.QListWidgetItem(f"{nombre}   ·   " + " · ".join(detalle))
+            elemento.setData(Qt.ItemDataRole.UserRole, nombre)
+            elemento.setData(Qt.ItemDataRole.UserRole + 1, " ".join([nombre] + campos).lower())
+            elemento.setFlags(elemento.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            elemento.setCheckState(Qt.CheckState.Checked if i < maximo else Qt.CheckState.Unchecked)
+            lista.addItem(elemento)
+        disposicion.addWidget(lista, 1)
+        cuenta = QLabel()
+        fila = QHBoxLayout()
+        ninguno = QtWidgets.QPushButton("Clear")
+        primeros = QtWidgets.QPushButton(f"First {maximo}")
+        fila.addWidget(cuenta, 1)
+        fila.addWidget(primeros)
+        fila.addWidget(ninguno)
+        disposicion.addLayout(fila)
+        botones = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Ok | QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        botones.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).setText("Draw")
+        disposicion.addWidget(botones)
+        self.apply_flat_icon_style([ninguno, primeros, botones.button(QtWidgets.QDialogButtonBox.StandardButton.Cancel)])
+        def marcados():
+            return [lista.item(i).data(Qt.ItemDataRole.UserRole) for i in range(lista.count()) if lista.item(i).checkState() == Qt.CheckState.Checked]
+        def actualizar(*_):
+            n = len(marcados())
+            cuenta.setText(f"{n} chosen" + (" (many: the graph will be tall)" if n > 2 * maximo else ""))
+            botones.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).setEnabled(n > 0)
+        def filtrar(texto):
+            texto = texto.strip().lower()
+            for i in range(lista.count()):
+                lista.item(i).setHidden(bool(texto) and texto not in lista.item(i).data(Qt.ItemDataRole.UserRole + 1))
+        def poner(n):
+            for i in range(lista.count()):
+                lista.item(i).setCheckState(Qt.CheckState.Checked if i < n else Qt.CheckState.Unchecked)
+        lista.itemChanged.connect(actualizar)
+        buscar.textChanged.connect(filtrar)
+        ninguno.clicked.connect(lambda: poner(0))
+        primeros.clicked.connect(lambda: poner(maximo))
+        botones.accepted.connect(dialogo.accept)
+        botones.rejected.connect(dialogo.reject)
+        actualizar()
+        if dialogo.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return None
+        return marcados()
+
+    def importar_clima_estacion(self):
+        """Converts the CSV of a weather station into the daily climate file of AnnAGNPS (importar_clima.py) and sets it
+        in the Climate card"""
+        carpeta = ""
+        if getattr(self, "direccion", "") and os.path.isdir(os.path.join(self.direccion, "Processing_inputs")):
+            carpeta = os.path.join(self.direccion, "Processing_inputs", "climate")
+            os.makedirs(carpeta, exist_ok=True)
+        inicio = carpeta or self.carpeta_inicio()
+        creado = importar_clima.crear_dialogo(self.dlg, self.modern_panel_stylesheet([]), inicio,
+                                              os.path.join(inicio, "climate_daily.csv"))
+        if not creado:
+            return
+        linea = self.inputs.l_49
+        creado = os.path.normpath(creado)
+        carpeta_seccion = self.dic_folder[linea].text() if linea in self.dic_folder else ""
+        if carpeta_seccion and os.path.normcase(os.path.dirname(creado)) == os.path.normcase(os.path.normpath(carpeta_seccion)):
+            linea.setText(os.path.basename(creado))
+        else:
+            linea.setText(creado)
+        self.actualizar_tarjetas_procesamiento()
+
+    def abrir_descarga_clima(self):
+        """Window to download the daily climate of a point (descarga_clima.crear_ventana). The files go to
+        Processing_inputs/climate and are set in the Climate section"""
+        self.comprobar_proyecto_elegido()
+        if not os.path.isdir(self.direccion):
+            raise AvisoUsuario("Create or load the project first (About tab): the climate files are saved in its "
+                               "Processing_inputs folder.")
+        ventana = getattr(self, "ventana_descarga_clima", None)
+        if ventana is not None and ventana.isVisible():
+            ventana.raise_()
+            ventana.activateWindow()
+            return
+        carpeta = os.path.join(self.direccion, "Processing_inputs", "climate")
+        #Punto propuesto: el centro del DEM de Preprocessing, si hay; si no, el centro del mapa
+        punto = None
+        capa = QgsProject.instance().mapLayer(self.dlg.comboBox.currentData() or "")
+        lienzo = self.iface.mapCanvas()
+        for rectangulo, crs, origen in ((capa.extent() if capa else None, capa.crs() if capa else None,
+                                         "the centre of the DEM of the Preprocessing tab"),
+                                        (lienzo.extent(), lienzo.mapSettings().destinationCrs(),
+                                         "the centre of the map view")):
+            if rectangulo is None or rectangulo.isEmpty() or not crs.isValid():
+                continue
+            try:
+                centro = QgsCoordinateTransform(crs, QgsCoordinateReferenceSystem("EPSG:4326"),
+                                                QgsProject.instance()).transform(rectangulo.center())
+            except Exception:
+                continue
+            if -90 <= centro.y() <= 90 and -180 <= centro.x() <= 180:
+                punto = (centro.y(), centro.x(), origen)
+                break
+        #Periodo propuesto: el de la simulación (con un año antes para que el modelo se asiente), si está puesto
+        periodo = None
+        inicio, fin = self.fechas_simulacion()
+        #Las fechas iguales al periodo del clima ya cargado (puestas solas desde él) no cuentan: no son un periodo elegido
+        e_clima = ENTRADA_POR_SECCION["CLIMATE DATA - DAILY"]
+        ruta_clima = self.ruta_input_procesamiento(e_clima)
+        periodo_clima = procesamiento_inputs.periodo_clima_diario(ruta_clima) if ruta_clima and os.path.isfile(ruta_clima) else None
+        del_clima = periodo_clima is not None and (inicio, fin) == (periodo_clima[0], periodo_clima[1])
+        if inicio and fin and fin >= inicio and not del_clima:
+            periodo = (fecha_calendario(inicio.year - 1, 1, 1), fin,
+                       "the simulation period of the Simulation section, with one year more before it")
+        estacion = self.inputs.l_48.text().strip()
+        self.ventana_descarga_clima = descarga_clima.crear_ventana(
+            self.iface, self.dlg, self.modern_panel_stylesheet([]), carpeta, punto, periodo,
+            os.path.basename(estacion), self.clima_descargado, [self.dlg])
+        self.ventana_descarga_clima.show()
+
+    def clima_descargado(self, ruta_diario, ruta_estacion, informe):
+        """The climate has been downloaded: its files are set in the Climate section"""
+        self.poner_fichero_procesamiento(self.inputs.l_49, ruta_diario)
+        if ruta_estacion:
+            self.poner_fichero_procesamiento(self.inputs.l_48, ruta_estacion)
+        self.actualizar_tarjetas_procesamiento()
+        ficheros = os.path.basename(ruta_diario) + (f" and {os.path.basename(ruta_estacion)}" if ruta_estacion else "")
+        self.warning_message(f"Climate downloaded\n\n{informe}\n\nCreated {ficheros} in "
+                             f"{os.path.dirname(ruta_diario)}, and set in the Climate section.", tipo="success")
+
+    def poner_fichero_procesamiento(self, linea, ruta):
+        """Sets a file in the line edit of its section: only the name if it is in the folder of the section (that
+        folder is set if it was empty), the full path otherwise"""
+        ruta = os.path.normpath(ruta)
+        carpeta = self.dic_folder.get(linea)
+        if carpeta is not None and carpeta.text().strip() == "":
+            carpeta.setText(os.path.dirname(ruta))
+        if carpeta is not None and os.path.normcase(os.path.dirname(ruta)) == os.path.normcase(os.path.normpath(carpeta.text())):
+            linea.setText(os.path.basename(ruta))
+        else:
+            linea.setText(ruta)
+
+    #Ficheros de Processing de cada proyecto: se guardan solos en Processing_inputs (FICHERO_FICHEROS_PROCESAMIENTO) y
+    #se vuelven a poner al abrir el proyecto. Antes solo estaban en los campos de la ventana: al cerrar QGIS (o
+    #recargar el plugin) y volver a abrir el proyecto salían vacíos, aunque los ficheros (p. ej. los suelos
+    #descargados) siguieran en Processing_inputs, salvo que se hubiera usado "Save project"
+    FICHERO_FICHEROS_PROCESAMIENTO = "qannagnps_processing_files.json"
+    MARCA_PROYECTO = "<project>"
+
+    def campos_ficheros_procesamiento(self):
+        """({objectName: campo} de las carpetas y ficheros de Processing, {objectName: casilla "Provided by TopAGNPS"})"""
+        campos = {nombre: getattr(self.inputs, nombre) for nombre in CARPETAS_SECCION.values()}
+        campos.update({e.linea: getattr(self.inputs, e.linea) for e in ENTRADAS_PROCESAMIENTO})
+        casillas = {e.topagnps: getattr(self.inputs, e.topagnps) for e in ENTRADAS_PROCESAMIENTO if e.topagnps}
+        return campos, casillas
+
+    def carpeta_proyecto_abierto(self):
+        """Carpeta del proyecto (working directory + nombre) si existe; None si no hay nombre o aún no se ha creado"""
+        if not self.dlg.name_of_project.text().strip() or not self.dlg.project.text().strip():
+            return None
+        direccion = getattr(self, "direccion", "")
+        return direccion if direccion and os.path.isdir(direccion) else None
+
+    def guardar_ficheros_procesamiento(self):
+        """Guarda los ficheros, carpetas y casillas de TopAGNPS de Processing en el proyecto abierto. Las rutas dentro
+        del proyecto se guardan relativas a él, para que sirvan si la carpeta se mueve o se copia a otro ordenador"""
+        if getattr(self, "restaurando_ficheros_proc", False):
+            return
+        direccion = self.carpeta_proyecto_abierto()
+        if direccion is None:
+            return
+        campos, casillas = self.campos_ficheros_procesamiento()
+        raiz = os.path.normcase(os.path.normpath(direccion)) + os.sep
+        def relativa(texto):
+            texto = texto.strip()
+            if os.path.isabs(texto) and os.path.normcase(os.path.normpath(texto)).startswith(raiz):
+                return self.MARCA_PROYECTO + os.sep + os.path.relpath(os.path.normpath(texto), direccion)
+            return texto
+        datos = {"version": 1, "campos": {n: relativa(c.text()) for n, c in campos.items()},
+                 "topagnps": {n: c.isChecked() for n, c in casillas.items()}}
+        ruta = os.path.join(direccion, "Processing_inputs", self.FICHERO_FICHEROS_PROCESAMIENTO)
+        #Solo se llega aquí después de un cambio en Processing: también se guarda si se ha vaciado todo, para que al
+        #volver a abrir el proyecto salga vacío y no con lo que hubiera de otro proyecto
+        try:
+            with open(ruta, encoding="utf-8") as f:
+                if json.load(f) == datos:
+                    return
+        except (OSError, ValueError):
+            pass
+        try:
+            os.makedirs(os.path.dirname(ruta), exist_ok=True)
+            with open(ruta + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(datos, f, ensure_ascii=False, indent=1)
+            os.replace(ruta + ".tmp", ruta)
+        except OSError as e:
+            QgsMessageLog.logMessage(f"The Processing files of the project could not be remembered ({ruta}): {e}",
+                                     "QAnnAGNPS", Qgis.Warning)
+
+    def restaurar_ficheros_procesamiento(self):
+        """Al abrir un proyecto (working directory + nombre): vuelve a poner en Processing los ficheros que tenía. Los
+        proyectos de antes de que se guardaran (sin FICHERO_FICHEROS_PROCESAMIENTO) que ya se ejecutaron los toman de
+        su annagnps_master.csv, si los campos están vacíos"""
+        direccion = self.carpeta_proyecto_abierto()
+        if direccion is None:
+            return
+        campos, casillas = self.campos_ficheros_procesamiento()
+        ruta = os.path.join(direccion, "Processing_inputs", self.FICHERO_FICHEROS_PROCESAMIENTO)
+        datos = None
+        if os.path.isfile(ruta):
+            try:
+                with open(ruta, encoding="utf-8") as f:
+                    datos = json.load(f)
+            except (OSError, ValueError) as e:
+                QgsMessageLog.logMessage(f"{ruta} could not be read: {e}", "QAnnAGNPS", Qgis.Warning)
+        self.restaurando_ficheros_proc = True
+        try:
+            if isinstance(datos, dict):
+                guardados = datos.get("campos") or {}
+                def absoluta(texto):
+                    texto = str(texto or "")
+                    if texto.startswith(self.MARCA_PROYECTO):
+                        return os.path.normpath(direccion + texto[len(self.MARCA_PROYECTO):])
+                    return texto
+                #Primero las casillas (al marcarlas ponen "Created by TopAGNPS" en su campo), luego carpetas y ficheros
+                for nombre, casilla in casillas.items():
+                    casilla.setChecked(bool((datos.get("topagnps") or {}).get(nombre, False)))
+                for nombre, campo in campos.items():
+                    campo.setText(absoluta(guardados.get(nombre, "")))
+            elif not any(c.text().strip() for c in campos.values()):
+                maestro = os.path.join(direccion, "Processing_inputs", "annagnps_master.csv")
+                if not os.path.isfile(maestro):
+                    return
+                with open(maestro, encoding="utf-8-sig", errors="replace") as f:
+                    filas = [fila for fila in csv.reader(f) if len(fila) > 1]
+                for seccion, fichero in filas:
+                    entrada = ENTRADA_POR_SECCION.get(seccion.strip())
+                    if entrada is None:
+                        continue
+                    relativa = fichero.strip().replace("/", "\\").lstrip(".").lstrip("\\")
+                    completa = os.path.join(direccion, "Processing_inputs", relativa)
+                    if os.path.isfile(completa):
+                        self.poner_fichero_procesamiento(getattr(self.inputs, entrada.linea), completa)
+            else:
+                return
+        finally:
+            self.restaurando_ficheros_proc = False
+        #Lo restaurado de annagnps_master.csv se guarda ya en el fichero del proyecto
+        self.guardar_ficheros_procesamiento()
+        self.programar_actualizacion_tarjetas()
+
+    def empezar_desde_ejemplo(self, sin_preguntar=False):
+        """'Start from example': copies the input files of the AnnAGNPS example watershed (example_data, Ohio, USA)
+        to Processing_inputs of the project and sets the ones that are not set yet. The files already set are not
+        changed, and the watershed files (cells, reaches...) only if the user asks for them. sin_preguntar: called
+        from the example of the About tab (already confirmed there), which keeps the TopAGNPS watershed files"""
+        self.comprobar_proyecto_elegido()
+        if not os.path.isdir(self.direccion):
+            raise AvisoUsuario("Create or load the project first (About tab): the example files are copied to its "
+                               "Processing_inputs folder.")
+        origen = os.path.join(self.plugin_directory, "example_data", "OH_AGNPS_Example_Watershed")
+        maestro = os.path.join(origen, "annagnps_master.csv")
+        if not os.path.isfile(maestro):
+            raise AvisoUsuario(f"The example files are not in the plugin folder ({origen}). Reinstall the plugin.")
+        with open(maestro, encoding="utf-8-sig") as f:
+            ficheros = {fila[0].strip(): os.path.join(origen, fila[1].strip().replace("\\", "/").lstrip("./"))
+                        for fila in csv.reader(f) if len(fila) > 1 and fila[0].strip() != "Data Section ID"}
+        vacia = lambda e: getattr(self.inputs, e.linea).text().strip() == ""
+        #Se rellenan los obligatorios vacíos y, con ellos, los opcionales de su tarjeta (los ficheros del ejemplo se
+        #usan entre sí: el calendario usa sus cultivos, sus operaciones...). Los que no van en ninguna tarjeta
+        #(geometría hidráulica, opciones de salida) van con los de Simulation. Un opcional suelto no se añade a un
+        #proyecto que ya tiene sus obligatorios: cambiaría su simulación.
+        otras = [e for e in ENTRADAS_PROCESAMIENTO if e.seccion in ficheros and not e.topagnps]
+        tarjetas = {e.tarjeta or "simulation" for e in otras if e.obligatorio and vacia(e)}
+        resto = [e for e in otras if vacia(e) and (e.tarjeta or "simulation") in tarjetas]
+        #Cuenca del ejemplo (solo si el usuario la pide): sustituye las vacías y las de TopAGNPS, no ficheros propios
+        de_cuenca = [e for e in ENTRADAS_PROCESAMIENTO if e.seccion in ficheros and e.topagnps
+                     and (vacia(e) or getattr(self.inputs, e.topagnps).isChecked())]
+        if not resto and not de_cuenca:
+            if not sin_preguntar:
+                self.warning_message("All the required files are already set, so the example files are not needed: "
+                                     "nothing was changed.", tipo="info")
+            return []
+
+        caja = QMessageBox(self.dlg)
+        caja.setWindowTitle("Start from example")
+        caja.setIcon(QMessageBox.Icon.Question)
+        caja.setText("Fill the files that are not set yet with the ones of the AnnAGNPS example watershed?")
+        caja.setInformativeText(
+            "The example is a small agricultural watershed of Ohio (USA) distributed with AnnAGNPS: maize, soybean, wheat and "
+            "alfalfa rotations, its soils, daily climate of 1980-2010 and a simulation of 2006-2010.\n\n"
+            f"{len(resto)} files would be set" + (": " + ", ".join(e.etiqueta for e in resto) if resto else "")
+            + ". They are copied to the Processing_inputs folder of the project; the files already set are not changed.\n\n"
+            "Then change them with the table button so they fit your watershed: the cards tell you, for example, "
+            "which soils or management fields used by your cells are missing.")
+        casilla = QCheckBox("Also use the example cells, reaches and gullies instead of the TopAGNPS ones "
+                            "(to run the whole example as it is)")
+        if de_cuenca:
+            caja.setCheckBox(casilla)
+        caja.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
+        caja.button(QMessageBox.StandardButton.Ok).setText("Fill")
+        caja.setStyleSheet(self.modern_panel_stylesheet([]))
+        if not sin_preguntar and caja.exec() != QMessageBox.StandardButton.Ok:
+            return
+        entradas = list(resto)
+        if casilla.isChecked():
+            for e in de_cuenca:
+                getattr(self.inputs, e.topagnps).setChecked(False)
+            entradas += de_cuenca
+        if not entradas:
+            if not sin_preguntar:
+                self.warning_message("Nothing was changed: the required files are already set. Tick the box to use the "
+                                     "example cells, reaches and gullies.", tipo="info")
+            return []
+
+        copiados, renombrados = [], []
+        for e in entradas:
+            fuente = ficheros[e.seccion]
+            carpeta = os.path.join(self.direccion, "Processing_inputs", e.carpeta)
+            os.makedirs(carpeta, exist_ok=True)
+            nombre, extension = os.path.splitext(os.path.basename(fuente))
+            destino = os.path.join(carpeta, nombre + extension)
+            n = 1
+            #No se pisa un fichero distinto que ya esté en la carpeta: se copia con otro nombre
+            while os.path.exists(destino) and not filecmp.cmp(fuente, destino, shallow=False):
+                destino = os.path.join(carpeta, f"{nombre}_example{'' if n == 1 else n}{extension}")
+                n += 1
+            if os.path.basename(destino) != nombre + extension:
+                renombrados.append(os.path.basename(destino))
+            shutil.copyfile(fuente, destino)
+            self.poner_fichero_procesamiento(getattr(self.inputs, e.linea), destino)
+            copiados.append(e)
+        #Simulation enseña lo que tienen los ficheros nuevos
+        self.campos_proc_editados.clear()
+        self.actualizar_tarjetas_procesamiento()
+        texto = (f"{len(copiados)} example files set in Processing_inputs: " + ", ".join(e.etiqueta for e in copiados) + ".")
+        if renombrados:
+            texto += ("\n\nThere was already a different file with the same name, so these were copied with another "
+                      "name: " + ", ".join(renombrados) + ".")
+        if not casilla.isChecked() and any(e.tarjeta in ("soils", "management") for e in copiados) and not sin_preguntar:
+            texto += ("\n\nCheck the cards: the soils and management fields of the example have other names than the "
+                      "ones used by your cells.")
+        if sin_preguntar:
+            return copiados
+        self.warning_message(texto, tipo="success")
+        return copiados
+
+    #Entradas del ejemplo de Preprocessing (example_data/.../preprocessing_inputs.zip, de
+    #OH_AGNPS_Example_Watershed/1_TopAGNPS_DataSets): rasters y control files, sin ninguna salida de TopAGNPS
+    EJEMPLO_PREPROCESAMIENTO = os.path.join("example_data", "OH_AGNPS_Example_Watershed", "preprocessing_inputs.zip")
+    #Mapas de suelos y de usos del ejemplo (OH_AGNPS_Example_Watershed/2_GIS_Datasets/soils y landuse) y su CRS. Sus
+    #códigos (MUSYM, Landuse_ID) están en los ficheros de suelos y de manejo del ejemplo de Processing, así el ejemplo
+    #completo de About se puede ejecutar de principio a fin
+    EJEMPLO_MAPAS = os.path.join("example_data", "OH_AGNPS_Example_Watershed", "gis")
+    EJEMPLO_CRS = "EPSG:26916"
+    #Leyenda de los suelos del ejemplo (MUSYM: color, nombre), colores terrosos: Blount ocres, Glynwood marrones,
+    #Morley rojizo, Montgomery y Pewamo (suelos húmedos de vaguada) grises azulados
+    EJEMPLO_SUELOS = {
+        "BoA": ("#e8c98f", "Blount silt loam, 0-2% slopes"), "BoB": ("#d4a85e", "Blount silt loam, 2-6% slopes"),
+        "GwB": ("#b07a45", "Glynwood silt loam, 2-6% slopes"),
+        "GwB2": ("#94603a", "Glynwood silt loam, 2-6% slopes, moderately eroded"),
+        "GwC2": ("#73452a", "Glynwood silt loam, 6-12% slopes, moderately eroded"),
+        "MrC2": ("#b5523b", "Morley clay loam, 6-12% slopes, eroded"),
+        "Mp": ("#6f7f8f", "Montgomery silty clay"), "Pm": ("#8fa3a8", "Pewamo silty clay loam"),
+        "Pw": ("#5d7480", "Pewamo silty clay loam")}
+    #Leyenda de los usos del ejemplo (Landuse_ID: color, rotación 2006-2010 del Cropland Data Layer). Maíz en amarillos
+    #y naranjas, soja en verdes, con trigo o praderas en tonos oliva; urbano gris, bosque verde oscuro, zanja azul
+    EJEMPLO_USOS = {
+        "LU_1": ("#f2b705", "Corn (5 yr)"), "LU_2": ("#f5c842", "Corn 4 yr, soybeans"),
+        "LU_3": ("#f7d76b", "Corn 3 yr, soybeans, corn"), "LU_4": ("#e8a33d", "Corn 3 yr, soybeans 2 yr"),
+        "LU_5": ("#c9b458", "Corn 2 yr, pasture/hay 2 yr, alfalfa"), "LU_9": ("#b8c25a", "Corn, soybeans, wheat, soybeans, corn"),
+        "LU_10": ("#d9c36a", "Pasture/hay, corn 2 yr, soybeans, corn"), "LU_13": ("#a6cf6b", "Soybeans-corn rotation (3 corn)"),
+        "LU_14": ("#8cc265", "Soybeans-corn rotation (3 soybeans)"), "LU_16": ("#9db84a", "Soybeans, wheat, corn, soybeans, wheat"),
+        "LU_18": ("#74b35c", "Soybeans 2 yr, corn, soybeans, corn"), "LU_19": ("#5aa152", "Soybeans 2 yr, corn, soybeans 2 yr"),
+        "LU_20": ("#3f8a45", "Soybeans (5 yr)"), "LU_21": ("#a3a3a3", "Developed"),
+        "LU_22": ("#1f5c32", "Deciduous forest"), "LU_23": ("#4a90c2", "Ditch"), "LU_24": ("#8a6a4f", "Feedlot")}
+
+    #Orden de las capas de entrada en su grupo del panel de capas (de arriba abajo), el mismo que orden_capas.RANGO:
+    #los rasters de los cauces (vegetación y buffer, solo una franja con datos) encima de los polígonos que cubren la
+    #cuenca (manejo y suelos), y el DEM de fondo
+    ORDEN_CAPAS = ("vegetation", "buffer", "management", "soil", "dem")
+    #Colores de las clases de ESA WorldCover (los de su leyenda), por código de clase
+    COLORES_WORLDCOVER = {10: "#006400", 20: "#ffbb22", 30: "#ffff4c", 40: "#f096ff", 50: "#fa0000", 60: "#b4b4b4",
+                          70: "#f0f0f0", 80: "#0064c8", 90: "#0096a0", 95: "#00cf75", 100: "#fae6a0"}
+    #Colores de los suelos por grupo hidrológico (A arenosos claros ... D arcillosos/húmedos gris azulados) y, si no se
+    #conoce el grupo, terrosos variados
+    PALETA_SUELOS = {"A": ["#f0dcb4", "#e8c98f", "#f5e6c8", "#dcc08a"],
+                     "B": ["#d4a85e", "#c69c6d", "#e2b56f", "#b8904f"],
+                     "C": ["#c08a50", "#a46a3c", "#8a5a36", "#73452a"],
+                     "D": ["#6f7f8f", "#8fa3a8", "#5d7480", "#7d8b99"],
+                     "": ["#d4a85e", "#b07a45", "#8fa3a8", "#e8c98f", "#94603a", "#b5523b", "#6f7f8f", "#c69c6d",
+                          "#73452a", "#5d7480", "#dcc08a", "#a0522d"]}
+    #Colores de los usos por Landuse_Type_ID del fichero de Management Field (cultivos amarillos/naranjas, praderas
+    #verdes claros, bosque verdes oscuros, urbano grises, agua azules) y, si no se conoce, variados
+    PALETA_USOS = {"CROPLAND": ["#f7d76b", "#f2b705", "#e8a33d", "#d98a2b", "#c9b458", "#b8c25a"],
+                   "PASTURE": ["#a6cf6b", "#8cc265", "#74b35c"], "RANGELAND": ["#d8c08a", "#c9b07a", "#e0cf9f"],
+                   "FOREST": ["#1f5c32", "#3f8a45", "#2e7040"], "URBAN": ["#a3a3a3", "#8a8a8a", "#bdbdbd"],
+                   "WATER": ["#4a90c2", "#6aa8d6"], "FEEDLOT": ["#8a6a4f"],
+                   "": ["#f2b705", "#74b35c", "#e8a33d", "#3f8a45", "#d9c36a", "#a3a3a3", "#a6cf6b", "#8a6a4f",
+                        "#4a90c2", "#c9b458", "#1f5c32", "#f7d76b"]}
+
+    @staticmethod
+    def misma_fuente(fuente, ruta):
+        """True if the source of a layer is the file ruta (also with '|layername=...', as GeoPackage layers)"""
+        def partes(texto):
+            fichero, _, resto = str(texto).partition("|")
+            return os.path.normcase(os.path.abspath(fichero)), resto.lower()
+        return partes(fuente) == partes(ruta)
+
+    def colocar_capas_en_grupo(self, nombre_grupo, entradas, forzar_crs=False):
+        """Adds the input layers of a project to QGIS in a group of the layer panel (at the top), always in the same
+        order: land use, soils, DEM, buffer and vegetation (ORDEN_CAPAS). entradas = {key: (path, name, crs or None)}.
+        Layers already loaded from the same file are reused and moved to the group; files that don't exist are
+        skipped. crs is set to the new layers (to the loaded ones only if they have none, or always with forzar_crs).
+        Visible: land use and DEM, and soils if there is no land use map (two labelled maps on top of each other can't
+        be read). Returns {key: layer}"""
+        proyecto = QgsProject.instance()
+        raiz = proyecto.layerTreeRoot()
+        grupo = raiz.findGroup(nombre_grupo)
+        if grupo is None:
+            grupo = raiz.insertGroup(0, nombre_grupo)
+        capas = {}
+        for clave in self.ORDEN_CAPAS:
+            if clave not in entradas:
+                continue
+            ruta, nombre, crs = entradas[clave]
+            if not ruta or str(ruta) == "nan" or not os.path.exists(str(ruta).split("|")[0]):
+                continue
+            capa = next((c for c in proyecto.mapLayers().values() if self.misma_fuente(c.source(), ruta)), None)
+            anterior = None
+            if capa is None:
+                #Con CRS conocido se salta la validación de CRS de QGIS (que, según sus opciones, pregunta o pone uno
+                #por defecto a las capas sin CRS) porque se le pone justo después
+                if clave in ("soil", "management"):
+                    opciones = QgsVectorLayer.LayerOptions(proyecto.transformContext())
+                    opciones.skipCrsValidation = crs is not None
+                    capa = QgsVectorLayer(ruta, nombre, "ogr", opciones)
+                else:
+                    opciones = QgsRasterLayer.LayerOptions()
+                    opciones.skipCrsValidation = crs is not None
+                    capa = QgsRasterLayer(ruta, nombre, "gdal", opciones)
+                if not capa.isValid():
+                    continue
+                if crs is not None:
+                    capa.setCrs(crs)
+                proyecto.addMapLayer(capa, False)
+            else:
+                #Ya cargada: se pasa al grupo (primero el nodo nuevo, para que QGIS no quite la capa al borrar el viejo)
+                anterior = raiz.findLayer(capa.id())
+                if crs is not None and (forzar_crs or not capa.crs().isValid()):
+                    capa.setCrs(crs)
+            orden_capas.marcar(capa, clave)
+            grupo.addLayer(capa)
+            if anterior is not None and anterior.parent() is not None:
+                anterior.parent().removeChildNode(anterior)
+            capas[clave] = capa
+        for clave, capa in capas.items():
+            nodo = grupo.findLayer(capa.id())
+            nodo.setItemVisibilityChecked(clave in ("management", "dem") or (clave == "soil" and "management" not in capas))
+            nodo.setExpanded(clave in ("soil", "management"))
+        if not grupo.children():
+            raiz.removeChildNode(grupo)
+        else:
+            grupo.setExpanded(True)
+        return capas
+
+    def leer_tabla_entrada(self, linea, columnas):
+        """{first column: {column: value}} of the AnnAGNPS input file of the line edit linea (e.g. Soil Data), only with
+        the columns that it has of columnas. Empty if it is not set or can't be read"""
+        nombre = linea.text().strip()
+        if not nombre or nombre == TEXTO_TOPAGNPS:
+            return {}
+        #Ruta completa, o nombre del fichero en la carpeta General elegida o en la del proyecto
+        candidatas = [nombre] if os.path.isabs(nombre) else [
+            os.path.join(self.inputs.l_23.text().strip(), nombre),
+            os.path.join(getattr(self, "direccion", ""), "Processing_inputs", "general", nombre)]
+        ruta = next((r for r in candidatas if os.path.isfile(r)), None)
+        if ruta is None:
+            return {}
+        try:
+            tabla = pd.read_csv(ruta, encoding="ISO-8859-1", delimiter=",", dtype=str).fillna("")
+        except Exception:
+            return {}
+        tabla.columns = [str(c).strip() for c in tabla.columns]
+        if tabla.empty:
+            return {}
+        presentes = [c for c in columnas if c in tabla.columns]
+        return {str(fila.iloc[0]).strip(): {c: str(fila[c]).strip() for c in presentes} for _, fila in tabla.iterrows()}
+
+    def leyenda_mapa(self, clave, codigos, capa):
+        """Legend of the soil (clave 'soil') or land use ('management') map: {code: (color, name)}. The example
+        watershed uses its own legend; the land cover downloaded from WorldCover, its classes; the rest, the names and
+        groups of the project's Soil Data (Soil_Name, texture, hydrologic group) or Management Field Data (land use type,
+        schedule) files, with colors by hydrologic group or land use type"""
+        ejemplo = os.path.basename(capa.source().split("|")[0]).lower().startswith("oh_example_watershed")
+        if ejemplo:
+            fija = self.EJEMPLO_SUELOS if clave == "soil" else self.EJEMPLO_USOS
+        elif clave == "management":
+            colores = dict(self.COLORES_WORLDCOVER)
+            colores.update(cultivos.colores())
+            fija = {c[2]: (colores.get(codigo, "#cccccc"), c[1]) for codigo, c in descarga_usos.CLASE.items()}
+        else:
+            fija = {}
+        if clave == "soil":
+            datos = self.leer_tabla_entrada(self.inputs.l_43, ["Soil_Name", "Soil_Texture", "Hydrologic_Soil_Group"])
+            campo_grupo, paleta = "Hydrologic_Soil_Group", self.PALETA_SUELOS
+        else:
+            datos = self.leer_tabla_entrada(self.inputs.l_34, ["Landuse_Type_ID", "Mgmt_Schd_ID"])
+            campo_grupo, paleta = "Landuse_Type_ID", self.PALETA_USOS
+        #Familia de colores de cada código (grupo hidrológico / tipo de uso) y tantos tonos de cada familia como códigos
+        #tiene (sin repetir colores aunque haya muchos)
+        def familia(codigo):
+            grupo = datos.get(codigo, {}).get(campo_grupo, "").upper()
+            grupo = grupo[:1] if clave == "soil" else grupo
+            return grupo if grupo in paleta else ""
+        por_familia = {}
+        for codigo in codigos:
+            if codigo not in fija:
+                por_familia.setdefault(familia(codigo), []).append(codigo)
+        colores = {}
+        for grupo, lista in por_familia.items():
+            for codigo, color in zip(lista, self.tonos_familia(paleta[grupo], len(lista))):
+                colores[codigo] = color
+        leyenda = {}
+        for codigo in codigos:
+            if codigo in fija:
+                leyenda[codigo] = fija[codigo]
+                continue
+            fila = datos.get(codigo, {})
+            if clave == "soil":
+                nombre = ", ".join(t for t in (fila.get("Soil_Name", ""), fila.get("Soil_Texture", "")) if t)
+                if fila.get("Hydrologic_Soil_Group"):
+                    nombre += f" (group {fila['Hydrologic_Soil_Group']})"
+            else:
+                nombre = fila.get("Landuse_Type_ID", "").capitalize()
+                if fila.get("Mgmt_Schd_ID"):
+                    nombre += f", schedule {fila['Mgmt_Schd_ID']}"
+            leyenda[codigo] = (colores[codigo], nombre.strip(", "))
+        return leyenda
+
+    @staticmethod
+    def tonos_familia(colores, n):
+        """n colors of a family (list of colors): the list itself if it has enough, otherwise n tones evenly spaced
+        along it (interpolated), so that no two codes share a color"""
+        if n <= len(colores):
+            return list(colores[:n])
+        rgb = [QColor(c) for c in colores]
+        if len(rgb) == 1:
+            rgb = [rgb[0].lighter(140), rgb[0].darker(140)]
+        salida = []
+        for i in range(n):
+            t = i * (len(rgb) - 1) / (n - 1)
+            j = min(int(t), len(rgb) - 2)
+            f = t - j
+            a, b = rgb[j], rgb[j + 1]
+            salida.append(QColor(round(a.red() + (b.red() - a.red()) * f), round(a.green() + (b.green() - a.green()) * f),
+                                 round(a.blue() + (b.blue() - a.blue()) * f)).name())
+        #Alternando extremos de la rampa, los códigos consecutivos (polígonos a menudo vecinos) se distinguen mejor
+        return salida[0::2] + salida[1::2]
+
+    def estilizar_mapa(self, combo_capa, combo_columna, clave, forzar=False):
+        """Categorized style of the soil (clave 'soil') or land use ('management') map chosen in the Preprocessing tab,
+        by its chosen column: a color and legend name per code (leyenda_mapa), thin white outlines. A style made by the
+        user (any renderer other than QGIS's default single symbol) is kept, unless forzar"""
+        capa = self.capa_seleccionada(combo_capa)
+        campo = combo_columna.currentText()
+        if not isinstance(capa, QgsVectorLayer) or campo not in capa.fields().names():
+            return
+        if not forzar and not isinstance(capa.renderer(), QgsSingleSymbolRenderer):
+            return
+        def orden_natural(texto):
+            return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", texto)]
+        valores = {f[campo] for f in capa.getFeatures()}
+        codigos = sorted({str(v).strip() for v in valores if v is not None and str(v).strip() not in ("", "NULL")},
+                         key=orden_natural)
+        if not codigos:
+            return
+        leyenda = self.leyenda_mapa(clave, codigos, capa)
+        #El ejemplo, en el orden de su leyenda (maíz, soja, otros usos)
+        fija = list(self.EJEMPLO_SUELOS if clave == "soil" else self.EJEMPLO_USOS)
+        if all(c in fija for c in codigos):
+            codigos.sort(key=fija.index)
+        categorias = []
+        for codigo in codigos:
+            color, nombre = leyenda[codigo]
+            simbolo = QgsSymbol.defaultSymbol(capa.geometryType())
+            simbolo.setColor(QColor(color))
+            try:
+                simbolo.symbolLayer(0).setStrokeColor(QColor(255, 255, 255, 170))
+                simbolo.symbolLayer(0).setStrokeWidth(0.2)
+            except AttributeError:
+                pass
+            categorias.append(QgsRendererCategory(codigo, simbolo, f"{codigo} – {nombre}" if nombre else codigo))
+        capa.setRenderer(QgsCategorizedSymbolRenderer(campo, categorias))
+        capa.setOpacity(0.9)
+        capa.triggerRepaint()
+        try:
+            self.iface.layerTreeView().refreshLayerSymbology(capa.id())
+        except Exception:
+            pass
+
+    def estilizar_mapas_preprocesamiento(self, forzar=False):
+        """Styles and labels the soil and land use maps chosen in the Preprocessing tab (estilizar_mapa)"""
+        for combo, combo_columna, clave in ((self.dlg.cbSoil, self.dlg.cbColumnSoil, "soil"),
+                                            (self.dlg.cbMan, self.dlg.cbColumnMan, "management")):
+            self.estilizar_mapa(combo, combo_columna, clave, forzar)
+            self.etiquetar_capa_columna(combo, combo_columna)
+
+    def acercar_a_capa(self, capa):
+        #Lleva el mapa a la extensión de la capa (en el CRS del mapa)
+        try:
+            lienzo = self.iface.mapCanvas()
+            lienzo.setExtent(lienzo.mapSettings().layerExtentToOutputExtent(capa, capa.extent()))
+            lienzo.refresh()
+        except Exception:
+            pass
+
+    def empezar_desde_ejemplo_preprocesamiento(self, preguntar=True):
+        """'Start from example' of the Preprocessing tab: copies the inputs of the TopAGNPS example watershed (Ohio, USA:
+        DEM, buffer and vegetation rasters and the control files TOPAGNPS, AGBUF, PEG and AgWet, with its outlet, CSA,
+        MSCL...) to Preprocessing_inputs of the project, adds the rasters to QGIS and fills the tab with them. Only the
+        inputs are distributed with the plugin, not the outputs: TopAGNPS creates them when executed. Returns False
+        if the user cancels"""
+        self.comprobar_proyecto_elegido()
+        origen = os.path.join(self.plugin_directory, self.EJEMPLO_PREPROCESAMIENTO)
+        if not os.path.isfile(origen):
+            raise AvisoUsuario(f"The example files are not in the plugin folder ({origen}). Reinstall the plugin.")
+        carpeta = os.path.join(self.direccion, "Preprocessing_inputs")
+        with zipfile.ZipFile(origen) as comprimido:
+            nombres = comprimido.namelist()
+            controles = [n for n in nombres if n.lower().endswith(".csv") and os.path.exists(os.path.join(carpeta, n))]
+            if preguntar:
+                caja = QMessageBox(self.dlg)
+                caja.setWindowTitle("Start from example")
+                caja.setIcon(QMessageBox.Icon.Question)
+                caja.setText("Fill the Preprocessing tab with the TopAGNPS example watershed?")
+                caja.setInformativeText(
+                    "The example is a small agricultural watershed of Ohio (USA) distributed with AnnAGNPS. Its DEM, buffer "
+                    "and vegetation rasters and control files (outlet, critical source area, ephemeral gullies, riparian "
+                    "buffers, wetlands...) are copied to the Preprocessing_inputs folder of the project and the rasters are "
+                    "added to QGIS together with its soils and land use maps (styled, in EPSG:26916), chosen as the soil and "
+                    "management maps. It can be run as it is (Execute TopAGNPS ticked + Execute)."
+                    + ("\n\nThese control files of the project will be replaced: " + ", ".join(controles) + "." if controles else ""))
+                caja.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
+                caja.button(QMessageBox.StandardButton.Ok).setText("Fill")
+                caja.setStyleSheet(self.modern_panel_stylesheet([]))
+                if caja.exec() != QMessageBox.StandardButton.Ok:
+                    return False
+            os.makedirs(carpeta, exist_ok=True)
+            #PEG apartado de una ejecución anterior: el ejemplo simula cárcavas, se usa su PEG.csv
+            #(y AGBUF.csv apartado: el ejemplo simula riparian buffers con su AGBUF.csv)
+            for apartado in (PEG_DESACTIVADO, AGBUF_DESACTIVADO):
+                apartado = os.path.join(carpeta, apartado)
+                if os.path.exists(apartado):
+                    os.remove(apartado)
+            comprimido.extractall(carpeta)
+
+        #Mapas de suelos y de usos del ejemplo (shapefiles, con todos sus ficheros) junto a los rasters
+        for fichero in os.listdir(os.path.join(self.plugin_directory, self.EJEMPLO_MAPAS)):
+            try:
+                shutil.copy(os.path.join(self.plugin_directory, self.EJEMPLO_MAPAS, fichero), carpeta)
+            except OSError:
+                pass  #ya cargado en QGIS (bloqueado) con el mismo contenido
+
+        #Todo el ejemplo está en NAD83 / UTM 16N (EPSG:26916). El .prj original del DEM tenía un datum "unknown" que QGIS
+        #no reconocía como EPSG:26916 (quedaba un CRS USER:...), así que se fija el CRS de todas las capas y del proyecto
+        crs = QgsCoordinateReferenceSystem(self.EJEMPLO_CRS)
+        nombres = {"management": ("OH_Example_Watershed_Landuse.shp", "Example land use (Landuse_ID)"),
+                   "soil": ("OH_Example_Watershed_Soils.shp", "Example soils (MUSYM)"),
+                   "dem": ("DEDNM.asc", "Example DEM"), "buffer": ("buffer.asc", "Example buffer"),
+                   "vegetation": ("vegetation.asc", "Example vegetation")}
+        capas = self.colocar_capas_en_grupo(
+            "Example watershed (Ohio)",
+            {clave: (os.path.join(carpeta, fichero), nombre, crs) for clave, (fichero, nombre) in nombres.items()},
+            forzar_crs=True)
+        if set(capas) != set(nombres):
+            raise AvisoUsuario("QGIS could not open some of the example files in " + carpeta + ": "
+                               + ", ".join(nombres[c][0] for c in nombres if c not in capas) + ".")
+        QgsProject.instance().setCrs(crs)
+        self.actualizar_combos_capas()
+        for combo, clave in ((self.dlg.comboBox, "dem"), (self.dlg.comboBox_2, "buffer"), (self.dlg.comboBox_3, "vegetation")):
+            self.seleccionar_capa_combo(combo, capas[clave].id())
+        #Mapas de suelos (columna MUSYM) y de manejo (Landuse_ID): sus códigos están en los ficheros de suelos y de
+        #manejo del ejemplo de Processing. Sin suelo ni uso únicos
+        self.dlg.lineEdit.setText("")
+        self.dlg.lineEdit_2.setText("")
+        for combo, combo_columna, clave, columna, cambios in (
+                (self.dlg.cbSoil, self.dlg.cbColumnSoil, "soil", "MUSYM", self.cambios_suelo),
+                (self.dlg.cbMan, self.dlg.cbColumnMan, "management", "Landuse_ID", self.cambios_manejo)):
+            self.seleccionar_capa_combo(combo, capas[clave].id())
+            cambios()
+            indice = combo_columna.findText(columna)
+            if indice >= 0:
+                combo_columna.setCurrentIndex(indice)
+        self.estilizar_mapas_preprocesamiento(forzar=True)
+        #Campos de la pestaña y diálogos de control files con lo que tienen los control files copiados
+        self.cargar_campos_preprocesamiento()
+        self.asignar_valores_control_dialogo()
+        self.show_existing_control_files()
+        self.dlg.cbTop.setChecked(True)
+        self.acercar_a_capa(capas["dem"])
+        if preguntar:
+            self.warning_message(
+                "The Preprocessing tab is filled with the example watershed (Ohio, USA): DEM, buffer and vegetation rasters, "
+                "soils map (column MUSYM) and land use map (column Landuse_ID), added to QGIS in the group 'Example "
+                "watershed (Ohio)' in EPSG:26916 (NAD83 / UTM zone 16N), and the control files in Preprocessing_inputs."
+                "\n\nPress Execute to run TopAGNPS. The outlet of the example is "
+                "a row and column of the DEM, set in its control file (Modify Control Files > TopAGNPS).", tipo="success")
+        return True
+
+    def empezar_desde_ejemplo_completo(self):
+        """'Start from example' of the About tab: the example watershed for Preprocessing (empezar_desde_ejemplo_
+        preprocesamiento) and for Processing (empezar_desde_ejemplo), so the whole example can be run"""
+        self.comprobar_proyecto_elegido()
+        caja = QMessageBox(self.dlg)
+        caja.setWindowTitle("Start from example")
+        caja.setIcon(QMessageBox.Icon.Question)
+        caja.setText(f"Fill the project '{self.dlg.name_of_project.text()}' with the AnnAGNPS example watershed?")
+        caja.setInformativeText(
+            "The example is a small agricultural watershed of Ohio (USA) distributed with AnnAGNPS.\n\n"
+            "- Preprocessing: its DEM, buffer and vegetation rasters and TopAGNPS control files (copied to "
+            "Preprocessing_inputs) and its soils and land use maps, added to QGIS in EPSG:26916.\n"
+            "- Processing: its soils, management, crops, climate (1980-2010) and simulation (2006-2010) files, for the "
+            "files not set yet (copied to Processing_inputs). The cells, reaches, gullies, wetlands and riparian buffers will be the ones created by TopAGNPS.\n\n"
+            "Then press Execute in the Processing tab to run TopAGNPS and AnnAGNPS.")
+        caja.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
+        caja.button(QMessageBox.StandardButton.Ok).setText("Fill")
+        caja.setStyleSheet(self.modern_panel_stylesheet([]))
+        if caja.exec() != QMessageBox.StandardButton.Ok:
+            return
+        self.empezar_desde_ejemplo_preprocesamiento(preguntar=False)
+        #Los ficheros de la cuenca de Processing (celdas, tramos, cárcavas efímeras, humedales y riparian buffers)
+        #serán los que cree TopAGNPS con el DEM y los control files del ejemplo (PEG, AgBuf y AgWet)
+        for e in ENTRADAS_PROCESAMIENTO:
+            if e.topagnps:
+                getattr(self.inputs, e.topagnps).setChecked(True)
+        copiados = self.empezar_desde_ejemplo(sin_preguntar=True) or []
+        self.dlg.cbAnn.setChecked(True)
+        self.actualizar_tarjetas_procesamiento()
+        self.warning_message(
+            "The project is filled with the example watershed (Ohio, USA):\n"
+            "- Preprocessing: DEM, buffer and vegetation rasters, soils map (MUSYM) and land use map (Landuse_ID), "
+            "added to QGIS in EPSG:26916, and control files.\n"
+            f"- Processing: {len(copiados)} example files" + (" (" + ", ".join(e.etiqueta for e in copiados) + ")" if copiados else "")
+            + "; the cells, reaches, gullies, wetlands and riparian buffers are the ones TopAGNPS will create.\n\n"
+            "Press Execute in the Processing tab to run TopAGNPS and then AnnAGNPS.", tipo="success")
+
+    def programar_actualizacion_tarjetas(self):
+        #Los estados se recalculan un momento después del último cambio (al cargar un master cambian 67 campos)
+        if hasattr(self, "temporizador_tarjetas"):
+            self.temporizador_tarjetas.start()
+
+    def usar_topagnps_procesamiento(self, *_):
+        """'Use the files created by TopAGNPS' (the card's box): if all the files that can come from TopAGNPS already
+        do, it unticks all of them; otherwise it ticks the 'Provided by TopAGNPS' boxes of the AnnAGNPS Inputs dialog.
+        Cells and reaches always come from TopAGNPS; ephemeral gullies, wetlands and riparian buffers only if
+        TopAGNPS has created them (or, for the gullies, will create them now). Each file can also be changed on its
+        own with the box of its row. What the box shows afterwards is set by sincronizar_casilla_topagnps"""
+        casillas = {e.seccion: getattr(self.inputs, e.topagnps) for e in ENTRADAS_PROCESAMIENTO if e.topagnps}
+        def desmarcar_todas():
+            for casilla in casillas.values():
+                casilla.setChecked(False)
+            self.sincronizar_casilla_topagnps()
+        if all(casilla.isChecked() for casilla in casillas.values()):
+            desmarcar_todas()
+            return
+        salida =os.path.join(self.direccion, "Preprocessing_outputs") if hasattr(self, "direccion") else ""
+        try:
+            fichero_carcavas = self.ephemeral_gully_file() if hasattr(self, "direccion") else None
+        except Exception:
+            fichero_carcavas = None
+        ficheros = {"Ephemeral Gully Data": fichero_carcavas,
+                    "Wetland Data": "AnnAGNPS_Wetland_Data_Section.csv",
+                    "Riparian Buffer Data": self.riparian_file() if hasattr(self, "direccion") else None}
+        por_marcar = []
+        for seccion, casilla in casillas.items():
+            if seccion in ficheros:
+                usar = bool(ficheros[seccion]) and os.path.exists(os.path.join(salida, ficheros[seccion]))
+                if seccion == "Ephemeral Gully Data" and self.dlg.cbTop.isChecked() and self.dlg.check_peg.isChecked():
+                    usar = True
+                if seccion == "Riparian Buffer Data" and self.dlg.cbTop.isChecked() and self.dlg.check_agbuf.isChecked():
+                    usar = True
+            else:
+                usar = True
+            if usar:
+                por_marcar.append(casilla)
+        #Si ya están marcadas todas las que se pueden marcar (las demás no las ha creado TopAGNPS), clicar no añadiría
+        #nada y la casilla se quedaba a medias sin poder quitarla: entonces se desmarcan todas
+        if all(casilla.isChecked() for casilla in por_marcar):
+            desmarcar_todas()
+            return
+        for casilla in por_marcar:
+            casilla.setChecked(True)
+        #Si alguno no se ha podido marcar (TopAGNPS no lo ha creado) la casilla de la tarjeta se queda a medias
+        self.sincronizar_casilla_topagnps()
+
+    def sincronizar_casilla_topagnps(self):
+        """The card's box shows whether the files that can come from TopAGNPS do: ticked if all of them, unticked if
+        none, and half ticked if only some (each one has its own box in its row). Clicking it ticks them all (or
+        unticks them all if they were all ticked)"""
+        marcadas = [getattr(self.inputs, e.topagnps).isChecked() for e in ENTRADAS_PROCESAMIENTO if e.topagnps]
+        casilla = self.dlg.cb_proc_topagnps
+        if all(marcadas):
+            estado = Qt.CheckState.Checked
+        elif any(marcadas):
+            estado = Qt.CheckState.PartiallyChecked
+        else:
+            estado = Qt.CheckState.Unchecked
+        #De tres estados para poder enseñar "a medias"; lo que hace al clicarla lo decide usar_topagnps_procesamiento
+        #(no el ciclo vacía -> a medias -> marcada de Qt)
+        casilla.setTristate(True)
+        casilla.setCheckState(estado)
+
+    def campo_proc_editado(self, nombre):
+        #Un campo de Simulation editado por el usuario se escribe en su fichero al ejecutar
+        if not self.cargando_campos_proc:
+            self.campos_proc_editados.add(nombre)
+            self.programar_actualizacion_tarjetas()
+
+    #(clave, texto de la casilla, sección del master, columna de la Output Option, fichero que crea AnnAGNPS)
+    SALIDAS_VISOR = [
+        ("runoff", "Runoff", "Output Options - SIM", "Insitu_Soil_Moist_Daily", "AnnAGNPS_SIM_Insitu_Soil_Moisture_Daily_Cell_Data.csv"),
+        ("sediment", "Sediment", "Output Options - EV", "EV_Sed_Yld_Mass", "AnnAGNPS_EV_Sediment_yield_(mass).csv"),
+        ("nitrogen", "Nitrogen", "Output Options - EV", "EV_N_Yld_Mass", "AnnAGNPS_EV_Nitrogen_yield_(mass).csv"),
+        ("phosphorus", "Phosphorus", "Output Options - EV", "EV_P_Yld_Mass", "AnnAGNPS_EV_Phosphorus_yield_(mass).csv"),
+        ("carbon", "Organic carbon", "Output Options - EV", "EV_OC_Yld_Mass", "AnnAGNPS_EV_Organic_Carbon_yield_(mass).csv"),
+    ]
+
+    def crear_casillas_salidas_visor(self):
+        """Row of the Simulation card of Processing with one check box per result of the Outputs window (all checked
+        by default): on Execute, its column of the Output Options files is set to T (checked) or F (unchecked)"""
+        dlg = self.dlg
+        bloque = QVBoxLayout()
+        bloque.setSpacing(2)
+        #Texto en su propia línea y casillas en rejilla de 3 columnas: en una sola fila no cabían con la tarjeta estrecha
+        etiqueta = QLabel("Event results for the Outputs window (checked by default; without them AnnAGNPS only "
+                          "writes the average annual results):")
+        etiqueta.setObjectName("label_salidas_visor")
+        etiqueta.setWordWrap(True)
+        etiqueta.setStyleSheet("color: #55606b;")
+        etiqueta.setToolTip("Results that AnnAGNPS writes for each event so that they can be seen in the Outputs window. "
+                            "Other results are set with Edit... (Output options).")
+        bloque.addWidget(etiqueta)
+        rejilla = QtWidgets.QGridLayout()
+        rejilla.setHorizontalSpacing(14)
+        rejilla.setVerticalSpacing(2)
+        rejilla.setContentsMargins(0, 0, 0, 0)
+        self.casillas_salidas_visor = {}
+        for n, (clave, texto, seccion, columna, fichero) in enumerate(self.SALIDAS_VISOR):
+            casilla = QCheckBox(texto)
+            casilla.setObjectName(f"cb_salida_{clave}")
+            casilla.setChecked(True)
+            casilla.setToolTip(f"Writes {fichero} ({columna} column of {seccion} set to T when you press Execute). "
+                               "Uncheck it to set it to F.")
+            casilla.toggled.connect(lambda _: self.programar_actualizacion_tarjetas())
+            rejilla.addWidget(casilla, n // 3, n % 3)
+            self.casillas_salidas_visor[clave] = casilla
+        rejilla.setColumnStretch(3, 1)
+        bloque.addLayout(rejilla)
+        padre = dlg.hl_proc_outputs.parent()
+        padre.insertLayout(padre.indexOf(dlg.hl_proc_outputs) + 1, bloque)
+        self.fila_salidas_visor = bloque
+
+    def salidas_visor_marcadas(self):
+        return [clave for clave, casilla in getattr(self, "casillas_salidas_visor", {}).items() if casilla.isChecked()]
+
+    def poner_salidas_visor(self, marcadas=None):
+        #Marca las casillas de marcadas (todas si es None: lo de por defecto)
+        for clave, casilla in getattr(self, "casillas_salidas_visor", {}).items():
+            casilla.setChecked(marcadas is None or clave in marcadas)
+
+    def activar_salidas_visor(self, carpeta_processing):
+        """Before running AnnAGNPS: in the Output Options files of carpeta_processing (Processing_inputs, after its
+        annagnps_master.csv is written) the column of each result of the Outputs window is set to T if its check box
+        is checked and to F if not. A missing Output Options - SIM/EV file is created (only if something has to be set
+        to T) and added to the master. The rest of the columns are left as the user set them"""
+        if not hasattr(self, "casillas_salidas_visor"):
+            return
+        maestro = os.path.join(carpeta_processing, "annagnps_master.csv")
+        if not os.path.isfile(maestro):
+            return
+        marcadas = set(self.salidas_visor_marcadas())
+        por_seccion = {}
+        for clave, _, seccion, columna, _ in self.SALIDAS_VISOR:
+            por_seccion.setdefault(seccion, {})[columna] = "T" if clave in marcadas else "F"
+        try:
+            master = pd.read_csv(maestro, encoding="utf-8", delimiter=",", dtype=str)
+        except UnicodeDecodeError:
+            master = pd.read_csv(maestro, encoding="ISO-8859-1", delimiter=",", dtype=str)
+        columnas_nuevas = {"Output Options - SIM": procesamiento_inputs.out_sim_col,
+                           "Output Options - EV": procesamiento_inputs.out_ev_col}
+        nombres_nuevos = {"Output Options - SIM": "out_sim.csv", "Output Options - EV": "out_ev.csv"}
+        master_cambiado = False
+        for seccion, valores in por_seccion.items():
+            filas = master[master.iloc[:, 0].astype(str).str.strip() == seccion]
+            if len(filas):
+                ruta = os.path.join(carpeta_processing, str(filas.iloc[0, 1]).strip().lstrip(".\\/"))
+            else:
+                if "T" not in valores.values():
+                    continue
+                ruta = os.path.join(carpeta_processing, "simulation", nombres_nuevos[seccion])
+                master.loc[len(master)] = [seccion, f".\\simulation\\{nombres_nuevos[seccion]}"]
+                master_cambiado = True
+            #Los nombres de las columnas se comparan sin espacios ("Insitu_Soil_Moist_Daily " en algunos ficheros)
+            actuales = procesamiento_inputs.valores_primera_fila(ruta) if os.path.isfile(ruta) else None
+            cabecera = list(actuales) if actuales else []
+            reales = {}
+            for columna, valor in valores.items():
+                real = next((c for c in cabecera if c.strip() == columna), None)
+                #Una columna que el fichero no tiene vale F para AnnAGNPS: solo se añade para ponerla a T
+                if real is not None or valor == "T" or not cabecera:
+                    reales[real or columna] = valor
+            os.makedirs(os.path.dirname(ruta), exist_ok=True)
+            procesamiento_inputs.escribir_valores_fila(ruta, columnas_nuevas[seccion], reales)
+        if master_cambiado:
+            master.to_csv(maestro, encoding="utf-8", index=False)
+        QgsMessageLog.logMessage("Output Options for the Outputs window: " + ", ".join(
+            f"{columna} = {valor}" for valores in por_seccion.values() for columna, valor in valores.items()),
+            "QAnnAGNPS", Qgis.Info)
+
+    def abrir_opciones_salida(self):
+        #Las opciones de salida (Output Options) se editan en el diálogo de inputs: se abre en esa parte
+        self.mostrar_en_dialogo_inputs(self.inputs.l_63)
+
+    def mostrar_en_dialogo_inputs(self, widget=None):
+        #Abre el diálogo de inputs (avanzado) y, si se da un campo, la pestaña en la que está y lo hace visible
+        if widget is not None:
+            for indice in range(self.inputs.pestanas_inputs.count()):
+                if self.inputs.pestanas_inputs.widget(indice).isAncestorOf(widget):
+                    self.inputs.pestanas_inputs.setCurrentIndex(indice)
+        self.inputs.show()
+        self.inputs.raise_()
+        if widget is not None:
+            QTimer.singleShot(0, lambda: self.inputs.scrollArea.ensureWidgetVisible(widget))
+
+    def ruta_input_procesamiento(self, e):
+        #Ruta completa del fichero puesto en el campo de una entrada del registro, o None si no hay ninguno
+        linea = getattr(self.inputs, e.linea)
+        if linea.text().strip() == "" or (linea.text() == TEXTO_TOPAGNPS and not hasattr(self, "direccion")):
+            return None
+        try:
+            return self.file_input(linea)
+        except Exception:
+            return None
+
+    def filtro_calendario_simulacion(self):
+        """Event filter for the calendar popups of the simulation dates: when the date is "Not set" (the minimum,
+        1/1/1900) the calendar opens on the current month instead of January 1900"""
+        if getattr(self, "_filtro_calendario_sim", None) is None:
+            class FiltroCalendario(QObject):
+                def eventFilter(self, calendario, evento):
+                    if evento.type() == QEvent.Type.Show and calendario.selectedDate() <= calendario.minimumDate():
+                        hoy = QDate.currentDate()
+                        calendario.setCurrentPage(hoy.year(), hoy.month())
+                    return False
+            self._filtro_calendario_sim = FiltroCalendario(self.dlg)
+        return self._filtro_calendario_sim
+
+    def periodo_automatico_simulacion(self, rutas, existe):
+        """(start, end) proposed for the simulation when sim_period.csv has no dates: the first and last day of the
+        daily climate file, or None. Per Input_Specifications.pdf only the daily climate has calendar dates: the
+        management schedules use relative rotation years and Greg_Yr_for_1st_Yr_of_Rotation (Management Field) ties
+        them to the calendar repeating every N years, so a 2-year schedule is repeated along 20 years of climate.
+        The years before the start (Number_Init_Years, 2 by default) are filled by AnnAGNPS with Init_Method_Code
+        when the climate doesn't have them, so the simulation can start on the first day of the climate"""
+        if not existe.get("CLIMATE DATA - DAILY"):
+            return None
+        periodo = procesamiento_inputs.periodo_clima_diario(rutas["CLIMATE DATA - DAILY"])
+        #Años de simulación (1, 2...) en vez de años del calendario: no caben en el campo de fecha (desde 1900)
+        if periodo is None or periodo[0].year <= 1900:
+            return None
+        return periodo[0], periodo[1]
+
+    def cargar_campos_procesamiento(self, rutas, existe):
+        """Simulation fields not edited: shows what their files have. What the files don't have is filled with
+        automatic values (campos_proc_automaticos, written by escribir_campos_procesamiento_ya): the start and end
+        from the daily climate (periodo_automatico_simulacion), the watershed name from the project name and, if
+        there is no annaid.csv, SI output units. Returns True if the simulation dates changed (the cards, analysed
+        with the old ones, have to be analysed again)"""
+        def fechas():
+            return ({n: getattr(self.dlg, n).date() for n in ("date_sim_start", "date_sim_end")}, set(self.campos_proc_automaticos))
+        antes = fechas()
+        self.campos_proc_automaticos = set()
+        periodo_auto = None
+        self.cargando_campos_proc = True
+        try:
+            for nombre, seccion, columnas, tipo in CAMPOS_PROCESAMIENTO:
+                if nombre in self.campos_proc_editados:
+                    continue
+                widget = getattr(self.dlg, nombre)
+                valores = (procesamiento_inputs.valores_primera_fila(rutas[seccion]) if existe[seccion] else None) or None
+                if tipo == "fecha":
+                    fecha = procesamiento_inputs.fecha_de_valores(valores or {}, columnas)
+                    if fecha is None and nombre in ("date_sim_start", "date_sim_end"):
+                        if periodo_auto is None:
+                            periodo_auto = self.periodo_automatico_simulacion(rutas, existe) or ()
+                        if periodo_auto:
+                            fecha = periodo_auto[0] if nombre == "date_sim_start" else periodo_auto[1]
+                            self.campos_proc_automaticos.add(nombre)
+                    widget.setDate(QDate(fecha.year, fecha.month, fecha.day) if fecha else widget.minimumDate())
+                elif tipo == "unidades":
+                    #Output_Units: 1 = SI, 0 o vacío = English. Sin fichero: SI, lo que se pone en un annaid.csv nuevo
+                    ingles = valores is not None and procesamiento_inputs.normalizar_id(valores.get(columnas[0], "")) != "1"
+                    widget.setCurrentIndex(1 if ingles else 0)
+                    if not existe[seccion]:
+                        self.campos_proc_automaticos.add(nombre)
+                else:
+                    texto = (valores or {}).get(columnas[0], "")
+                    if texto == "" and nombre == "line_watershed_name":
+                        #Nombre de la cuenca por defecto: el del proyecto (Wshd_Name, opcional, hasta 80 caracteres)
+                        texto = self.dlg.name_of_project.text().strip()[:80]
+                        if texto:
+                            self.campos_proc_automaticos.add(nombre)
+                    widget.setText(texto)
+        finally:
+            self.cargando_campos_proc = False
+        return antes != fechas()
+
+    def fechas_simulacion(self):
+        #(inicio, fin) de los campos de Simulation como datetime.date, None si no están puestos
+        def fecha(widget):
+            if widget.date() == widget.minimumDate():
+                return None
+            return fecha_calendario(widget.date().year(), widget.date().month(), widget.date().day())
+        return fecha(self.dlg.date_sim_start), fecha(self.dlg.date_sim_end)
+
+    def analizar_inputs_procesamiento(self):
+        """Looks at the files set for AnnAGNPS and returns (rows, cards, problems): rows {section: (level, tooltip,
+        visible)}, cards {card: (level, summary)} and problems [(level, text)] for 'Check inputs'. Levels: None,
+        "ok", "info", "warning", "error". Only reads the files, never writes them."""
+        ejecuta_top = self.dlg.cbTop.isChecked()
+        pendientes = self.valores_pendientes_procesamiento()
+        rutas = {e.seccion: self.ruta_input_procesamiento(e) for e in ENTRADAS_PROCESAMIENTO}
+        existe = {s: r is not None and os.path.isfile(r) for s, r in rutas.items()}
+        de_topagnps = {e.seccion: getattr(self.inputs, e.linea).text() == TEXTO_TOPAGNPS for e in ENTRADAS_PROCESAMIENTO}
+        def ids(seccion, columnas):
+            #IDs de unas columnas de un fichero; None si no se puede leer o si TopAGNPS lo va a volver a crear ahora
+            if not existe[seccion] or (de_topagnps[seccion] and ejecuta_top):
+                return None
+            return procesamiento_inputs.ids_columnas(rutas[seccion], columnas)
+        def union(*conjuntos):
+            conjuntos = [c for c in conjuntos if c is not None]
+            return set().union(*conjuntos) if conjuntos else None
+        def lista(valores, maximo=8):
+            valores = sorted(valores, key=lambda v: (len(v), v))
+            return ", ".join(valores[:maximo]) + (f" and {len(valores)-maximo} more" if len(valores) > maximo else "")
+        problemas = []
+        filas, tarjetas = {}, {}
+        nivel_tarjeta = {t: None for t in self.TARJETAS_PROCESAMIENTO}
+        resumenes = {t: [] for t in self.TARJETAS_PROCESAMIENTO}
+        def anotar(tarjeta, nivel, texto, en_resumen=True):
+            if self.GRAVEDAD_ESTADO[nivel] > self.GRAVEDAD_ESTADO[nivel_tarjeta.get(tarjeta)]:
+                nivel_tarjeta[tarjeta] = nivel
+            if en_resumen:
+                resumenes[tarjeta].append((nivel, texto))
+            if nivel in ("warning","error"):
+                problemas.append((nivel, texto))
+
+        #Ficheros opcionales que hacen falta porque otro usa sus IDs (columna "Dependent" del manual)
+        usados_por = {}
+        for origen, columnas, destino in DEPENDENCIAS_PROCESAMIENTO:
+            if ids(origen, columnas):
+                usados_por.setdefault(destino, []).append(f"{ENTRADA_POR_SECCION[origen].etiqueta.lower()} file ({', '.join(columnas[:2])}{'...' if len(columnas) > 2 else ''})")
+
+        #Curvas de crecimiento: "Optional unless CROP DATA is referenced in Management Schedule Data"
+        if ids("Management Schedule Data",["New_Crop_ID"]):
+            usados_por.setdefault("Crop Growth Data", []).append("management schedule file (New_Crop_ID)")
+
+        #Estado de cada fichero
+        obligatorios_sin_poner = {}
+        for e in ENTRADAS_PROCESAMIENTO:
+            texto = getattr(self.inputs, e.linea).text().strip()
+            tarjeta = e.tarjeta
+            if texto == "":
+                if e.obligatorio and e.seccion not in pendientes:
+                    nivel, ayuda = "error", f"{e.etiqueta}: required file not set."
+                    obligatorios_sin_poner.setdefault(tarjeta, []).append(e.etiqueta)
+                elif e.seccion in usados_por:
+                    nivel, ayuda = "warning", f"{e.etiqueta}: not set, but the {' and the '.join(usados_por[e.seccion])} uses it."
+                elif e.obligatorio:
+                    #Ficheros de una fila (periodo de simulación, AnnAGNPS ID, datos de la cuenca) sin fichero elegido
+                    #pero con los campos de la tarjeta Simulation rellenos: se escriben al pulsar Execute
+                    nivel, ayuda = "info", (f"{e.etiqueta}: no file chosen. When you press Execute, a new {e.fichero} is written "
+                                            f"in Processing_inputs\\{e.carpeta} with the values typed in this card.")
+                else:
+                    nivel, ayuda = None, ""
+            elif de_topagnps[e.seccion] and ejecuta_top:
+                #"Execute TopAGNPS" marcado en Preprocessing: el Execute vuelve a ejecutar TopAGNPS. Antes decía siempre "it
+                #will be created by TopAGNPS when you press Execute", sin decir por qué y aunque el fichero ya existiera
+                if existe[e.seccion]:
+                    nivel, ayuda = "ok", (f"{e.etiqueta}: file created by TopAGNPS ({rutas[e.seccion]}). As \"Execute TopAGNPS\" "
+                                          "is ticked in the Preprocessing tab, Execute will run TopAGNPS again and replace it.")
+                else:
+                    nivel, ayuda = "info", (f"{e.etiqueta}: TopAGNPS hasn't created it yet. It will be created when you press Execute, "
+                                            "because \"Execute TopAGNPS\" is ticked in the Preprocessing tab.")
+            elif not existe[e.seccion]:
+                if de_topagnps[e.seccion]:
+                    if rutas[e.seccion]:
+                        nivel, ayuda = "error", f"{e.etiqueta}: TopAGNPS has not created it yet ({rutas[e.seccion]}). Run Preprocessing first, or choose your own file."
+                    else:
+                        nivel, ayuda = "error", f"{e.etiqueta}: choose the working directory and the name of the project first (About tab), then run Preprocessing, or choose your own file."
+                else:
+                    nivel, ayuda = "error", f"{e.etiqueta}: file not found ({rutas[e.seccion] or texto})."
+            elif procesamiento_inputs.leer_filas_csv(rutas[e.seccion]) is None:
+                nivel, ayuda = "error", f"{e.etiqueta}: the file can't be read ({rutas[e.seccion]})."
+            elif procesamiento_inputs.problema_formato_csv(rutas[e.seccion], e.columnas):
+                #Fichero que se lee pero que AnnAGNPS no entendería (vacío, con ";" de Excel en español, otro fichero)
+                nivel, texto_formato = procesamiento_inputs.problema_formato_csv(rutas[e.seccion], e.columnas)
+                ayuda = f"{e.etiqueta} ({os.path.basename(rutas[e.seccion])}): {texto_formato}"
+            else:
+                nivel, ayuda = "ok", rutas[e.seccion]
+            visible = (e.obligatorio or tarjeta in ("watershed","climate","simulation") or texto != "" or e.seccion in usados_por)
+            filas[e.seccion] = (nivel, ayuda, visible)
+            if tarjeta is not None:
+                anotar(tarjeta, nivel, ayuda, en_resumen=False)
+            elif nivel in ("warning","error"):
+                problemas.append((nivel, ayuda))
+
+        for tarjeta, etiquetas in obligatorios_sin_poner.items():
+            if tarjeta is not None:
+                resumenes[tarjeta].append(("error", ("Required files not set: " if len(etiquetas) > 1 else "Required file not set: ")
+                                           + ", ".join(etiquetas) + (". Choose them with the folder button, or create them "
+                                           "with the table button." if len(etiquetas) > 1 else ". Choose it with the folder "
+                                           "button, or create it with the table button.")))
+
+        #Watershed: cuántas celdas, tramos... hay
+        partes = []
+        for seccion, nombre in (("Cell Data","cells"),("Reach Data","reaches"),("Ephemeral Gully Data","ephemeral gullies"),("Wetland Data","wetlands")):
+            if existe[seccion]:
+                n = procesamiento_inputs.numero_filas(rutas[seccion])
+                if n is not None:
+                    partes.append(f"{n} {nombre}")
+        if de_topagnps["Cell Data"] and ejecuta_top:
+            resumenes["watershed"].append((None, "\"Execute TopAGNPS\" is ticked in the Preprocessing tab: Execute will run TopAGNPS "
+                                                 "again and recreate the TopAGNPS files before running AnnAGNPS."))
+        if partes:
+            resumenes["watershed"].append((None, " · ".join(partes)))
+
+        #Soils: suelos usados por las celdas (y cárcavas) que no están en el fichero de suelos o no tienen capas
+        #Sin el fichero de celdas (o si TopAGNPS lo va a volver a crear) no se comprueba nada
+        celdas_suelo = ids("Cell Data",["Soil_ID"])
+        suelos_usados = union(celdas_suelo, ids("Ephemeral Gully Data",["Soil_ID"])) if celdas_suelo is not None else None
+        #Quién los usa: las celdas, o las celdas y las cárcavas efímeras si estas usan alguno más
+        quien_suelos = "the cells" if suelos_usados is None or suelos_usados <= celdas_suelo else "the cells and ephemeral gullies"
+        suelos = ids("Soil Data",["Soil_ID"])
+        capas = ids("Soil Layer Data",["Soil_ID"])
+        if suelos_usados is None:
+            resumenes["soils"].append((None, "The soils used by the cells will be checked after TopAGNPS creates the cells."
+                                       if de_topagnps["Cell Data"] and ejecuta_top else
+                                       "The soils used by the cells will be checked when the cell file exists."))
+        elif suelos is not None:
+            faltan = suelos_usados - suelos
+            if faltan:
+                anotar("soils","warning", f"{len(faltan)} of the {len(suelos_usados)} soils used by {quien_suelos} are not in the soil file: {lista(faltan)}.")
+            else:
+                anotar("soils","ok", (f"The {len(suelos_usados)} soils used by {quien_suelos} are in the soil file." if len(suelos_usados) != 1 else f"The soil used by {quien_suelos} is in the soil file."))
+            if capas is not None:
+                sin_capas = (suelos_usados & suelos) - capas
+                if sin_capas:
+                    anotar("soils","warning", f"Soils without layers in the soil layer file: {lista(sin_capas)}.")
+
+        #Land management: campos usados por las celdas -> Management Field -> Management Schedule
+        celdas_manejo = ids("Cell Data",["Mgmt_Field_ID"])
+        campos_usados = union(celdas_manejo, ids("Ephemeral Gully Data",["Mgmt_Field_ID"])) if celdas_manejo is not None else None
+        quien_campos = "the cells" if campos_usados is None or campos_usados <= celdas_manejo else "the cells and ephemeral gullies"
+        campos = ids("Management Field Data",["Field_ID"])
+        if campos_usados is not None and campos is not None:
+            faltan = campos_usados - campos
+            if faltan:
+                anotar("management","warning", f"{len(faltan)} of the {len(campos_usados)} management fields used by {quien_campos} are not in the management field file: {lista(faltan)}.")
+            else:
+                anotar("management","ok", (f"The {len(campos_usados)} management fields used by {quien_campos} are in the management field file." if len(campos_usados) != 1 else f"The management field used by {quien_campos} is in the management field file."))
+        calendarios_usados = ids("Management Field Data",["Mgmt_Schd_ID"])
+        calendarios = ids("Management Schedule Data",["Mgmt_Schd_ID"])
+        if calendarios_usados is not None and calendarios is not None:
+            faltan = calendarios_usados - calendarios
+            if faltan:
+                anotar("management","warning", f"Schedules used by the management fields but not in the management schedule file: {lista(faltan)}.")
+        usos_calendario = []
+        for origen, columnas, destino in DEPENDENCIAS_PROCESAMIENTO:
+            usados = ids(origen, columnas)
+            if not usados:
+                continue
+            nombre_ids = self.NOMBRES_IDS_PROCESAMIENTO.get(destino, "IDs")
+            e_destino = ENTRADA_POR_SECCION[destino]
+            tarjeta_destino = e_destino.tarjeta or "management"
+            quien = ENTRADA_POR_SECCION[origen].etiqueta.lower()
+            if origen == "Management Schedule Data":
+                usos_calendario.append(f"{nombre_ids} ({lista(usados, 4)})")
+            definidos = ids(destino, [e_destino.columnas[0]])
+            if definidos is None:
+                continue
+            faltan = usados - definidos
+            if faltan:
+                texto_falta = (f"The {quien} file uses {nombre_ids} that are not in the {e_destino.etiqueta.lower()} "
+                               f"file: {lista(faltan)}. Add them with its table button.")
+                anotar(tarjeta_destino, "warning", texto_falta)
+                #El icono de la fila de ese fichero también avisa (antes seguía en verde)
+                nivel_fila, _, visible_fila = filas[destino]
+                if self.GRAVEDAD_ESTADO[nivel_fila] < self.GRAVEDAD_ESTADO["warning"]:
+                    filas[destino] = ("warning", texto_falta, visible_fila)
+        if usos_calendario:
+            resumenes["management"].append((None, "The schedules use: " + "; ".join(usos_calendario) + "."))
+
+        #Curvas de crecimiento: al menos un registro por cultivo (máximo 24, seguidos)
+        def avisar_fila(seccion, texto):
+            nivel_fila, _, visible_fila = filas[seccion]
+            if self.GRAVEDAD_ESTADO[nivel_fila] < self.GRAVEDAD_ESTADO["warning"]:
+                filas[seccion] = ("warning", texto, visible_fila)
+        crecimiento = ids("Crop Growth Data",["Crop_Growth_ID"])
+        if crecimiento is not None:
+            necesitan = ids("Crop Data",["Crop_ID"]) or ids("Management Schedule Data",["New_Crop_ID"]) or set()
+            sin_curva = necesitan - crecimiento
+            if sin_curva:
+                texto = (f"Crops without growth records in the crop growth file: {lista(sin_curva)}. Each crop needs at "
+                         "least one (root mass, canopy cover and rainfall height every 15 days from planting).")
+                anotar("management", "warning", texto)
+                avisar_fila("Crop Growth Data", texto)
+            for texto in procesamiento_inputs.problemas_crecimiento(rutas["Crop Growth Data"]):
+                anotar("management", "warning", texto)
+                avisar_fila("Crop Growth Data", texto)
+
+        #Climate: periodo del clima diario y si la simulación cae dentro
+        inicio, fin = self.fechas_simulacion()
+        periodo = None
+        if existe["CLIMATE DATA - DAILY"]:
+            periodo = procesamiento_inputs.periodo_clima_diario(rutas["CLIMATE DATA - DAILY"])
+            if periodo is None:
+                anotar("climate","warning", "No valid dates (Month, Day, Year) were found in the daily climate file.")
+            else:
+                primero, ultimo, dias = periodo
+                resumenes["climate"].append((None, f"Daily data from {primero:%d/%m/%Y} to {ultimo:%d/%m/%Y} ({dias} days)."))
+                if (inicio and inicio < primero) or (fin and fin > ultimo):
+                    anotar("climate","warning", "The simulation period is not fully covered by the daily climate data.")
+
+        #Simulation: valores que AnnAGNPS exige en SIMULATION PERIOD DATA (vacíos, se para con "This required parameter
+        #cannot be blank"). Con un proyecto abierto y clima, completar_rusle_simulacion los pone solos
+        if existe["Simulation Period Data"]:
+            sim = procesamiento_inputs.valores_primera_fila(rutas["Simulation Period Data"]) or {}
+            vacios = [c for c in self.COLUMNAS_RUSLE if not sim.get(c, "").strip()]
+            if not inicio:
+                vacios.insert(0, "Simulation_Begin (start date)")
+            if vacios:
+                anotar("simulation", "error", "Required by AnnAGNPS and empty in the simulation period file: "
+                       f"{', '.join(vacios)}. The RUSLE values (Rainfall_Fctr, 10-Year_EI, EI_Number) are estimated "
+                       "from the daily climate as soon as it is set in the Climate card; or write them with the table "
+                       "button of the simulation period.")
+            try:
+                ei_numero = int(float(sim.get("EI_Number", "") or 0))
+            except ValueError:
+                ei_numero = 0
+            if ei_numero > 149 and not existe["EI Pct Data"]:
+                anotar("climate", "error", f"EI_Number is {ei_numero} in the simulation period file: values above 149 "
+                       "need the EI percentage file (the 24 cumulative EI percentages of the year), which is not set.")
+
+        #Simulation: fechas y opciones de salida
+        if inicio and fin and inicio > fin:
+            anotar("simulation","error", "The simulation start is after the simulation end.")
+        elif inicio and fin:
+            resumenes["simulation"].append((None, f"{(fin - inicio).days + 1} days of simulation."))
+        if periodo and inicio and fin and (inicio, fin) == (periodo[0], periodo[1]):
+            resumenes["simulation"].append(("info", "The simulation covers the whole period of the daily climate data "
+                "(the management schedules repeat as rotations, so they don't limit it). Change the dates if you want "
+                "a shorter period."))
+        if self.campos_proc_editados or self.campos_proc_automaticos:
+            resumenes["simulation"].append(("info", "The values of this card will be written to their files when you press Execute."))
+        salidas = [e for e in ENTRADAS_PROCESAMIENTO if e.seccion.startswith("Output Options") and getattr(self.inputs, e.linea).text().strip()]
+        self.dlg.lbl_proc_outputs.setText(f"{len(salidas)} files set" if salidas else "No files set (AnnAGNPS defaults)")
+        if hasattr(self, "casillas_salidas_visor") and not self.salidas_visor_marcadas():
+            resumenes["simulation"].append(("warning", "No result is checked for the Outputs window: AnnAGNPS will only "
+                "write the average annual results, and Runoff, Sediment and the nutrients will be empty there."))
+
+        for tarjeta in self.TARJETAS_PROCESAMIENTO:
+            tarjetas[tarjeta] = (nivel_tarjeta[tarjeta], resumenes[tarjeta])
+        return filas, tarjetas, problemas, rutas, existe
+
+    def icono_estado(self, etiqueta, nivel, ayuda=""):
+        if nivel is None:
+            etiqueta.clear()
+        else:
+            ruta = os.path.join(self.plugin_directory, "images", self.ICONOS_ESTADO_PROCESAMIENTO[nivel])
+            etiqueta.setPixmap(QIcon(ruta).pixmap(14,14))
+        etiqueta.setToolTip(ayuda)
+
+    def actualizar_tarjetas_procesamiento(self):
+        #Estados, resúmenes y campos de las tarjetas de la pestaña Processing
+        if not hasattr(self, "filas_procesamiento"):
+            return
+        try:
+            filas, tarjetas, _, rutas, existe = self.analizar_inputs_procesamiento()
+        except Exception as e:
+            QgsMessageLog.logMessage(f"Processing cards could not be updated: {e}", "QAnnAGNPS", Qgis.Warning)
+            return
+        fechas_cambiadas = self.cargar_campos_procesamiento(rutas, existe)
+        #Con un proyecto abierto, lo de la tarjeta Simulation se escribe ya en sus ficheros (y se crean si faltan)
+        escritos = self.escribir_campos_procesamiento_ya()
+        if escritos:
+            rutas_antes = rutas
+            try:
+                filas, tarjetas, _, rutas, existe = self.analizar_inputs_procesamiento()
+            except Exception as e:
+                QgsMessageLog.logMessage(f"Processing cards could not be updated: {e}", "QAnnAGNPS", Qgis.Warning)
+                return
+            #Un fichero adoptado (ya estaba en Processing_inputs) se lee ahora
+            if rutas != rutas_antes:
+                self.cargar_campos_procesamiento(rutas, existe)
+                if self.escribir_campos_procesamiento_ya():
+                    filas, tarjetas, _, rutas, existe = self.analizar_inputs_procesamiento()
+        elif fechas_cambiadas:
+            #Han cambiado las fechas puestas desde el clima: los resúmenes se calculan otra vez con ellas
+            try:
+                filas, tarjetas, _, rutas, existe = self.analizar_inputs_procesamiento()
+            except Exception as e:
+                QgsMessageLog.logMessage(f"Processing cards could not be updated: {e}", "QAnnAGNPS", Qgis.Warning)
+                return
+        for seccion, fila in self.filas_procesamiento.items():
+            nivel, ayuda, visible = filas[seccion]
+            self.icono_estado(fila["estado"], nivel, ayuda)
+            fila["linea"].setToolTip(ayuda or fila["linea"].toolTip())
+            fila["linea"].setCursorPosition(0)
+            fila["widget"].setVisible(visible)
+        colores = {"ok":"#2e6b34","info":"#3f6ea5","warning":"#8a5300","error":"#c0392b"}
+        for tarjeta, (nivel, resumen) in tarjetas.items():
+            self.icono_estado(getattr(self.dlg, f"lbl_estado_{tarjeta}"), nivel,
+                              "Everything set" if nivel == "ok" else ("See the marked files" if nivel else ""))
+            etiqueta = getattr(self.dlg, f"lbl_resumen_{tarjeta}")
+            textos = [f'<span style="color:{colores[n]};">{html.escape(t)}</span>' if n in colores else html.escape(t) for n, t in resumen]
+            etiqueta.setText("<br>".join(textos))
+            etiqueta.setVisible(bool(textos))
+
+    def valores_pendientes_procesamiento(self):
+        #{sección: {columna: texto}} de los campos de Simulation editados por el usuario o puestos desde el clima
+        #(se escriben al ejecutar)
+        valores = {}
+        for nombre, seccion, columnas, tipo in CAMPOS_PROCESAMIENTO:
+            if nombre not in getattr(self, "campos_proc_editados", ()) and nombre not in getattr(self, "campos_proc_automaticos", ()):
+                continue
+            widget = getattr(self.dlg, nombre)
+            if tipo == "fecha":
+                if widget.date() == widget.minimumDate():
+                    continue
+                fecha = widget.date()
+                textos = [str(fecha.month()), str(fecha.day()), str(fecha.year())]
+            elif tipo == "unidades":
+                textos = ["1" if widget.currentIndex() == 0 else "0"]
+            else:
+                textos = [widget.text().strip()]
+            valores.setdefault(seccion, {}).update(dict(zip(columnas, textos)))
+        return valores
+
+    def guardar_campos_procesamiento(self):
+        """Writes the edited Simulation fields into their files (sim_period.csv, annaid.csv, watershed_data.csv),
+        keeping every other column as it is. Called when executing, not while typing. If a file isn't set it's
+        created in Processing_inputs with its default name (asking first if a file with that name is already there).
+        Returns False if the execution has to stop."""
+        valores = self.valores_pendientes_procesamiento()
+        self.completar_rusle_simulacion(valores)
+        for seccion, columnas in valores.items():
+            e = ENTRADA_POR_SECCION[seccion]
+            linea = getattr(self.inputs, e.linea)
+            nuevos = {}
+            if linea.text().strip() == "":
+                ruta = os.path.join(self.direccion, "Processing_inputs", e.carpeta, e.fichero)
+                if os.path.exists(ruta) and os.path.getsize(ruta) > 0:
+                    respuesta = QMessageBox.question(self.dlg, "AnnAGNPS input file",
+                        f"The {e.etiqueta.lower()} file is not set, but this file already exists:\n{ruta}\n\n"
+                        "Use it? The values of the Processing tab will be written into it.",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
+                    if respuesta != QMessageBox.StandardButton.Yes:
+                        return False
+                else:
+                    nuevos = dict(VALORES_FICHERO_NUEVO.get(seccion, {}))
+            else:
+                ruta = self.ruta_input_procesamiento(e)
+                if ruta is None or not os.path.isfile(ruta):
+                    self.warning_message(f"Error Input data\nThe {e.etiqueta.lower()} file was not found:\n{ruta or linea.text()}", tipo="error")
+                    return False
+            try:
+                procesamiento_inputs.escribir_valores_fila(ruta, e.columnas, {**nuevos, **columnas})
+            except Exception as error:
+                self.warning_message(f"Error Input data\nCould not write {ruta}\nReason: {error}", tipo="error")
+                return False
+            if linea.text().strip() == "":
+                linea.setText(ruta)
+        self.campos_proc_editados.clear()
+        self.campos_proc_automaticos = set()
+        self.programar_actualizacion_tarjetas()
+        return True
+
+    def centro_cuenca_latlon(self):
+        """(latitude, longitude) of the centre of the watershed (centroid of the cells created by TopAGNPS in the
+        project's Preprocessing_outputs), or None. Kept while the cell file doesn't change (the cards are updated
+        often and the raster can be big)"""
+        salidas = os.path.join(getattr(self, "direccion", ""), "Preprocessing_outputs")
+        ruta = os.path.join(salidas, "AnnAGNPS_Cell_IDs.asc")
+        try:
+            clave = (ruta, os.path.getmtime(ruta))
+        except OSError:
+            return None
+        guardado = getattr(self, "_centro_cuenca", None)
+        if guardado and guardado[0] == clave:
+            return guardado[1]
+        resultado = None
+        try:
+            centro = centroide_celdas(ruta)
+            crs = self.crs_salidas_topagnps(salidas)
+            if centro is not None and crs.isValid():
+                punto = QgsCoordinateTransform(crs, QgsCoordinateReferenceSystem("EPSG:4326"),
+                                               QgsProject.instance()).transform(QgsPointXY(*centro))
+                if -90 <= punto.y() <= 90 and -180 <= punto.x() <= 180:
+                    resultado = (round(punto.y(), 6), round(punto.x(), 6))
+        except Exception as e:
+            QgsMessageLog.logMessage(f"The centre of the watershed could not be calculated: {e}", "QAnnAGNPS", Qgis.Warning)
+        self._centro_cuenca = (clave, resultado)
+        return resultado
+
+    COLUMNAS_RUSLE = ("Rainfall_Fctr", "10-Year_EI", "EI_Number")
+
+    def rusle_clima_proyecto(self):
+        """procesamiento_inputs.rusle_desde_clima of the daily climate set in Processing (SI units), or None. Kept
+        while the climate file doesn't change"""
+        ruta = self.ruta_input_procesamiento(ENTRADA_POR_SECCION["CLIMATE DATA - DAILY"])
+        try:
+            clave = (ruta, os.path.getmtime(ruta))
+        except (OSError, TypeError):
+            return None
+        guardado = getattr(self, "_rusle_clima", None)
+        if guardado and guardado[0] == clave:
+            return guardado[1]
+        try:
+            resultado = procesamiento_inputs.rusle_desde_clima(ruta)
+        except Exception as e:
+            QgsMessageLog.logMessage(f"The RUSLE climate values could not be estimated: {e}", "QAnnAGNPS", Qgis.Warning)
+            resultado = None
+        self._rusle_clima = (clave, resultado)
+        return resultado
+
+    def completar_rusle_simulacion(self, valores):
+        """Adds to valores ({section: {column: text}}, what escribir_campos_procesamiento_ya writes) the values that
+        AnnAGNPS requires in SIMULATION PERIOD DATA and are empty in sim_period.csv (it stopped with "Parameter =
+        10-yr EI ... This required parameter cannot be blank"): Rainfall_Fctr, 10-Year_EI and EI_Number, estimated
+        from the daily climate (procesamiento_inputs.rusle_desde_clima). EI_Number is then EI_NUMBER_PROPIO (own
+        distribution), with the EI percentages of the climate in ei_percentage.csv if no EI percentage file is set.
+        Values already in the file are never changed"""
+        e_sim = ENTRADA_POR_SECCION["Simulation Period Data"]
+        ruta_sim = self.ruta_input_procesamiento(e_sim)
+        existe_sim = bool(ruta_sim) and os.path.isfile(ruta_sim)
+        if not existe_sim and "Simulation Period Data" not in valores:
+            return
+        actuales = (procesamiento_inputs.valores_primera_fila(ruta_sim) if existe_sim else None) or {}
+        actuales = {**actuales, **valores.get("Simulation Period Data", {})}
+        faltan = [c for c in self.COLUMNAS_RUSLE if not str(actuales.get(c, "")).strip()]
+        if not faltan:
+            return
+        rusle = self.rusle_clima_proyecto()
+        if rusle is None:
+            return
+        #Unidades del fichero: su Input_Units_Code; vacío, el Input_Units de annaid.csv; vacío, inglés (0)
+        codigo = procesamiento_inputs.normalizar_id(actuales.get("Input_Units_Code", ""))
+        if not codigo and not existe_sim:
+            codigo = procesamiento_inputs.VALORES_FICHERO_NUEVO["Simulation Period Data"].get("Input_Units_Code", "")
+        if not codigo:
+            ruta_id = self.ruta_input_procesamiento(ENTRADA_POR_SECCION["AnnAGNPS ID"])
+            id_valores = (procesamiento_inputs.valores_primera_fila(ruta_id) if ruta_id and os.path.isfile(ruta_id) else None) or {}
+            codigo = procesamiento_inputs.normalizar_id(id_valores.get("Input_Units", "")) or "0"
+        factor = 1.0 if codigo == "1" else 1.0 / procesamiento_inputs.R_INGLES_A_SI
+        def numero(x):
+            return f"{x:.2f}" if x >= 1 else f"{x:.4g}"
+        nuevos = {}
+        if "Rainfall_Fctr" in faltan:
+            nuevos["Rainfall_Fctr"] = numero(rusle["R"] * factor)
+        if "10-Year_EI" in faltan:
+            nuevos["10-Year_EI"] = numero(rusle["EI10"] * factor)
+        if "EI_Number" in faltan:
+            nuevos["EI_Number"] = str(procesamiento_inputs.EI_NUMBER_PROPIO)
+            #La distribución propia va en EI PERCENTAGE DATA: si no hay fichero puesto, se crea con la del clima
+            e_ei = ENTRADA_POR_SECCION["EI Pct Data"]
+            ruta_ei = self.ruta_input_procesamiento(e_ei)
+            if not (ruta_ei and os.path.isfile(ruta_ei)):
+                valores.setdefault("EI Pct Data", {}).update(
+                    {c: f"{v:.2f}" for c, v in zip(procesamiento_inputs.ei_per_col, rusle["pct"])})
+        valores.setdefault("Simulation Period Data", {}).update(nuevos)
+        QgsMessageLog.logMessage(
+            f"sim_period.csv: {', '.join(f'{c} = {v}' for c, v in nuevos.items())} estimated from the daily climate "
+            f"(mean annual precipitation {rusle['P']:.0f} mm, {rusle['anios']:.0f} years).", "QAnnAGNPS", Qgis.Info)
+
+    def escribir_campos_procesamiento_ya(self):
+        """With a project open, writes the Simulation fields (edited or automatic) into their files right away,
+        instead of waiting for Execute: sim_period.csv, annaid.csv and watershed_data.csv are created in
+        Processing_inputs (and set in their rows) if they aren't set. Without dialogs: if a file with the default
+        name is already in Processing_inputs it is set in its row and read (its values win over the automatic
+        ones); errors only go to the log. Returns True if anything was written or set (the cards are updated
+        again then)"""
+        direccion = getattr(self, "direccion", "")
+        if not direccion or not os.path.isdir(direccion):
+            return False
+        #Recién cambiado de proyecto: primero se ponen los ficheros que tenía (temporizador_restaurar_ficheros), que
+        #al terminar vuelven a actualizar las tarjetas; si no, se crearían ficheros nuevos antes de ponerse los suyos
+        temporizador = getattr(self, "temporizador_restaurar_ficheros", None)
+        if temporizador is not None and temporizador.isActive():
+            return False
+        cambiado = False
+        valores = self.valores_pendientes_procesamiento()
+        #Latitude/Longitude de watershed_data.csv (solo para los informes de AnnAGNPS): el centro de la cuenca si están
+        #vacías y, tras cada ejecución de TopAGNPS (actualizar_centro_cuenca), aunque tengan valores: la cuenca es otra
+        e_cuenca = ENTRADA_POR_SECCION["Watershed Data"]
+        ruta_cuenca = self.ruta_input_procesamiento(e_cuenca)
+        actuales = (procesamiento_inputs.valores_primera_fila(ruta_cuenca) if ruta_cuenca and os.path.isfile(ruta_cuenca) else None) or {}
+        tras_topagnps = getattr(self, "actualizar_centro_cuenca", False)
+        if tras_topagnps or not actuales.get("Latitude") or not actuales.get("Longitude"):
+            centro = self.centro_cuenca_latlon()
+            if centro is not None and (actuales or "Watershed Data" in valores or not getattr(self.inputs, e_cuenca.linea).text().strip()):
+                nuevo = {"Latitude": f"{centro[0]:.6f}", "Longitude": f"{centro[1]:.6f}"}
+                if any(procesamiento_inputs.normalizar_id(actuales.get(c, "")) != procesamiento_inputs.normalizar_id(v)
+                       for c, v in nuevo.items()) or not actuales:
+                    valores.setdefault("Watershed Data", {}).update(nuevo)
+                #Hecho (o ya estaba ese centro): no se vuelve a forzar hasta la siguiente ejecución de TopAGNPS
+                self.actualizar_centro_cuenca = False
+        self.completar_rusle_simulacion(valores)
+        for seccion, columnas in valores.items():
+            e = ENTRADA_POR_SECCION[seccion]
+            linea = getattr(self.inputs, e.linea)
+            nombres = {n for n, s, _, _ in CAMPOS_PROCESAMIENTO if s == seccion}
+            nuevos = {}
+            if linea.text().strip() == "":
+                ruta = os.path.join(direccion, "Processing_inputs", e.carpeta, e.fichero)
+                if os.path.exists(ruta) and os.path.getsize(ruta) > 0:
+                    #Ya hay un fichero del proyecto con ese nombre: se pone en su fila y en la siguiente vuelta se leen
+                    #sus valores (lo editado sigue pendiente y se escribe en él)
+                    self.poner_fichero_procesamiento(linea, ruta)
+                    self.campos_proc_automaticos -= nombres
+                    cambiado = True
+                    continue
+                nuevos = dict(VALORES_FICHERO_NUEVO.get(seccion, {}))
+            else:
+                ruta = self.ruta_input_procesamiento(e)
+                if ruta is None or not os.path.isfile(ruta):
+                    continue
+            try:
+                os.makedirs(os.path.dirname(ruta), exist_ok=True)
+                procesamiento_inputs.escribir_valores_fila(ruta, e.columnas, {**nuevos, **columnas})
+            except Exception as error:
+                QgsMessageLog.logMessage(f"Could not write {ruta}: {error}", "QAnnAGNPS", Qgis.Warning)
+                continue
+            if linea.text().strip() == "":
+                self.poner_fichero_procesamiento(linea, ruta)
+            self.campos_proc_editados -= nombres
+            self.campos_proc_automaticos -= nombres
+            cambiado = True
+        return cambiado
+
+    def campos_procesamiento_para_guardar(self):
+        #Campos de Simulation editados y aún no escritos en sus ficheros, para el fichero del proyecto (vacío: el del fichero)
+        datos = {}
+        for nombre, _, _, tipo in CAMPOS_PROCESAMIENTO:
+            widget = getattr(self.dlg, nombre)
+            texto = ""
+            if nombre in self.campos_proc_editados:
+                if tipo == "fecha":
+                    texto = "" if widget.date() == widget.minimumDate() else widget.date().toString("yyyy-MM-dd")
+                elif tipo == "unidades":
+                    texto = "SI" if widget.currentIndex() == 0 else "English"
+                else:
+                    texto = widget.text()
+            datos["proc_" + nombre] = texto
+        #Casillas de los resultados de la ventana Outputs ("-": ninguna marcada)
+        if hasattr(self, "casillas_salidas_visor"):
+            datos["proc_salidas_visor"] = ";".join(self.salidas_visor_marcadas()) or "-"
+        return datos
+
+    def restaurar_campos_procesamiento(self, datos):
+        #Al cargar un proyecto: lo guardado en campos_procesamiento_para_guardar vuelve a quedar pendiente de escribir
+        for nombre, _, _, tipo in CAMPOS_PROCESAMIENTO:
+            texto = str(datos.get("proc_" + nombre, "") or "")
+            if texto in ("", "nan"):
+                continue
+            widget = getattr(self.dlg, nombre)
+            self.cargando_campos_proc = True
+            try:
+                if tipo == "fecha":
+                    fecha = QDate.fromString(texto, "yyyy-MM-dd")
+                    if not fecha.isValid():
+                        continue
+                    widget.setDate(fecha)
+                elif tipo == "unidades":
+                    widget.setCurrentIndex(0 if texto == "SI" else 1)
+                else:
+                    widget.setText(texto)
+            finally:
+                self.cargando_campos_proc = False
+            self.campos_proc_editados.add(nombre)
+        #Casillas de los resultados de la ventana Outputs: las del proyecto o, si no las tenía guardadas, todas
+        guardadas = str(datos.get("proc_salidas_visor", "") or "").strip()
+        if guardadas in ("", "nan"):
+            self.poner_salidas_visor()
+        else:
+            self.poner_salidas_visor([c for c in guardadas.split(";") if c and c != "-"])
+        self.programar_actualizacion_tarjetas()
+
+    def texto_problemas_inputs(self, problemas):
+        errores = [t for n, t in problemas if n == "error"]
+        avisos = [t for n, t in problemas if n == "warning"]
+        partes = []
+        if errores:
+            partes.append("Errors:\n" + "\n".join("- " + t for t in errores))
+        if avisos:
+            partes.append("Warnings:\n" + "\n".join("- " + t for t in avisos))
+        return "\n\n".join(partes)
+
+    def mostrar_comprobacion_inputs(self):
+        #Botón "Check inputs": informe de lo que falta o está mal en los ficheros de AnnAGNPS
+        try:
+            _, _, problemas, _, _ = self.analizar_inputs_procesamiento()
+        except Exception as e:
+            self.warning_message(f"Error\nThe inputs could not be checked: {e}", tipo="error")
+            return
+        self.actualizar_tarjetas_procesamiento()
+        errores = sum(1 for n, _ in problemas if n == "error")
+        avisos = sum(1 for n, _ in problemas if n == "warning")
+        if not problemas:
+            self.dlg.lbl_check_inputs.setText("No problems found.")
+            QMessageBox.information(self.dlg, "Check inputs", "All the required files are set, and every file set exists and can be read.")
+            return
+        self.dlg.lbl_check_inputs.setText(f"{errores} error(s), {avisos} warning(s).")
+        QMessageBox.warning(self.dlg, "Check inputs", self.texto_problemas_inputs(problemas))
+
+    def revisar_inputs_antes_de_ejecutar(self):
+        """Before running AnnAGNPS: stops on errors (files set that don't exist or can't be read, wrong simulation
+        dates) and asks whether to run anyway when there are warnings or required files missing."""
+        try:
+            _, _, problemas, _, _ = self.analizar_inputs_procesamiento()
+        except Exception as e:
+            QgsMessageLog.logMessage(f"Inputs could not be checked before executing: {e}", "QAnnAGNPS", Qgis.Warning)
+            return True
+        #Un fichero obligatorio sin poner no impide ejecutar (AnnAGNPS dará su propio error), pero se pregunta
+        errores = [(n, t) for n, t in problemas if n == "error" and "required file not set" not in t]
+        if errores:
+            self.warning_message("Error Input data\nAnnAGNPS can't be run with these input files:\n\n" + self.texto_problemas_inputs(errores), tipo="error")
+            return False
+        resto = [p for p in problemas if p not in errores]
+        if resto:
+            respuesta = QMessageBox.question(self.dlg, "Check inputs",
+                self.texto_problemas_inputs([("warning", t) for _, t in resto]) + "\n\nRun AnnAGNPS anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            return respuesta == QMessageBox.StandardButton.Yes
+        return True
+
     def ejecuciones(self):
+        self.comprobar_ningun_analisis_en_marcha("running TopAGNPS or AnnAGNPS")
+        #Carpeta de trabajo y nombre válidos antes de nada (también al ejecutar solo AnnAGNPS)
+        self.comprobar_proyecto_elegido()
         #Método para las ejecuciones
         self.end_execution = 0
         #Cada ejecución que lanza el usuario empieza en la primera ronda y sin outlet clicado. update() (al clicar
@@ -6984,6 +13020,12 @@ class qannagnps():
         #Es al ejecutar cuando se guarda en TOPAGNPS.csv lo que se haya escrito en "Watershed delineation"
         if self.dlg.cbTop.isChecked() and not self.guardar_campos_preprocesamiento():
             return
+        #Antes de AnnAGNPS se revisan sus ficheros y se escriben los campos de la tarjeta Simulation (fechas, unidades,
+        #nombre de la cuenca) en sus ficheros, igual que los de Preprocessing en los control files
+        if self.dlg.cbAnn.isChecked():
+            self.direccion = str(self.dlg.project.text())+"\\"+self.dlg.name_of_project.text()
+            if not self.revisar_inputs_antes_de_ejecutar() or not self.guardar_campos_procesamiento():
+                return
 
         #Ejecutar
         self.ejecucion_completa()
@@ -7031,6 +13073,17 @@ class qannagnps():
                         agbuf_limpio.to_csv(ruta_agbuf, index=False, float_format='%.5f')
                 except Exception:
                     pass
+
+            #AgBuf con un solo raster (buffer o vegetación) o con un raster que no está en la carpeta: TopAGNPS
+            #pararía con un error poco claro (busca buffer.asc/vegetation.asc), así que se avisa antes
+            error_agbuf = error_agbuf_rasters(self.direccion+"\\Preprocessing_inputs")
+            if error_agbuf:
+                self.warning_message(error_agbuf,tipo="error")
+                self.end_execution = 1
+                return
+            #Módulos opcionales cuyo control file no tiene datos (p. ej. AGBUF.csv sin rasters): no se ejecutan
+            apartar_control_files_vacios(self.direccion+"\\Preprocessing_inputs")
+            self.show_existing_control_files()
 
             #CRS en el que se trabaja: el del DEM (es en el que TopAGNPS lee las coordenadas del outlet y en el que salen
             #las celdas). Antes era el del proyecto de QGIS: si no coincidía con el del DEM, el outlet clicado se guardaba
@@ -7150,7 +13203,7 @@ class qannagnps():
                 #que se quedaba abierto en Excel y hacía fallar la siguiente ejecución)
                 self.warning_message(f"TopAGNPS has stopped with an error\n\n{errores}\n\n"
                     "The full TopAGNPS messages are in TopAGNPS_err.csv and TopAGNPS_log.csv, in the Preprocessing_outputs "
-                    "folder of the project.",tipo="error")
+                    "folder of the project.",tipo="error",fichero=self.ficheros_mensajes_topagnps("TOPAGNPS_err.CSV"))
                 #Este return es para parar el codigo
                 return
             
@@ -7169,7 +13222,8 @@ class qannagnps():
                     except Exception as e:
                         #Los outputs de TopAGNPS se guardan en Preprocessing_outputs
                         self.save_files_preprocessing_in_folder()
-                        self.warning_message(str(e),tipo="error")
+                        self.warning_message(str(e),tipo="error",fichero=self.ficheros_mensajes_topagnps("TOPAGNPS_err.CSV")
+                                             + self.ficheros_mensajes_topagnps("TOPAGNPS_log.CSV"))
                         return
                     #Return porque dentro del add_coordinates_to_topagnps_control_file ya se ejecuta de nuevo y no hay que seguir con el código
                     return
@@ -7187,11 +13241,21 @@ class qannagnps():
                     consejo = (f"\n\nDEMPROC is {str(demproc).strip()} in the TopAGNPS control file: with that value TopAGNPS only "
                                "processes the DEM and/or the stream network, without the cells. Set DEMPROC to 0 in \"Modify "
                                "Control Files\" (or leave it empty) to generate them.")
-                self.warning_message("TopAGNPS has not generated the cells of the watershed\n\n"
+                self.warning_message(fichero=self.ficheros_mensajes_topagnps("TOPAGNPS_log.CSV"),message=
+                    "TopAGNPS has not generated the cells of the watershed\n\n"
                     f"Missing: {', '.join(faltan)}.{consejo}\n\n"
                     "Check the TopAGNPS messages in TopAGNPS_log.csv and TopAGNPS_wrn.csv, in the Preprocessing_outputs "
                     "folder of the project.",tipo="error")
                 return
+
+            #Si la cuenca llega al borde del DEM, seguramente está cortada: le falta lo que queda fuera del DEM y
+            #TopAGNPS no lo dice. Pasa sobre todo con un DEM descargado de una zona demasiado pequeña
+            if descarga_dem.cuenca_toca_borde(fichero("AnnAGNPS_Cell_IDs.asc")):
+                self.warning_message("The watershed reaches the edge of the DEM\n\nSome cells of the watershed are on the "
+                    "border of the DEM, so part of the watershed upstream of the outlet is probably outside it and has "
+                    "been cut off. The results would then be for a smaller watershed than the real one.\n\nUse a DEM "
+                    "that covers the whole watershed (\"Download DEM of an area...\" with a larger area or margin), or "
+                    "check that the outlet is where you want it.")
 
             #VALORES DEL TAMAÑO DE PIXEL
             #FILENAME es solo el nombre del DEM: hay que leerlo de Preprocessing_inputs (con la ruta relativa no se encontraba,
@@ -7206,15 +13270,20 @@ class qannagnps():
             try:
                 self.add_soil_and_management_cell()
             except Exception as e:
+                self.cerrar_progreso_suelo()
                 #Los outputs de TopAGNPS se guardan en Preprocessing_outputs
                 self.save_files_preprocessing_in_folder()
                 self.warning_message(str(e),tipo="error")
                 return
+            finally:
+                self.cerrar_progreso_suelo()
             
             
             #Mensaje de éxito si se ha ejecutado TOPAGNPS con éxito si no se ha escogido ejecutar AnnAGNPS
             if not self.dlg.cbAnn.isChecked() and ((not self.dlg.checkBox_2.isChecked() and self.ejecucion_condicion == 0)or (self.dlg.checkBox_2.isChecked() and self.ejecucion_condicion == 1)):
-                self.warning_message("Preprocessing executed successfully!",tipo="success")
+                self.warning_message("Preprocessing executed successfully!\n\nThe watershed layers created by TopAGNPS (cells, "
+                    "reaches, boundary...) can be added to the map from the TopAGNPS Outputs tab of the Outputs window.",
+                    tipo="success",accion=(" View TopAGNPS outputs", lambda: self.outputs("topagnps")))
             #Mensaje para que selecciones las coordenadas
             if not self.dlg.cbAnn.isChecked() and self.dlg.checkBox_2.isChecked() and self.ejecucion_condicion == 0:
                 self.iface.messageBar().pushMessage("Coordinate selection", "Please move the mouse to the outlet and click on it",level=Qgis.MessageLevel.Info)
@@ -7224,8 +13293,17 @@ class qannagnps():
             
             #Los outputs de TopAGNPS se guardan en Preprocessing_outputs
             self.save_files_preprocessing_in_folder()
-            
-            
+
+            #Nueva cuenca: Latitude/Longitude de watershed_data.csv pasan a ser su centro (aunque ya tuvieran valores),
+            #antes de ejecutar AnnAGNPS si también se ejecuta
+            self.actualizar_centro_cuenca = True
+            try:
+                if self.escribir_campos_procesamiento_ya():
+                    self.programar_actualizacion_tarjetas()
+            except Exception as e:
+                QgsMessageLog.logMessage(f"The centre of the watershed could not be written: {e}", "QAnnAGNPS", Qgis.Warning)
+
+
         #EJECUCIÓN DE ANNAGNPS
         if self.dlg.cbAnn.isChecked():
             
@@ -7238,6 +13316,11 @@ class qannagnps():
             #here instead of running AnnAGNPS without a master file (or with a stale one)
             if self.end_execution:
                 return
+            #Output Options de los resultados de la ventana Outputs (casillas de la tarjeta Simulation)
+            try:
+                self.activar_salidas_visor(self.direccion+"\\Processing_inputs")
+            except Exception as e:
+                QgsMessageLog.logMessage(f"The Output Options for the Outputs window could not be set: {e}", "QAnnAGNPS", Qgis.Warning)
 
             #Clear any leftover Processing_outputs from a previous execution first, so a file that
             #isn't regenerated this time doesn't keep looking like a valid, current result
@@ -7267,7 +13350,8 @@ class qannagnps():
                 #El error se enseña en una ventana (antes salía 10 segundos en la barra de mensajes y se abría el csv,
                 #que se quedaba abierto en Excel y hacía fallar la siguiente ejecución)
                 self.warning_message(f"AnnAGNPS has stopped with an error\n\n{errores}\n\n"
-                    "All the AnnAGNPS messages are in AnnAGNPS_LOG_Error.csv, in the Processing_outputs folder of the project.",tipo="error")
+                    "All the AnnAGNPS messages are in AnnAGNPS_LOG_Error.csv, in the Processing_outputs folder of the project.",tipo="error",
+                    fichero=[self.direccion+"\\Processing_outputs\\AnnAGNPS_LOG_Error.csv", ruta_error])
                 #Este return es para parar el codigo
                 return
 
@@ -7283,13 +13367,39 @@ class qannagnps():
             self.save_files_processing_in_folder()
             
             #Warning message
-            self.warning_message("Processing executed successfully!",tipo="success")
+            self.warning_message("Processing executed successfully!\n\nThe maps and graphs of the results are in the Outputs "
+                "window (also the Outputs button of the QGIS toolbar). The files are in the Processing_outputs folder of the "
+                "project.",tipo="success",accion=(" AnnAGNPS outputs", lambda: self.outputs("annagnps")))
             
             
         
+    def ficheros_mensajes_topagnps(self, nombre):
+        #Dónde puede estar un fichero de mensajes de TopAGNPS: en Preprocessing_outputs (se mueve ahí tras la ejecución)
+        #o todavía en Preprocessing_inputs
+        return [self.direccion+"\\Preprocessing_outputs\\"+nombre, self.direccion+"\\Preprocessing_inputs\\"+nombre]
+
+    def abrir_fichero_errores(self):
+        """Opens a copy (in the temporary folder) of the file with the messages of the model shown by warning_message.
+        A copy because Excel locks the file it opens, and the next execution has to move or delete the project's one"""
+        ruta = getattr(self, "fichero_errores_aviso", None)
+        if not ruta or not os.path.isfile(ruta):
+            self.iface.messageBar().pushMessage("QAnnAGNPS", "The file with the messages of the model no longer exists.",
+                                                level=Qgis.Warning, duration=6)
+            return
+        carpeta = os.path.join(tempfile.gettempdir(), "QAnnAGNPS")
+        os.makedirs(carpeta, exist_ok=True)
+        raiz, extension = os.path.splitext(os.path.basename(ruta))
+        copia = os.path.join(carpeta, f"{raiz}_{time.strftime('%Y%m%d_%H%M%S')}{extension}")
+        try:
+            shutil.copyfile(ruta, copia)
+            os.startfile(copia)
+        except OSError as e:
+            self.iface.messageBar().pushMessage("QAnnAGNPS", f"The file could not be opened: {e}", level=Qgis.Warning, duration=8)
+
     def quitar_capa_reaches_outlet(self):
         """Method to remove the temporary 'reaches' layer used to click the outlet, and restore the
         visibility the other layers had before it was added"""
+        self.quitar_cuenca_salida()
         layer_id = getattr(self, "capa_reaches_outlet_id", None)
         if layer_id and QgsProject.instance().mapLayer(layer_id) is not None:
             QgsProject.instance().removeMapLayer(layer_id)
@@ -7456,7 +13566,7 @@ class qannagnps():
             #Se lee la cabecera entera (con DX y DY tiene 6 o 7 líneas): las líneas que empiezan por una palabra
             try:
                 cabecera = {}
-                with open(fichero(nombre_dem)) as asc:
+                with open(fichero(nombre_dem), encoding="ISO-8859-1") as asc:
                     for linea in asc:
                         partes = linea.split()
                         if len(partes) < 2 or not partes[0][:1].isalpha():
@@ -7522,7 +13632,7 @@ class qannagnps():
             convertido = None #cierra el fichero
             raster = None
             #Comprobar que el .asc tiene CELLSIZE (celdas cuadradas) y no DX/DY
-            with open(destino) as asc:
+            with open(destino, encoding="ISO-8859-1") as asc:
                 cabecera = [next(asc).split()[0].lower() for _ in range(5)]
             if "cellsize" not in cabecera:
                 raise Exception("the .asc file was written without square cells (CELLSIZE)")
@@ -7532,20 +13642,37 @@ class qannagnps():
             return False
         progreso_dlg.close()
         if remuestreado:
-            iface.messageBar().pushMessage("DEM converted to .asc",f"TopAGNPS needs square cells: the DEM cells ({tam_x:.3f} x {tam_y:.3f}) were resampled to {min(tam_x, tam_y):.3f} x {min(tam_x, tam_y):.3f}",level=Qgis.MessageLevel.Info,duration = 15)
+            self.warning_message(f"DEM converted to .asc. TopAGNPS needs square cells: the DEM cells ({tam_x:.3f} x {tam_y:.3f}) were resampled to {min(tam_x, tam_y):.3f} x {min(tam_x, tam_y):.3f}", tipo="info")
 
         #Se añade el .asc a QGIS y se elige como DEM (setDirectory actualiza fichero_mdt y FILENAME)
         capa_asc = QgsRasterLayer(destino, os.path.splitext(nombre_asc)[0])
         if not capa_asc.isValid():
             self.warning_message(f"The converted DEM '{destino}' could not be loaded in QGIS",tipo="error")
             return False
-        QgsProject.instance().addMapLayer(capa_asc)
+        self.anadir_capa_ordenada(capa_asc, "dem")
         self.seleccionar_capa_combo(self.dlg.comboBox, capa_asc.id())
         #Por si acaso, se asegura que TOPAGNPS.CSV apunta al nuevo .asc
         control = pd.read_csv(fichero("TOPAGNPS.CSV"),encoding = "ISO-8859-1",delimiter=",")
         asignar_celda(control, "FILENAME", nombre_asc)
         control.to_csv(fichero("TOPAGNPS.CSV"), index=False, float_format='%.5f')
         return True
+
+    @staticmethod
+    def extension_cauces(ruta):
+        """QgsRectangle (in the CRS of the raster) of the cells with channel (value 1) of a stream network raster, or
+        None if it can't be read or has none"""
+        try:
+            raster = gdal.Open(ruta)
+            matriz = raster.GetRasterBand(1).ReadAsArray()
+            x0, dx, _, y0, _, dy = raster.GetGeoTransform()
+            raster = None
+            filas, columnas = np.where(matriz == 1)
+            if filas.size == 0:
+                return None
+            return QgsRectangle(x0 + columnas.min() * dx, y0 + (filas.max() + 1) * dy,
+                                x0 + (columnas.max() + 1) * dx, y0 + filas.min() * dy)
+        except Exception:
+            return None
 
     def add_coordinates_to_topagnps_control_file(self):
         """Method to add coordinates to TOPAGNPS control file"""
@@ -7569,46 +13696,90 @@ class qannagnps():
                 "folder of the project.")
         
         change_coordinates("NETFUL.asc","NETFUL_epsg.asc")
-        layer = QgsRasterLayer(fichero("NETFUL_epsg.asc"),"reaches")
-        QgsProject.instance().addMapLayer(layer)
+        #Red de cauces encima de todas las capas, sin apagar ninguna (el usuario puede estar mirando una ortofoto u
+        #OpenStreetMap): cauces en azul intenso, el resto transparente
+        layer = QgsRasterLayer(fichero("NETFUL_epsg.asc"),"Stream network (click the outlet)")
+        if not layer.crs().isValid():
+            layer.setCrs(QgsCoordinateReferenceSystem(self.epsg))
+        try:
+            clase = QgsPalettedRasterRenderer.Class(1, QColor("#00a2ff"), "Channel")
+            layer.setRenderer(QgsPalettedRasterRenderer(layer.dataProvider(), 1, [clase]))
+        except Exception:
+            pass
+        self.anadir_capa_ordenada(layer, "temporal")
         #Se guarda la capa para quitarla después de clicar el outlet (ver quitar_capa_reaches_outlet)
         self.capa_reaches_outlet_id = layer.id()
-        #Esto es para que se desactiven el resto de las capas y se pueda ver la capa reaches. Se guarda cómo estaban para restaurarlas después
-        root = QgsProject.instance().layerTreeRoot()
         self.visibilidad_antes_outlet = []
-        for child in root.children():
-            if isinstance(child, QgsLayerTreeLayer) and child.layerId() == layer.id():
-                continue
-            self.visibilidad_antes_outlet.append((child, child.itemVisibilityChecked()))
-            child.setItemVisibilityChecked(False)
-        #Se encuadra el mapa en la red de cauces para que se vea entera sin tener que buscarla
-        iface.mapCanvas().setExtent(layer.extent())
-        iface.mapCanvas().refresh()
+        #Se encuadra el mapa en los cauces, en el CRS del mapa (que puede no ser el del DEM, p. ej. con OpenStreetMap)
+        extension = self.extension_cauces(fichero("NETFUL_epsg.asc")) or layer.extent()
+        lienzo = iface.mapCanvas()
+        extension = lienzo.mapSettings().layerExtentToOutputExtent(layer, extension)
+        lienzo.setExtent(extension.buffered(max(extension.width(), extension.height()) * 0.05))
+        lienzo.refresh()
 
         #Se oculta el diálogo para que se vea bien el mapa. Vuelve a aparecer al clicar el outlet (ver update)
         self.dlg.hide()
         self.warning_message("Select the outlet of the watershed\n\n"
-            "The black lines now shown in the map are the channels (the stream network) that TopAGNPS has "
-            "generated from the DEM.\n\n"
+            "The blue lines now shown on top of the map are the channels (the stream network) that TopAGNPS "
+            "has generated from the DEM.\n\n"
             "Click on the point of a channel where the watershed has to end: its outlet. Everything that drains "
             "to that point will be the watershed.\n\n"
-            "Important: the click has to be exactly on a black cell (pixel) of a channel, not on the empty "
-            "area around it. Zoom in with the mouse wheel until you can clearly see the cells of the channel "
-            "before clicking.\n\n"
-            "After the click, the QAnnAGNPS window will appear again and the preprocessing will continue "
+            "Click on a blue cell of a channel (zoom in with the mouse wheel to see the cells). Its watershed is "
+            "drawn on the map: if it continues outside the DEM you can choose another point or download a larger "
+            "DEM before running TopAGNPS.\n\n"
+            "Then the QAnnAGNPS window will appear again and the preprocessing will continue "
             "automatically.",tipo="info")
         #Recordatorio fijo mientras no se clica (se quita en quitar_capa_reaches_outlet)
         self.mensaje_outlet = self.iface.messageBar().pushWidget(
-            self.iface.messageBar().createMessage("Select outlet","Click on a black cell of a channel at the outlet of the watershed (zoom in with the mouse wheel)"),
+            self.iface.messageBar().createMessage("Select outlet","Click on a blue cell of a channel at the outlet of the watershed (zoom in with the mouse wheel)"),
             Qgis.MessageLevel.Info,0)
 
         #Se ejecuta el método para las coordenadas
         self.set_coordinates()
     
+    def cerrar_progreso_suelo(self):
+        """Closes the progress window of add_soil_and_management_cell, if it is open"""
+        ventana = getattr(self, "progreso_suelo", None)
+        if ventana is not None:
+            ventana.close()
+            ventana.deleteLater()
+            self.progreso_suelo = None
+
     def add_soil_and_management_cell(self):
-        """Method to add soil type and management to cell"""
+        """Method to add soil type and management to cell. A progress window shows each step (before, QGIS looked
+        frozen after TopAGNPS while this ran); the caller closes it with cerrar_progreso_suelo"""
         def fichero(nombre):
             return self.direccion+"\\Preprocessing_inputs"+"\\"+nombre
+        #Fases con capa (suelo y/o manejo) que se cruzan con las celdas, para el título "Step N of M" de la ventana
+        n_fases = int(str(self.dlg.lineEdit.text()) == "" and not getattr(self, "omitir_suelo", False)) + \
+                  int(str(self.dlg.lineEdit_2.text()) == "" and not getattr(self, "omitir_manejo", False))
+        #Ventana de progreso (0-50 % el suelo, 50-100 % el manejo)
+        self.cerrar_progreso_suelo()
+        ventana_progreso = QProgressDialog("<p style='font-size:11pt'><b>Adding the soil type and land management "
+                                           "to the cells</b></p><p style='color:#555'>Starting...</p>", None, 0, 100,
+                                           self.dlg)
+        ventana_progreso.setWindowTitle("Preprocessing: soil and management of the cells")
+        ventana_progreso.setMinimumDuration(0)
+        ventana_progreso.setMinimumWidth(460)
+        ventana_progreso.setAutoClose(False)
+        ventana_progreso.setAutoReset(False)
+        ventana_progreso.setValue(0)
+        ventana_progreso.show()
+        self.progreso_suelo = ventana_progreso
+        QApplication.processEvents()
+
+        def avance(valor, texto=None):
+            if texto is not None:
+                ventana_progreso.setLabelText(texto)
+            ventana_progreso.setValue(int(max(0, min(100, valor))))
+            QApplication.processEvents()
+
+        def retroalimentacion(inicio, fin, texto):
+            """Feedback de processing que mueve la barra de inicio a fin mientras corre el algoritmo"""
+            feedback = QgsProcessingFeedback()
+            feedback.progressChanged.connect(lambda p: avance(inicio + (fin - inicio) * p / 100))
+            return feedback
+
         #A esta función le das la capa de celdas y la que se superpone (tipo de suelo o uso) y devuelve el diccionario en el que se muestra a cada celda que valor (de suelo o de uso) le corresponde
         def aplicar(fichero_celdas,fichero_superponer, columna_tipo,numero):
             numero = str(numero) #esto es porque no deja sobreescribir y tengo que crear otra capa por cada ejecución de sensibilidad
@@ -7639,15 +13810,43 @@ class qannagnps():
                 layer.updateFields()
                 return tipos_suelo_dic
 
+            #Progreso: cada capa (suelo, manejo) ocupa su mitad de la ventana de progreso
+            base_progreso = 0 if numero == "1" else 50
+            #Título destacado de la fase (suelo o manejo) encima del paso concreto, para que se vea claro qué se añade a las celdas
+            n_fase = 2 if numero == "2" and n_fases == 2 else 1
+            titulo_fase = (f"Step {n_fase} of {n_fases}: " if n_fases > 1 else "") + \
+                ("adding the SOIL TYPE to the cells" if numero == "1" else "adding the LAND MANAGEMENT to the cells")
+            def etiqueta_fase(texto):
+                return (f"<p style='font-size:11pt'><b>{titulo_fase}</b></p>"
+                        f"<p style='color:#555'>{texto}</p>")
+            def paso(inicio, fin, texto):
+                """Pone el texto y el avance del paso; devuelve el feedback de processing para avanzar dentro de él"""
+                avance(base_progreso + inicio / 2, etiqueta_fase(texto[0].upper() + texto[1:]))
+                return retroalimentacion(base_progreso + inicio / 2, base_progreso + fin / 2, texto)
+
+            capa_origen = fichero_suelo if isinstance(fichero_suelo, QgsVectorLayer) else QgsVectorLayer(fichero_suelo, "temp", "ogr")
+            #Solo los polígonos de la zona de la cuenca (el recuadro de sus celdas): con un mapa de todo el DEM (p. ej. las
+            #parcelas de la PAC, decenas de miles de polígonos) los pasos siguientes tardaban muchos minutos en polígonos
+            #que no tocan ninguna celda
+            recuadro = recuadro_celdas(fichero(fichero_cell))
+            if recuadro is not None:
+                xmin, ymin, xmax, ymax = recuadro
+                feedback = paso(0, 5, "taking the polygons of the watershed area...")
+                fichero_suelo = processing.run("native:extractbyextent",
+                    {'INPUT':fichero_suelo,'EXTENT':f"{xmin},{xmax},{ymin},{ymax} [{self.epsg}]",'CLIP':False,
+                     'OUTPUT':QgsProcessing.TEMPORARY_OUTPUT}, feedback=feedback)["OUTPUT"]
+                if fichero_suelo.featureCount() == 0:
+                    raise ValueError(f"The {nombre_capa} layer has no polygons in the area of the watershed. Check that "
+                                     "it covers the watershed and that its coordinate reference system is right.")
             #Pasar de shp a gpkg
             #Se reproyecta al CRS en el que se trabaja (el del DEM, ver crs_preprocesamiento). Antes se dejaba en su propio CRS
             #y solo se reproyectaban las celdas al CRS del proyecto: si no coincidían, la capa no solapaba con las celdas
-            capa_origen = fichero_suelo if isinstance(fichero_suelo, QgsVectorLayer) else QgsVectorLayer(fichero_suelo, "temp", "ogr")
             parametros = {'INPUT':fichero_suelo,'TARGET_CRS':QgsCoordinateReferenceSystem(self.epsg),'OUTPUT':QgsProcessing.TEMPORARY_OUTPUT}
             if not capa_origen.crs().isValid():
                 #Capa sin CRS: se supone que está en el del DEM (se le asigna sin mover las coordenadas)
                 parametros['OPERATION'] = '+proj=noop'
-            e = processing.run("native:reprojectlayer", parametros)
+            feedback = paso(5, 10, "reprojecting...")
+            e = processing.run("native:reprojectlayer", parametros, feedback=feedback)
             #Reproyectar celdas al epsg del proyecto
             a = processing.run("gdal:warpreproject",
                 {'INPUT':fichero(fichero_cell),
@@ -7655,33 +13854,44 @@ class qannagnps():
                 'RESAMPLING':0,'NODATA':None,'TARGET_RESOLUTION':None,'OPTIONS':'','DATA_TYPE':0,'TARGET_EXTENT':None,
                 'TARGET_EXTENT_CRS':None,'MULTITHREADING':False,'EXTRA':'','OUTPUT':QgsProcessing.TEMPORARY_OUTPUT})
             #Con esto se tiene el diccionario que te asigna para cada suelo/uso un valor numérico
+            paso(10, 15, "numbering the types...")
             dic_conv = create_fid(e["OUTPUT"])
             #Los mapas de suelos/usos suelen tener geometrías inválidas, que hacen fallar la unión: se corrigen antes
+            feedback = paso(15, 25, "fixing invalid geometries...")
             capa_superponer = processing.run("native:fixgeometries",
-                {'INPUT':e["OUTPUT"],'OUTPUT':QgsProcessing.TEMPORARY_OUTPUT})["OUTPUT"]
+                {'INPUT':e["OUTPUT"],'OUTPUT':QgsProcessing.TEMPORARY_OUTPUT}, feedback=feedback)["OUTPUT"]
             #Rasterizar la capa de suelos
+            feedback = paso(25, 30, "rasterizing...")
             processing.run("gdal:rasterize",
                 {'INPUT':capa_superponer,
                 'FIELD':'id_prueba','BURN':0,'USE_Z':False,'UNITS':1,'WIDTH':self.pixelSizeX,
                 'HEIGHT':self.pixelSizeY,'EXTENT':None,'NODATA':0,'OPTIONS':'','DATA_TYPE':4,'INIT':None,
-                'INVERT':False,'EXTRA':'','OUTPUT':fichero("suelo_ras.tif")})
+                'INVERT':False,'EXTRA':'','OUTPUT':fichero("suelo_ras.tif")}, feedback=feedback)
             #Vectorizar la capa de celdas
             #(con GRASS si está disponible, sino con GDAL: ver vectorizar_raster)
+            paso(30, 40, "converting the cells to polygons...")
             celdas_vectoriales = vectorizar_raster(a["OUTPUT"])
             #Corregir geometrías porque luego sino en unión da error
+            feedback = paso(40, 45, "fixing the cell polygons...")
             d = processing.run("native:fixgeometries",
                 {'INPUT':celdas_vectoriales,
-                'OUTPUT':QgsProcessing.TEMPORARY_OUTPUT})
-            #Se unen las capas de celdas de celdas con las de suelo/uso
-            #(si quedó la unión de una ejecución anterior que falló, se borra para poder escribirla de nuevo)
+                'OUTPUT':QgsProcessing.TEMPORARY_OUTPUT}, feedback=feedback)
+            #Se cruzan las celdas con las de suelo/uso (si quedó el fichero de una ejecución anterior que falló, se borra
+            #para poder escribirlo de nuevo). Intersección y no unión: solo cuentan los trozos que están a la vez en una
+            #celda y en un polígono (los demás tenían NULL y se ignoraban), y native:union además parte la capa de
+            #suelo/uso consigo misma, lo que con miles de parcelas tardaba minutos (130 s contra 2 s en una prueba
+            #con el mapa de manejo de la PAC)
             try:
                 os.remove(fichero("union_capas{}_{}.gpkg".format(numero,self.numero_ejecucion)))
             except OSError:
                 pass
-            processing.run("native:union",
+            feedback = paso(45, 85, "overlaying with the cells...")
+            processing.run("native:intersection",
             {'INPUT':d["OUTPUT"],
             'OVERLAY':capa_superponer,
-            'OVERLAY_FIELDS_PREFIX':'','OUTPUT':fichero("union_capas{}_{}.gpkg".format(numero,self.numero_ejecucion))})
+            'OVERLAY_FIELDS_PREFIX':'','OUTPUT':fichero("union_capas{}_{}.gpkg".format(numero,self.numero_ejecucion))},
+            feedback=feedback)
+            paso(85, 95, "measuring the area of each type in each cell...")
             #Esta función es para crear una columna en una capa vectorial según la expresión que le pongas
             def create_attribute(layer_name, expresion,nombre_columna):
                 layer = QgsVectorLayer(fichero(layer_name),"union")
@@ -7738,6 +13948,7 @@ class qannagnps():
             diccionario_conversion = {x[0]:x[1] for x in lista_final}
             dic_conv = {v: k for k, v in dic_conv.items()}
             diccionario_final = {list(diccionario_conversion.keys())[x]:dic_conv[diccionario_conversion[list(diccionario_conversion.keys())[x]]] for x in range(len(diccionario_conversion))}
+            avance(base_progreso + 50, etiqueta_fase(f"Done: {nombre_capa} assigned to the cells."))
             return diccionario_final,dic_conv
         #Fichero de cárcavas al que se ponen suelo y manejo: el mismo que usa AnnAGNPS (ephemeral_gully_file, el revisado por
         #AgWet/AgBuf si se usan). Antes el manejo se escribía siempre en el de PEG y, con AgBuf/AgWet, no llegaba a las cárcavas
@@ -7974,17 +14185,11 @@ class qannagnps():
                 'FIELD':'id_prueba','BURN':0,'USE_Z':False,'UNITS':1,'WIDTH':self.pixelSizeX,
                 'HEIGHT':self.pixelSizeY,'EXTENT':None,'NODATA':0,'OPTIONS':'','DATA_TYPE':4,'INIT':None,
                 'INVERT':False,'EXTRA':'','OUTPUT':fichero("suelo_ras.tif")})
-            #Vectorizar la capa de celdas
-            c = processing.run("grass7:r.to.vect", {'input':a["OUTPUT"],
-                'type':2,'column':'value','-s':False,
-                '-v':False,'-z':False,'-b':False,'-t':False,
-                'output':QgsProcessing.TEMPORARY_OUTPUT,'GRASS_REGION_PARAMETER':None,
-                'GRASS_REGION_CELLSIZE_PARAMETER':0,'GRASS_OUTPUT_TYPE_PARAMETER':0,
-                'GRASS_VECTOR_DSCO':'','GRASS_VECTOR_LCO':'',
-                'GRASS_VECTOR_EXPORT_NOCAT':False})
-            #Corregir geometrías porque luego sino en unión da error 
-            d = processing.run("native:fixgeometries", 
-                {'INPUT':c["output"],
+            #Vectorizar la capa de celdas (GRASS si está; si no, gdal:polygonize: ver vectorizar_raster)
+            c = vectorizar_raster(a["OUTPUT"])
+            #Corregir geometrías porque luego sino en unión da error
+            d = processing.run("native:fixgeometries",
+                {'INPUT':c,
                 'OUTPUT':QgsProcessing.TEMPORARY_OUTPUT})    
             #Se unen las capas de celdas de celdas con las de suelo/uso
             processing.run("native:union", 
@@ -8208,8 +14413,23 @@ class qannagnps():
             annagnps_cell_data.to_csv(fichero('AnnAGNPS_Cell_Data_Section.csv'), index=False, float_format='%.5f')
     
     
+    def comprobar_proyecto_elegido(self):
+        """Stops the current action with a notice (AvisoUsuario) if the working directory or the project name
+        aren't chosen yet: every file of the project is written in <working directory>\\<project name>"""
+        if self.dlg.project.text().strip()=="" or self.dlg.name_of_project.text().strip()=="":
+            raise AvisoUsuario("Choose the working directory and the name of the project first (About tab).\n\n"
+                               "The files of the project are created in that folder.")
+        problema = problema_nombre_carpeta(self.dlg.name_of_project.text())
+        if problema:
+            raise AvisoUsuario(problema + " (About tab, Name of the project): it is the name of the project folder.")
+        problema = problema_carpeta_trabajo(self.dlg.project.text())
+        if problema:
+            raise AvisoUsuario(problema)
+        self.direccion = str(self.dlg.project.text())+"\\"+self.dlg.name_of_project.text()
+
     def create_preprocessing_inputs_folder(self):
         """Method to create preprocessing input folder if it doesn't exist"""
+        self.comprobar_proyecto_elegido()
         #Create folder
         carpeta = self.direccion+"\\Preprocessing_inputs"
         Path(carpeta).mkdir(parents=True, exist_ok=True)
@@ -8300,53 +14520,145 @@ class qannagnps():
     
     
     
+    def crear_botones_ejemplo(self):
+        """'Start from example' buttons of the About tab (whole example: Preprocessing + Processing), next to
+        'Getting Started', and of the Preprocessing tab, over its first section"""
+        icono = QIcon(os.path.join(self.plugin_directory, "images", "watershed.svg"))
+        boton_about = QtWidgets.QPushButton(" Start from example", self.dlg.button_getting_started.parentWidget())
+        boton_about.setObjectName("button_example_project")
+        boton_about.setIcon(icono)
+        boton_about.setIconSize(QSize(18, 18))
+        boton_about.setToolTip("Fill the project with the AnnAGNPS example watershed (Ohio, USA), for Preprocessing (DEM, "
+                               "rasters and control files) and Processing (soils, management, climate, simulation...), "
+                               "ready to run. Choose the working directory and the name of the project first.")
+        boton_about.clicked.connect(self.empezar_desde_ejemplo_completo)
+        def buscar_widget(layout, widget):
+            #Layout (dentro de layout) que contiene directamente a widget
+            if layout is None:
+                return None
+            if layout.indexOf(widget) >= 0:
+                return layout
+            for i in range(layout.count()):
+                hijo = layout.itemAt(i).layout()
+                encontrado = buscar_widget(hijo, widget) if hijo is not None else None
+                if encontrado is not None:
+                    return encontrado
+            return None
+        capa = buscar_widget(self.dlg.button_getting_started.parentWidget().layout(), self.dlg.button_getting_started)
+        if isinstance(capa, QtWidgets.QGridLayout):
+            fila, columna, _, _ = capa.getItemPosition(capa.indexOf(self.dlg.button_getting_started))
+            capa.addWidget(boton_about, fila + 1, columna)
+        elif capa is not None:
+            capa.insertWidget(capa.indexOf(self.dlg.button_getting_started) + 1, boton_about)
+        self.boton_ejemplo_about = boton_about
+
+        boton_pre = QtWidgets.QPushButton(" Start from example...", self.dlg.label_default_hint.parentWidget())
+        boton_pre.setObjectName("button_example_preprocessing")
+        boton_pre.setIcon(icono)
+        boton_pre.setIconSize(QSize(16, 16))
+        boton_pre.setToolTip("Fill this tab with the TopAGNPS example watershed (Ohio, USA): DEM, buffer and vegetation "
+                             "rasters and control files, copied to Preprocessing_inputs and ready to run.")
+        boton_pre.clicked.connect(lambda: self.empezar_desde_ejemplo_preprocesamiento())
+        padre = self.dlg.label_default_hint.parentWidget().layout()
+        capa = buscar_widget(padre, self.dlg.label_default_hint)
+        if capa is not None:
+            #Fila: botón del ejemplo + nota de los valores en gris, en el sitio de la nota
+            indice = capa.indexOf(self.dlg.label_default_hint)
+            capa.removeWidget(self.dlg.label_default_hint)
+            fila = QHBoxLayout()
+            fila.setSpacing(10)
+            fila.addWidget(boton_pre)
+            fila.addWidget(self.dlg.label_default_hint, 1)
+            capa.insertLayout(indice, fila)
+        self.boton_ejemplo_preprocesamiento = boton_pre
+        self.apply_flat_icon_style([boton_about, boton_pre])
+
     def show_getting_started(self):
         """Method to show the "Getting Started" help popup (About tab). Kept as a popup instead
         of permanent text in the About tab so that tab stays compact."""
+        #Revisado con lo que hace ahora el plugin: working directory por defecto, qué se guarda con el proyecto,
+        #carpeta OAT_analysis, tarjetas de Processing, botón Outputs de la barra de QGIS, one-at-a-time, análisis de
+        #cárcavas efímeras y dónde está cada cosa
         text = (
-            "Getting started:\n\n"
-            "1. Choose a Working directory (the button next to it): the folder where your "
-            "projects will be organized.\n\n"
-            "2. To start a new project, type a Name of the project. Use \"Save project\" to keep a "
-            "copy of it, so it can be loaded again later.\n\n"
-            "3. To open a project you saved before, first select a Working directory, then choose "
-            "the project in the \"Load project\" panel and press Load. The saved files are copied "
-            "into that working directory, in a folder with the name of the project (if that folder "
-            "already exists, its contents are replaced by the saved ones).\n\n"
-            "4. Every project has its own folder: Working directory\\Name of the project. Inside "
-            "it, each step creates the subfolders it needs when you run it:\n"
+            "Getting started\n\n"
+            "Two quick ways to learn the plugin: \"Guided tour\" (in Documentation & Help) highlights and explains "
+            "every element, and each tab and window has its own \"Tour\" button; \"Start from example\" fills the "
+            "project with an example watershed (Preprocessing and Processing) ready to run.\n\n"
+            "1. Working directory: the folder where your projects are organized. It shows the last one you used "
+            "(the first time, your Documents folder); change it with the button next to it.\n\n"
+            "2. Name of the project: each project works in its own folder, Working directory\\Name of the project. "
+            "\"Save project\" keeps a copy of everything (inputs, outputs, analyses, the layers chosen and their CRS) "
+            f"in {CARPETA_GUARDAR_PROYECTOS}, so it can be loaded again later.\n\n"
+            "3. Load project: choose the project in \"Created previously in your computer\" and press Load. Its saved "
+            "files are copied into the working directory, in a folder with the name of the project (if that folder "
+            "already exists, its contents are replaced by the saved ones), and its layers are added to QGIS. "
+            "\"Delete project\" removes the saved copy.\n\n"
+            "4. Project folders: inside the folder of the project, each step creates the subfolders it needs when you "
+            "run it.\n"
             "   - Preprocessing_inputs and Preprocessing_outputs (Preprocessing).\n"
-            "   - Processing_inputs and Processing_outputs (Processing).\n"
-            "   - Sensitivity_analysis, Calibration and Identifiability_analysis (those analyses). "
-            "As they run AnnAGNPS many times in parallel, they contain one Core_N subfolder per "
-            "processor core, each with the same structure.\n\n"
-            "What each tab does:\n\n"
-            "- Preprocessing: runs TopAGNPS on your DEM to delineate the watershed and its "
-            "stream network (cells and reaches), from the outlet you give, and then assigns the "
-            "soil type and land management of each cell. Optionally, it can also simulate:\n"
-            "   - Ephemeral gullies (PEG): locates the potential ephemeral gullies.\n"
-            "   - Riparian buffers (AgBuf): from the buffer and vegetation rasters.\n"
-            "   - Wetlands (AgWet): identifies potential wetlands (optionally adding barriers) for "
-            "the AnnAGNPS wetland data.\n"
-            "   - Potholes (POTHOLE): identifies the potholes (closed depressions) of the "
-            "watershed, above a surface area threshold.\n"
-            "   - CONCEPTS corridor (CONCEPTS): the stream network between an upstream and a "
-            "downstream reach, with the cells that drain to it, to be used by the CONCEPTS "
-            "channel model.\n\n"
-            "The most common options are in the Preprocessing tab; the rest are in \"Modify "
-            "Control Files\" (one control file per TopAGNPS module).\n\n"
-            "- Processing: sets up and runs the AnnAGNPS simulation itself from the "
-            "preprocessed watershed.\n\n"
-            "- Sensitivity and uncertainty analysis: explores how sensitive the model outputs "
-            "are to your chosen input parameters, using the Sobol or Morris methods.\n\n"
-            "- Calibration: automatically searches for the input values that best reproduce "
-            "your observed data. Before calibrating, you can run an identifiability analysis "
-            "(Sobol/Morris/FAST) to see which parameters are identifiable - i.e. whose values "
-            "can actually be pinned down through calibration, given your observed data.\n\n"
-            "- Scenario analysis: compares the effect of different input scenarios on the "
-            "simulation results."
+            "   - Processing_inputs (with watershed, general, climate and simulation) and Processing_outputs "
+            "(Processing).\n"
+            "   - Sensitivity_analysis, OAT_analysis, Calibration and Identifiability_analysis (the analyses). As they "
+            "run AnnAGNPS many times in parallel, they contain one Core_N subfolder per processor core.\n\n"
+            "What each tab does\n\n"
+            "- Preprocessing: runs TopAGNPS on your DEM to delineate the watershed and its stream network (cells and "
+            "reaches) from the outlet you give, and then assigns the soil type and land management of each cell "
+            "(from the soil and management maps, or a single value). Optionally it also creates riparian buffers "
+            "(AgBuf, from the buffer and vegetation rasters) and ephemeral gullies (PEG). Values in grey are the "
+            "defaults used when a field is left empty. Less common options and modules (wetlands with AgWet, "
+            "potholes, CONCEPTS...) are in \"Modify Control Files\". TopAGNPS runs when you press Execute with "
+            "\"Execute TopAGNPS\" ticked; its layers (cells, reaches, watershed boundary...) are added to QGIS from the "
+            "TopAGNPS Outputs tab of the \"Outputs\" window.\n\n"
+            "- Processing: the input files of AnnAGNPS, grouped in cards (Watershed, Soils, Land management, Climate, "
+            "Simulation and other files). The icon of each file says if it is ready or what is wrong (hover over it). "
+            "The cells, reaches and other watershed files can be the ones created by TopAGNPS (their TopAGNPS box). "
+            "Each file can be chosen with the folder button or created as a table; the daily climate can be imported "
+            "from weather station data. \"Start from example\" fills everything with an example watershed, \"Check "
+            "inputs\" reviews the files and \"All AnnAGNPS input files (advanced)\" shows the less common ones. "
+            "AnnAGNPS runs when you press Execute with \"Execute AnnAGNPS\" ticked (and TopAGNPS first, if it is ticked "
+            "in Preprocessing).\n\n"
+            "- Results: \"AnnAGNPS outputs\" (next to Execute in Processing, and in the message shown when AnnAGNPS finishes) "
+            "or the \"Outputs\" button of the QGIS toolbar (next to \"Simulate\", which opens this window) "
+            "shows the graphs and maps of the results of AnnAGNPS and adds the layers created by TopAGNPS.\n\n"
+            "- Sensitivity and uncertainty analysis: how sensitive the results are to the input parameters you "
+            "choose, varying several at once (Sobol or Morris) or one at a time. Each analysis has its own results "
+            "window.\n\n"
+            "- Calibration: searches the parameter values of a saved project that best reproduce your observed data "
+            "(a Bayesian optimizer maximizing NSE or KGE, or minimizing RMSE or PBIAS). From the same tab, the "
+            "identifiability analysis (Sobol/Morris/FAST) shows which parameters can be pinned down with your "
+            "observed data.\n\n"
+            "- Scenario analysis: compares the results of several saved projects (scenarios), daily, monthly or "
+            "annually, optionally with observed data. Its window also has an ephemeral gully analysis, which "
+            "compares the projects using only ephemeral gully erosion."
         )
-        QMessageBox.information(self.dlg,"Getting Started",text)
+        #En una ventana con scroll (en un QMessageBox medía más de 1600 px de alto y no cabía en la pantalla), con
+        #los títulos y el nombre de cada paso o pestaña en negrita
+        import html
+        partes = []
+        for parrafo in text.split("\n\n"):
+            if parrafo in ("Getting started", "What each tab does"):
+                partes.append(f"<h3 style='color:#3f6ea5; margin:10px 0 4px 0;'>{html.escape(parrafo)}</h3>")
+                continue
+            lineas = []
+            for linea in parrafo.split("\n"):
+                linea = html.escape(linea)
+                coincide = re.match(r"^(- |\d\. )([^:]+):(.*)$", linea)
+                if coincide:
+                    linea = f"{coincide.group(1)}<b>{coincide.group(2)}</b>:{coincide.group(3)}"
+                lineas.append(linea.replace("   - ", "&nbsp;&nbsp;&nbsp;• "))
+            partes.append("<p style='margin:0 0 8px 0;'>" + "<br>".join(lineas) + "</p>")
+        dialogo = QtWidgets.QDialog(self.dlg)
+        dialogo.setWindowTitle("Getting Started")
+        capa = QVBoxLayout(dialogo)
+        visor = QtWidgets.QTextBrowser(dialogo)
+        visor.setOpenExternalLinks(True)
+        visor.setHtml("".join(partes))
+        capa.addWidget(visor)
+        botones = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Ok, dialogo)
+        botones.accepted.connect(dialogo.accept)
+        capa.addWidget(botones)
+        dialogo.resize(720, 620)
+        dialogo.exec()
 
 
     def show_scenario_analysis_help(self):
@@ -8376,21 +14688,59 @@ class qannagnps():
         QMessageBox.information(self.dlg_scenario_analysis,"Scenario Analysis - How to use it",text)
 
 
-    def warning_message(self,message,tipo="warning"):
+    def warning_message(self,message,tipo="warning",fichero=None,accion=None):
         """Method to show a message to the user. tipo sets its icon and the color of its card: "success" (something
-        finished well), "info" (instructions or neutral notices), "warning" (something to review) or "error" (something failed)"""
+        finished well), "info" (instructions or neutral notices), "warning" (something to review) or "error" (something failed).
+        fichero: path (or list of possible paths, the first that exists is used) of a file with the full messages of the
+        model, e.g. TopAGNPS_err.csv; a button next to OK opens it. accion: (text, function) of a button next to OK
+        for the natural next step (it closes the message and calls the function), e.g. ("AnnAGNPS outputs", ...)"""
+        #Avisos encadenados: si el anterior sigue abierto (el usuario aún no ha pulsado OK), se enseñan los dos
+        #juntos en vez de que el nuevo borre el anterior. Sin repetir el mismo aviso y como mucho los 4 últimos.
+        #El icono y el color son los del más grave
+        if not self.dlg_warning_message.isVisible() or not hasattr(self, "avisos_abiertos"):
+            self.avisos_abiertos = []
+            if hasattr(self.dlg_warning_message, "detalles"):
+                self.dlg_warning_message.detalles.hide()
+            self.fichero_errores_aviso = None
+            if hasattr(self.dlg_warning_message, "abrir_errores"):
+                self.dlg_warning_message.abrir_errores.hide()
+            self.funcion_accion_aviso = None
+            if hasattr(self.dlg_warning_message, "accion"):
+                self.dlg_warning_message.accion.hide()
+        if accion and hasattr(self.dlg_warning_message, "accion"):
+            texto_accion, self.funcion_accion_aviso = accion
+            self.dlg_warning_message.accion.setText(texto_accion)
+            self.dlg_warning_message.accion.show()
+        if fichero and hasattr(self.dlg_warning_message, "abrir_errores"):
+            candidatos = [fichero] if isinstance(fichero, str) else list(fichero)
+            existente = next((ruta for ruta in candidatos if ruta and os.path.isfile(ruta)), None)
+            if existente:
+                #Con el nombre que tiene en disco (Windows no distingue mayúsculas: TOPAGNPS_err.CSV es TopAGNPS_err.CSV)
+                carpeta_fichero, nombre_fichero = os.path.split(existente)
+                nombre_fichero = next((f for f in os.listdir(carpeta_fichero) if f.lower() == nombre_fichero.lower()), nombre_fichero)
+                existente = os.path.join(carpeta_fichero, nombre_fichero)
+                self.fichero_errores_aviso = existente
+                self.dlg_warning_message.abrir_errores.setText(" Open " + nombre_fichero)
+                self.dlg_warning_message.abrir_errores.show()
+        self.avisos_abiertos = [a for a in self.avisos_abiertos if a[1] != message] + [(tipo, message)]
+        self.avisos_abiertos = self.avisos_abiertos[-4:]
+        gravedad = {"success": 0, "info": 1, "warning": 2, "error": 3}
+        tipo = max((a[0] for a in self.avisos_abiertos), key=lambda t: gravedad.get(t, 2))
         #Put text
         #textwrap.wrap on the whole message would treat every "\n" as just another space and
         #collapse it away (e.g. a "Title\nDetails" message would come out as "Title Details" on
         #one flowing line) - wrapping each original line separately instead keeps intentional line
         #breaks (a title, a blank line, a new paragraph) while still wrapping long lines
-        wrapped_lines = []
-        for line in message.split("\n"):
-            if line == "":
-                wrapped_lines.append("")
-            else:
-                wrapped_lines.extend(textwrap.wrap(line, width=100, break_long_words=False))
-        self.dlg_warning_message.warning.setText("\n".join(wrapped_lines))
+        bloques = []
+        for _, texto in self.avisos_abiertos:
+            wrapped_lines = []
+            for line in texto.split("\n"):
+                if line == "":
+                    wrapped_lines.append("")
+                else:
+                    wrapped_lines.extend(textwrap.wrap(line, width=100, break_long_words=False))
+            bloques.append("\n".join(wrapped_lines))
+        self.dlg_warning_message.warning.setText(("\n\n" + "─" * 30 + "\n\n").join(bloques))
         #La fuente y los colores son los del diálogo base (modern_panel_stylesheet); solo se agranda un poco el texto
         fuente = self.dlg_warning_message.font()
         fuente.setPointSize(10)
@@ -8440,101 +14790,25 @@ class qannagnps():
         for c in carpetas:
             Path(os.path.join(parent_dir, c)).mkdir(parents=True, exist_ok=True)
 
-        #CONCRETAR EL NOMBRE DE LOS INPUTS PARA ANNAGNPS. Obtenidos de Input_Specifications pero mejor sacarlo del input editor
-        #WATERSHED
-        aquaculture_pond_data= r"{}".format(str(self.inputs.l_2.text())) # el r"{}".format se pone porque si es una dirección completa luego no se puede reconocer si es una dirección completa o no
-        cell_data= r"{}".format(str(self.inputs.l_3.text()))
-        classic_gully= r"{}".format(str(self.inputs.l_4.text()))
-        ephemeral_gully= r"{}".format(str(self.inputs.l_5.text()))
-        feedlot_data= r"{}".format(str(self.inputs.l_6.text()))
-        field_pond_data= r"{}".format(str(self.inputs.l_7.text()))
-        impoundment_data= r"{}".format(str(self.inputs.l_8.text()))
-        point_source= r"{}".format(str(self.inputs.l_9.text()))
-        reach_data= r"{}".format(str(self.inputs.l_10.text()))
-        ricewq_data = r"{}".format(str(self.inputs.l_11.text()))
-        watershed_data = r"{}".format(str(self.inputs.l_12.text()))
-        wetland_data= r"{}".format(str(self.inputs.l_13.text()))
-        output_options_cell = r"{}".format(str(self.inputs.l_14.text()))
-        output_options_feedlot = r"{}".format(str(self.inputs.l_15.text()))
-        output_options_field = r"{}".format(str(self.inputs.l_16.text()))
-        output_options_classic_gully = r"{}".format(str(self.inputs.l_17.text()))
-        output_options_ephemeral_gully = r"{}".format(str(self.inputs.l_18.text()))
-        output_options_impoundment = r"{}".format(str(self.inputs.l_19.text()))
-        output_options_point_source = r"{}".format(str(self.inputs.l_20.text()))
-        output_options_reach = r"{}".format(str(self.inputs.l_21.text()))
-        output_options_wetland = r"{}".format(str(self.inputs.l_22.text()))
-
-        #GENERAL
-        aquaculture_schedule_data= r"{}".format(str(self.inputs.l_24.text()))
-        contour_data= r"{}".format(str(self.inputs.l_25.text()))
-        crop_data= r"{}".format(str(self.inputs.l_26.text()))
-        crop_growth = r"{}".format(str(self.inputs.l_27.text()))
-        feedlot_management= r"{}".format(str(self.inputs.l_28.text()))
-        fertilizer_application= r"{}".format(str(self.inputs.l_29.text()))
-        fertilizer_reference= r"{}".format(str(self.inputs.l_30.text()))
-        geology_data= r"{}".format(str(self.inputs.l_31.text()))
-        hydraulic_geometry= r"{}".format(str(self.inputs.l_32.text()))
-        irrigation_application= r"{}".format(str(self.inputs.l_33.text()))
-        management_field= r"{}".format(str(self.inputs.l_34.text()))
-        management_operation= r"{}".format(str(self.inputs.l_35.text()))
-        management_schedule_data= r"{}".format(str(self.inputs.l_36.text()))
-        non_crop= r"{}".format(str(self.inputs.l_37.text()))
-        pesticide_application= r"{}".format(str(self.inputs.l_38.text()))
-        pesticide_reference= r"{}".format(str(self.inputs.l_39.text()))
-        reach_nutrient= r"{}".format(str(self.inputs.l_40.text()))
-        riparian_buffer= r"{}".format(str(self.inputs.l_41.text()))
-        runoff_curve= r"{}".format(str(self.inputs.l_42.text()))
-        soil_data= r"{}".format(str(self.inputs.l_43.text()))
-        soil_layer_data = r"{}".format(str(self.inputs.l_44.text()))
-        strip_crop= r"{}".format(str(self.inputs.l_45.text()))
-        tile_drain= r"{}".format(str(self.inputs.l_46.text()))
-
-        #CLIMATE
-        climate_data_station = r"{}".format(str(self.inputs.l_48.text()))
-        climate_data_daily = r"{}".format(str(self.inputs.l_49.text()))
-        EI_pct_data = r"{}".format(str(self.inputs.l_50.text()))
-        storm_type_rfd = r"{}".format(str(self.inputs.l_51.text()))
-        storm_type_updrc = r"{}".format(str(self.inputs.l_52.text()))
-
-        #SIMULATION
-        annagnps_id = r"{}".format(str(self.inputs.l_54.text()))
-        global_error = r"{}".format(str(self.inputs.l_55.text()))
-        global_id = r"{}".format(str(self.inputs.l_56.text()))
-        pesticide_initial= r"{}".format(str(self.inputs.l_57.text()))
-        pl_calibration = r"{}".format(str(self.inputs.l_58.text()))
-        rcn_calibration = r"{}".format(str(self.inputs.l_59.text()))
-        simulation_period_data=r"{}".format(str(self.inputs.l_60.text()))
-        soil_initial_conditions = r"{}".format(str(self.inputs.l_61.text()))
-        rusle2_data= r"{}".format(str(self.inputs.l_62.text()))
-        output_global = r"{}".format(str(self.inputs.l_63.text()))
-        output_options_csv = r"{}".format(str(self.inputs.l_64.text()))
-        output_options_dpp = r"{}".format(str(self.inputs.l_65.text()))
-        output_options_npt = r"{}".format(str(self.inputs.l_66.text()))
-        output_options_sim = r"{}".format(str(self.inputs.l_67.text()))
-        output_options_aa= r"{}".format(str(self.inputs.l_68.text()))
-        output_options_ev = r"{}".format(str(self.inputs.l_69.text()))
-        output_options_tbl = r"{}".format(str(self.inputs.l_70.text()))
-        output_options_mn = r"{}".format(str(self.inputs.l_71.text()))
-
-        #METER ARCHIVOS EN CARPETAS DE INPUTS CORRESPONDIENTES. Completar cuales van a cada carpeta con el input editor.
-        #Primero se asigna la dirección, si es que se ha elegido la opción de que se obtengan de la ejecución de TopAGNPS
-        checks_list= [self.inputs.checkBox,self.inputs.checkBox_2,self.inputs.checkBox_3,self.inputs.checkBox_4,self.inputs.checkBox_5]
-        sections_list = [cell_data,ephemeral_gully,reach_data,riparian_buffer,wetland_data]
-        names_list = ["AnnAGNPS_Cell_Data_Section.csv",self.ephemeral_gully_file(),"AnnAGNPS_Reach_Data_Section.csv","AnnAGNPS_Riparian_Buffer_Data_Section_AgBuf.csv","AnnAGNPS_Wetland_Data_Section.csv"]
-        for i in range(len(checks_list)):
-            if checks_list[i].isChecked():
-                #names_list[i] is None for the ephemeral gully entry when none of
-                #PEG.csv/Agbuf.csv/AGWET.csv exist yet in this project's Preprocessing_inputs (see
-                #ephemeral_gully_file()) - i.e. Preprocessing/TopAGNPS was never run for THIS project
-                #folder (e.g. right after renaming the project to a new, not-yet-preprocessed folder).
-                #Without this check the concatenation below crashes with a raw TypeError instead of
-                #telling the user what to do.
-                if names_list[i] is None:
+        #CONCRETAR EL NOMBRE DE LOS INPUTS PARA ANNAGNPS: lo escrito en cada campo del diálogo de inputs, por sección del
+        #master file (registro ENTRADAS_PROCESAMIENTO de procesamiento_inputs.py)
+        valores = {e.seccion: str(getattr(self.inputs,e.linea).text()) for e in ENTRADAS_PROCESAMIENTO}
+        #Los que se obtienen de la ejecución de TopAGNPS (casilla "Provided by TopAGNPS") se toman de Preprocessing_outputs
+        nombres_topagnps = {"Cell Data":"AnnAGNPS_Cell_Data_Section.csv","Ephemeral Gully Data":self.ephemeral_gully_file(),
+                            "Reach Data":"AnnAGNPS_Reach_Data_Section.csv",
+                            #AgBuf, AgWet o los dos juntos (fichero_riparian); antes siempre el de AgBuf
+                            "Riparian Buffer Data":self.riparian_file(combinar=True) or "AnnAGNPS_Riparian_Buffer_Data_Section_AgBuf.csv",
+                            "Wetland Data":"AnnAGNPS_Wetland_Data_Section.csv"}
+        for e in ENTRADAS_PROCESAMIENTO:
+            if e.topagnps and getattr(self.inputs,e.topagnps).isChecked():
+                #El de cárcavas es None cuando no existe ninguno de PEG.csv/Agbuf.csv/AGWET.csv en Preprocessing_inputs
+                #(ephemeral_gully_file), es decir, si nunca se ha ejecutado el preprocesamiento de ESTE proyecto
+                if nombres_topagnps[e.seccion] is None:
                     self.warning_message("Error Input data\nNo ephemeral gully control file (PEG.csv/Agbuf.csv/AGWET.csv) was found in this project's Preprocessing_inputs folder.\nPlease run Preprocessing (TopAGNPS) for this project first.",tipo="error")
                     self.end_execution = 1
                     return
-                sections_list[i]=self.direccion+"\\Preprocessing_outputs"+"\\"+names_list[i]
-        cell_data,ephemeral_gully,reach_data,riparian_buffer,wetland_data = sections_list
+                valores[e.seccion] = self.direccion+"\\Preprocessing_outputs"+"\\"+nombres_topagnps[e.seccion]
+        cell_data = valores["Cell Data"]
         #Función para que se le diga el nombre del archivo y te devuelva la dirección completa, en este caso para los inputs que usará AnnAGNPS
         def fichero_input(file_name,direct):
             if os.path.isabs(file_name):
@@ -8542,31 +14816,10 @@ class qannagnps():
             else:
                 return self.direccion+"\\Processing_inputs\\" + direct + "/" +file_name
         
-        #Listas de los nombres de archivos para cada tipo de input. Se elminan aquellos que no han sido escogidos ("")
-        #Clima
-        climate_files = [EI_pct_data,climate_data_daily,climate_data_station,storm_type_rfd,storm_type_updrc]
-        climate_files = [x for x in climate_files if x !=""]
-        #General
-        general_files = [crop_data,crop_growth,fertilizer_application,fertilizer_reference,hydraulic_geometry,management_field,
-                         management_operation,management_schedule_data,non_crop,riparian_buffer,runoff_curve,soil_data,soil_layer_data,
-                         strip_crop,tile_drain,aquaculture_schedule_data,contour_data,feedlot_management,geology_data,
-                         irrigation_application,pesticide_application,pesticide_reference,reach_nutrient,
-                         ]
-        general_files = [x for x in general_files if x !=""]
-        #Simulation
-        simulation_files = [annagnps_id,global_id,simulation_period_data,output_global,output_options_aa,output_options_tbl,
-                            global_error,pesticide_initial,pl_calibration,rcn_calibration,soil_initial_conditions,output_options_csv,
-                            output_options_dpp,output_options_npt, output_options_sim,output_options_mn,rusle2_data,output_options_ev]
-        simulation_files = [x for x in simulation_files if x !=""]
-        #Watershed
-        watershed_files = [cell_data,ephemeral_gully,reach_data,watershed_data,wetland_data,aquaculture_pond_data,
-                           classic_gully,feedlot_data,field_pond_data,impoundment_data,
-                           point_source,output_options_cell,output_options_feedlot,output_options_field,
-                           output_options_classic_gully,output_options_ephemeral_gully,output_options_impoundment,
-                           output_options_point_source,output_options_reach,output_options_wetland,ricewq_data]
-        watershed_files = [x for x in watershed_files if x !=""]
-        #Lista de listas
-        tipes_of_files = [climate_files,general_files,simulation_files,watershed_files]
+        #Ficheros elegidos de cada subcarpeta de Processing_inputs (sin los que no se han escogido)
+        ficheros_seccion = {carpeta_seccion: [valores[e.seccion] for e in ENTRADAS_PROCESAMIENTO if e.carpeta == carpeta_seccion and valores[e.seccion] != ""]
+                            for carpeta_seccion in ("climate","general","simulation","watershed")}
+        climate_files = ficheros_seccion["climate"]
         
         #Bucle para mover los inputs desde donde se encontraba el arcivo mdt a las carpetas necesarias
         #Función para tener la dirección completa dependiendo de la carpeta en la que se encuentra o de si está la dirección completa puesta
@@ -8605,6 +14858,20 @@ class qannagnps():
                 #Same file on disk despite the paths looking different as strings (e.g. differing
                 #case, or one of them using a symlink/junction) - nothing to do
                 pass
+            except FileNotFoundError as e:
+                if not os.path.exists(origen) and "preprocessing_outputs" in os.path.normcase(origen):
+                    #Fichero que tenía que haber creado TopAGNPS (casilla "Use the files created by TopAGNPS")
+                    self.warning_message(f"The file {os.path.basename(origen)} has not been created by TopAGNPS in this project "
+                                         "(Preprocessing_outputs folder).\n\nRun Preprocessing again with Execute TopAGNPS "
+                                         "checked (after creating its control file, if it is a file of AgBuf or AgWet), "
+                                         "or choose your own file for it in the Processing tab.", tipo="error")
+                elif not os.path.exists(origen):
+                    self.warning_message(f"The input file {origen} doesn't exist (it may have been moved, renamed or deleted).\n\n"
+                                         "Choose it again in the Processing tab.", tipo="error")
+                else:
+                    self.warning_message(f"Error AnnAGNPS\nCould not copy input file.\nFrom: {origen}\nTo: {destino}\nReason: {e}",tipo="error")
+                self.end_execution = 1
+                return False
             except Exception as e:
                 self.warning_message(f"Error AnnAGNPS\nCould not copy input file.\nFrom: {origen}\nTo: {destino}\nReason: {e}",tipo="error")
                 self.end_execution = 1
@@ -8666,15 +14933,9 @@ class qannagnps():
                         return
 
         #Bucle para mover los archivos inputs de AnnAGNPS
-        for t in tipes_of_files:
-            for f in t:
-                if t == climate_files and copiar_input(f,"climate") is False:
-                    return
-                if t == general_files and copiar_input(f,"general") is False:
-                    return
-                if t == simulation_files and copiar_input(f,"simulation") is False:
-                    return
-                if t == watershed_files and copiar_input(f,"watershed") is False:
+        for seccion_carpeta in ("climate","general","simulation","watershed"):
+            for f in ficheros_seccion[seccion_carpeta]:
+                if copiar_input(f,seccion_carpeta) is False:
                     return
 
         #Copiar también los ficheros de clima secundario a la carpeta climate (no se añaden a
@@ -8683,59 +14944,21 @@ class qannagnps():
             if copiar_input(f,"climate") is False:
                 return
 
-        #CREACIÓN DEL ARCHIVO annagnps_master.csv
-        def fichero_master(nombre):
-            try:
-                if nombre in climate_files:
-                    directory = "climate"
-                if nombre in general_files:
-                    directory = "general"
-                if nombre in simulation_files:
-                    directory = "simulation"
-                if nombre in watershed_files:
-                    directory = "watershed"
-                if not os.path.isabs(nombre):
-                    return ".\\"+ directory + "\\" + nombre
-                if os.path.isabs(nombre):
-                    return ".\\"+ directory + "\\" + os.path.basename(nombre)
-            except:
-                return nombre 
-        master_dict = {"AnnAGNPS ID":annagnps_id,"Aquaculture Pond Data":aquaculture_pond_data,
-                       "Aquaculture Schedule Data":aquaculture_schedule_data,"Cell Data":cell_data,"Classic Gully Data":classic_gully,
-                       "Contour Data":contour_data,"Crop Data":crop_data,"Crop Growth Data":crop_growth,
-                       "Ephemeral Gully Data":ephemeral_gully,"Feedlot Data":feedlot_data,"Feedlot Management Data":feedlot_management,
-                       "Fertilizer Application Data":fertilizer_application,"Fertilizer Reference Data":fertilizer_reference,
-                       "Field Pond Data":field_pond_data,"Geology Data":geology_data,
-                       "Global Error and Warning Limits Data":global_error,"Global IDs Factors and Flags Data":global_id,
-                       "Hydraulic Geometry Data":hydraulic_geometry,"Impoundment Data":impoundment_data,
-                       "Irrigation Application Data":irrigation_application,"Management Field Data":management_field,
-                       "Management Operation Data":management_operation,"Management Schedule Data":management_schedule_data,
-                       "Non-Crop Data":non_crop,
-                       "Pesticide Application Data":pesticide_application,"Pesticide Initial Conditions Data":pesticide_initial,
-                       "Pesticide Reference Data":pesticide_reference,"PL Calibration Data":pl_calibration,
-                       "Point Source Data":point_source,"RCN Calibration Data":rcn_calibration,"Reach Data":reach_data,
-                       "Reach Nutrient Half-life Data":reach_nutrient,"Runoff Curve Number Data":runoff_curve,
-                       "Simulation Period Data":simulation_period_data,"Soil Data":soil_data,"Soil Layer Data":soil_layer_data,
-                       "Soil Initial Conditions Data":soil_initial_conditions,"Strip Crop Data":strip_crop,
-                       "Tile Drain Data":tile_drain,"Watershed Data":watershed_data,"EI Pct Data":EI_pct_data,
-                       "STORM TYPE DATA - RFD":storm_type_rfd,"STORM TYPE DATA - UPDRC":storm_type_updrc,
-                       "Output Options - Global":output_global,"Output Options - AA":output_options_aa, "Output Options - EV":output_options_ev,
-                       "Output Options - CSV":output_options_csv,"Output Options - DPP":output_options_dpp,
-                       "Output Options - NPT":output_options_npt,"Output Options - SIM":output_options_sim,
-                       "Output Options - TBL":output_options_tbl,"Output Options - MN/MX":output_options_mn,
-                       "Output Options - Cell":output_options_cell,"Output Options - Feedlot":output_options_feedlot,
-                       "Output Options - Field Pond":output_options_field,
-                       "Output Options - Classic Gully":output_options_classic_gully,
-                       "Output Options - Ephemeral Gully":output_options_ephemeral_gully,
-                       "Output Options - Impoundment":output_options_impoundment,
-                       "Output Options - Point Source":output_options_point_source,
-                       "Output Options - Reach":output_options_reach,
-                       "Output Options - Wetland":output_options_wetland,
-                       "CLIMATE DATA - STATION":climate_data_station,
-                       "CLIMATE DATA - DAILY":climate_data_daily,"Wetland Data":wetland_data,"Riparian Buffer Data":riparian_buffer,
-                       "RUSLE2 Data":rusle2_data,"RiceWQ Data":ricewq_data}
-        data_section = [list(master_dict)[x] for x in range(len(master_dict)) if master_dict[list(master_dict)[x]] !=""]
-        file_name = [fichero_master(master_dict[x]) for x in data_section]
+        #Cárcavas desactivadas por AgWet/AgBuf (WETLAND/BUFFER): se quitan de la copia de Processing_inputs para que
+        #AnnAGNPS no falle (quitar_carcavas_desactivadas); el fichero de Preprocessing_outputs no se cambia
+        if valores.get("Ephemeral Gully Data"):
+            quitar_carcavas_desactivadas(fichero_input(valores["Ephemeral Gully Data"],"watershed"),
+                                         fichero_input(valores["Management Field Data"],"general") if valores.get("Management Field Data") else None)
+
+        #CREACIÓN DEL ARCHIVO annagnps_master.csv: una fila por cada fichero elegido, con su ruta dentro de Processing_inputs
+        #(en el orden de siempre, ORDEN_MASTER). Con ruta completa solo se pone el nombre: el fichero se ha copiado a su subcarpeta
+        def fichero_master(seccion):
+            nombre = valores[seccion]
+            if os.path.isabs(nombre):
+                nombre = os.path.basename(nombre)
+            return ".\\"+ ENTRADA_POR_SECCION[seccion].carpeta + "\\" + nombre
+        data_section = [seccion for seccion in ORDEN_MASTER if valores[seccion] != ""]
+        file_name = [fichero_master(seccion) for seccion in data_section]
         master = pd.DataFrame(data = {"Data Section ID":data_section,"File Name":file_name})
         master.to_csv(self.direccion +"\\Processing_inputs\\" + "annagnps_master.csv", encoding='utf-8', index=False)
         
@@ -8773,8 +14996,18 @@ class qannagnps():
         return sorted(ids,key=lambda v: (0,int(v),"") if v.isdigit() else (1,0,v))
 
 
+    def riparian_file(self, combinar=False):
+        #Nombre del fichero de riparian buffers creado por TopAGNPS (AgBuf, AgWet o los dos juntos; fichero_riparian)
+        return fichero_riparian(os.path.join(self.direccion, "Preprocessing_inputs"), os.path.join(self.direccion, "Preprocessing_outputs"), combinar)
+
     def ephemeral_gully_file(self):
         #Metod to select the file name containing ephemeral gully information depending on the presence of other control files
+        #Primero el más revisado que TopAGNPS ya haya generado (fichero_carcavas, como en los análisis). Antes solo se
+        #miraba el control file: si se creaba AGWET.csv y no se volvía a ejecutar TopAGNPS, al guardar o ejecutar
+        #AnnAGNPS se buscaba el fichero "Revised_by_AgWet", que no existía, y fallaba la copia de los inputs
+        existente = fichero_carcavas(self.direccion+"\\Preprocessing_inputs", self.direccion+"\\Preprocessing_outputs")
+        if existente:
+            return existente
         #Files that go from more to less information
         if os.path.exists(self.direccion+"\\Preprocessing_inputs"+"\\"+"AGWET.csv"):
             return "AnnAGNPS_Ephemeral_Gully_Data_Section_Revised_by_AgWet.csv"
@@ -8832,6 +15065,12 @@ class qannagnps():
     def update(self, point: QgsPointXY):
         def fichero(nombre):
             return self.direccion+"\\Preprocessing_inputs"+"\\"+nombre
+        #Solo el primer clic: se devuelve enseguida la herramienta de mapa del usuario. Antes la de capturar seguía
+        #activa, y un clic posterior en el mapa (o sin haber llegado a elegir el outlet) relanzaba el preprocesamiento
+        if not getattr(self, "esperando_outlet", False):
+            return
+        self.esperando_outlet = False
+        self.restaurar_herramienta_mapa()
         userCrsPoint = self.transform.transform(point)
         self.dockwidget.userCrsEdit.setText('{0:.{2}f},{1:.{2}f}'.format(userCrsPoint.x(),
                                                                          userCrsPoint.y(),
@@ -8839,6 +15078,12 @@ class qannagnps():
         self.dockwidget.canvasCrsEdit.setText('{0:.{2}f},{1:.{2}f}'.format(point.x(),
                                                                         point.y(),
                                                                         self.canvasCrsDisplayPrecision))
+        #Cuenca del punto clicado, antes de ejecutar TopAGNPS otra vez: si sigue fuera del DEM se avisa y se puede elegir
+        #otro punto o descargar un DEM mayor. Devuelve el punto (centro del cauce elegido) o None si no se continúa
+        salida = self.revisar_salida_elegida(userCrsPoint.x(), userCrsPoint.y())
+        if salida is None:
+            return
+        userCrsPoint = QgsPointXY(*salida)
         coordenada_puntos = '{0:.{2}f},{1:.{2}f}'.format(userCrsPoint.x(),
                                                                          userCrsPoint.y(),
                                                                          self.userCrsDisplayPrecision)
@@ -8866,23 +15111,166 @@ class qannagnps():
 
         #Después de haber clicado en la coordenada ejecutar de nuevo esta vez sin pedir coordenadas
         self.ejecucion_completa()
-        
-        
-        #Lo que sigue aquí lo he hecho porque no sé como hacer para que se desactive la función de update y siga pidiendo coordenadas. Creo que esto lo puse porque aunque se ejecutaba todo bien, el cursor seguía en formato de pedir coordenadas, y creo que si clicabas se volvia a ejecutar otra vez. 
-        class PrintClickedPoint(QgsMapToolEmitPoint):
-            def __init__(self, canvas):
-                self.canvas = canvas
-                QgsMapToolEmitPoint.__init__(self, self.canvas)
-            def canvasPressEvent( self, e ):
-                point = self.toMapCoordinates(self.canvas.mouseLastXY())
-                point = list(point)
-                print (point)
-                self.punto = point
-            def canvasReleaseEvent( self ,e):
-                iface.mapCanvas().unsetMapTool( self )    
-        canvas_clicked = PrintClickedPoint( iface.mapCanvas() )
-        iface.mapCanvas().setMapTool( canvas_clicked )
-        
+
+    def revisar_salida_elegida(self, x, y):
+        """Checks the outlet clicked on the stream network (x, y in the CRS of the DEM) with the flow directions of the
+        first TopAGNPS run (cuenca_desde_salida): the point is moved to the channel cell (as TopAGNPS's OUTSNAP does)
+        and its watershed is drawn on the map. If the watershed continues outside the DEM (TopAGNPS would stop with
+        "the watershed boundary touches the edge of the DEM"), the user chooses: another point, a larger DEM, or
+        continuing anyway. Returns the (x, y) to write in TOPAGNPS.csv, or None if the preprocessing doesn't go on
+        now. If the check can't be done, the clicked point is returned as it is"""
+        carpeta = self.direccion+"\\Preprocessing_inputs"
+        ruta_control = os.path.join(carpeta, "TOPAGNPS.csv")
+        valores = valores_control_file(ruta_control) or {}
+        try:
+            pasadas = int(float(str(valores.get("OUTSNAP", "")).strip() or 2))
+        except ValueError:
+            pasadas = 2
+        try:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                cuenca = cuenca_desde_salida(carpeta, x, y, max(pasadas, 1))
+            finally:
+                QApplication.restoreOverrideCursor()
+        except Exception as e:
+            QgsMessageLog.logMessage(f"Watershed of the outlet not checked: {e}", "QAnnAGNPS", Qgis.MessageLevel.Warning)
+            return x, y
+        if cuenca is None:
+            #Fuera del DEM o lejos de los cauces: TopAGNPS daría un error poco claro
+            caja = QMessageBox(self.iface.mainWindow())
+            caja.setWindowTitle("Select outlet")
+            caja.setIcon(QMessageBox.Icon.Warning)
+            caja.setText("There is no channel at the point you clicked.")
+            caja.setInformativeText("Zoom in and click exactly on a blue cell of a channel of the stream network.")
+            caja.setStyleSheet(self.modern_panel_stylesheet([]))
+            caja.exec()
+            self.set_coordinates()
+            return None
+        self.mostrar_cuenca_salida(cuenca)
+        #Coordenadas que TopAGNPS lee como esa misma celda (comprobado con TopAGNPS v6.00: lee la fila redondeando
+        #(ytop - y)/celda y restando 2, y la columna truncando (x - xll)/celda y restando 1, en índices desde 0)
+        cab = cuenca["cabecera"]
+        celda = cab["cellsize"]
+        xll = cab.get("xllcorner", cab.get("xllcenter", 0) - celda / 2)
+        ytop = cab.get("yllcorner", cab.get("yllcenter", 0) - celda / 2) + cuenca["mascara"].shape[0] * celda
+        salida = (xll + (cuenca["columna"] + 1.5) * celda, ytop - (cuenca["fila"] + 2) * celda)
+        if not cuenca["bordes"]:
+            self.iface.messageBar().pushMessage("Outlet", f"Watershed of {cuenca['area_km2']:,.2f} km²: running "
+                                                "TopAGNPS with this outlet.", Qgis.MessageLevel.Success, 6)
+            return salida
+        bordes = " and ".join(cuenca["bordes"])
+        caja = QMessageBox(self.iface.mainWindow())
+        caja.setWindowTitle("Select outlet")
+        caja.setIcon(QMessageBox.Icon.Warning)
+        caja.setText(f"The watershed of this point continues outside the DEM (it reaches its {bordes} edge).")
+        caja.setInformativeText(
+            f"The area shown in red on the map ({cuenca['area_km2']:,.2f} km²) is only the part of the watershed inside "
+            "the DEM: water also comes from outside it, so TopAGNPS can't delineate the watershed whole.\n\n"
+            "- Choose another point: further upstream, on a smaller channel, whose watershed is all inside the DEM.\n"
+            "- Download a larger DEM: covering the whole watershed (with a larger area or margin).\n"
+            "- Continue anyway: the watershed will be cut at the edge of the DEM (results not representative).")
+        otro = caja.addButton("Choose another point", QMessageBox.ButtonRole.AcceptRole)
+        mayor = caja.addButton("Download a larger DEM", QMessageBox.ButtonRole.ActionRole)
+        seguir = caja.addButton("Continue anyway", QMessageBox.ButtonRole.DestructiveRole)
+        caja.setDefaultButton(otro)
+        caja.setStyleSheet(self.modern_panel_stylesheet([]))
+        caja.exec()
+        if caja.clickedButton() is seguir:
+            #DEMEDGE = 0: TopAGNPS avisa y sigue en vez de pararse
+            control = pd.read_csv(ruta_control, encoding="ISO-8859-1", delimiter=",", dtype=str)
+            control.loc[control.index[0], "DEMEDGE"] = "0"
+            control.to_csv(ruta_control, index=False)
+            return salida
+        if caja.clickedButton() is mayor:
+            self.quitar_capa_reaches_outlet()
+            self.dlg.show()
+            self.abrir_descarga_dem()
+            return None
+        #Otro punto (también si se cierra la ventana): la red de cauces sigue en el mapa
+        self.set_coordinates()
+        return None
+
+    def mostrar_cuenca_salida(self, cuenca):
+        """Draws on the map the watershed of the clicked outlet (cuenca_desde_salida) as a translucent polygon, red if
+        it reaches the edge of the DEM and blue if not, with the outlet as a point. It is removed with the stream
+        network layer (quitar_capa_reaches_outlet)"""
+        self.quitar_cuenca_salida()
+        cab = cuenca["cabecera"]
+        celda = cab["cellsize"]
+        filas, columnas = cuenca["mascara"].shape
+        xll = cab.get("xllcorner", cab.get("xllcenter", 0) - celda / 2)
+        ytop = cab.get("yllcorner", cab.get("yllcenter", 0) - celda / 2) + filas * celda
+        crs = QgsCoordinateReferenceSystem(self.epsg)
+        #Máscara -> polígono (GDAL en memoria)
+        memoria = gdal.GetDriverByName("MEM").Create("", columnas, filas, 1, gdal.GDT_Byte)
+        memoria.SetGeoTransform((xll, celda, 0, ytop, 0, -celda))
+        banda = memoria.GetRasterBand(1)
+        banda.WriteArray(cuenca["mascara"].astype(np.uint8))
+        from osgeo import ogr
+        #GDAL 3.11 (QGIS 4) da por obsoleto el driver "Memory": los vectores en memoria van con "MEM"
+        vectores = ogr.GetDriverByName("MEM" if int(gdal.VersionInfo()) >= 3110000 else "Memory").CreateDataSource("cuenca")
+        capa_ogr = vectores.CreateLayer("cuenca", geom_type=ogr.wkbPolygon)
+        capa_ogr.CreateField(ogr.FieldDefn("valor", ogr.OFTInteger))
+        gdal.Polygonize(banda, banda, capa_ogr, 0)
+        geometrias = [QgsGeometry.fromWkt(f.GetGeometryRef().ExportToWkt()) for f in capa_ogr]
+        geometria = QgsGeometry.unaryUnion(geometrias) if geometrias else None
+        if geometria is None or geometria.isEmpty():
+            return
+        fuera = bool(cuenca["bordes"])
+        color = QColor("#e03131") if fuera else QColor("#1971c2")
+        capa = QgsVectorLayer(f"Polygon?crs={crs.authid() or 'EPSG:4326'}", "Watershed of the outlet", "memory")
+        if not crs.authid():
+            capa.setCrs(crs)
+        objeto = QgsFeature()
+        objeto.setGeometry(geometria)
+        capa.dataProvider().addFeatures([objeto])
+        simbolo = QgsFillSymbol.createSimple({"color": f"{color.red()},{color.green()},{color.blue()},60",
+                                              "outline_color": color.name(), "outline_width": "0.8"})
+        capa.setRenderer(QgsSingleSymbolRenderer(simbolo))
+        #Punto de salida
+        punto = QgsVectorLayer(f"Point?crs={crs.authid() or 'EPSG:4326'}", "Outlet", "memory")
+        if not crs.authid():
+            punto.setCrs(crs)
+        objeto = QgsFeature()
+        objeto.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(xll + (cuenca["columna"] + 0.5) * celda,
+                                                               ytop - (cuenca["fila"] + 0.5) * celda)))
+        punto.dataProvider().addFeatures([objeto])
+        punto.setRenderer(QgsSingleSymbolRenderer(QgsMarkerSymbol.createSimple(
+            {"name": "circle", "color": "#ffd43b", "outline_color": "#212529", "outline_width": "0.6", "size": "4"})))
+        for nueva in (capa, punto):
+            self.anadir_capa_ordenada(nueva, "temporal")
+        self.capas_cuenca_salida = [capa.id(), punto.id()]
+        lienzo = self.iface.mapCanvas()
+        extension = lienzo.mapSettings().layerExtentToOutputExtent(capa, capa.extent())
+        lienzo.setExtent(extension.buffered(max(extension.width(), extension.height()) * 0.08))
+        lienzo.refresh()
+        QCoreApplication.processEvents()
+
+    def quitar_cuenca_salida(self):
+        #Quita del mapa la cuenca y el punto de salida dibujados por mostrar_cuenca_salida
+        for capa_id in getattr(self, "capas_cuenca_salida", []):
+            if QgsProject.instance().mapLayer(capa_id) is not None:
+                QgsProject.instance().removeMapLayer(capa_id)
+        self.capas_cuenca_salida = []
+
+    def restaurar_herramienta_mapa(self):
+        """Gives back the map tool the user had before clicking the outlet (pan if it no longer exists)"""
+        lienzo = self.iface.mapCanvas()
+        herramienta = getattr(self, "mapTool", None)
+        if herramienta is None or lienzo.mapTool() is not herramienta:
+            return
+        anterior = getattr(self, "herramienta_antes_outlet", None)
+        try:
+            if anterior is None:
+                raise RuntimeError
+            lienzo.setMapTool(anterior)
+        except RuntimeError: #no había o se ha borrado
+            lienzo.unsetMapTool(herramienta)
+            try:
+                self.iface.actionPan().trigger()
+            except Exception:
+                pass
+
     def create_control_file_topagnps(self):
         #Función para que cuando se le de al botón de aceptar en el control file de topagnps se cree el control file TOPAGNPS.csv con los datos que se han puesto
         #Si no existe la carpeta de preprocessing inputs entonces se crea
@@ -8902,7 +15290,7 @@ class qannagnps():
         try:
             control_file.to_csv(self.direccion+"\\"+"Preprocessing_inputs\\"+"TOPAGNPS.csv", index=False, float_format='%.5f')
         except:
-            iface.messageBar().pushMessage("Select project folder", "Please before creating the topagnps control file first select de project folder you are going to work with",level=Qgis.MessageLevel.Warning)
+            self.warning_message("Please before creating the topagnps control file first select the project folder you are going to work with")
             return
         self.ctopagnps.close()
         #Reflejar CSA, MSCL y outlet en el diálogo principal
@@ -8921,7 +15309,7 @@ class qannagnps():
         try:
             control_file.to_csv(self.direccion+"\\"+"Preprocessing_inputs\\"+"PEG.csv", index=False, float_format='%.5f')
         except:
-            iface.messageBar().pushMessage("Select DEM", "Please before creating the PEG control file first select de DEM you are going to use",level=Qgis.MessageLevel.Warning)
+            self.warning_message("Please before creating the PEG control file first select the DEM you are going to use")
             return
         self.cpeg.close()
         #Si había un PEG.csv apartado (cárcavas desactivadas), ya no hace falta: manda el que se acaba de crear
@@ -8947,10 +15335,14 @@ class qannagnps():
         try:
             control_file.to_csv(self.direccion+"\\"+"Preprocessing_inputs\\"+"AgBuf.csv", index=False, float_format='%.5f')
         except:
-            iface.messageBar().pushMessage("Select DEM", "Please before creating the AGBUF control file first select de DEM you are going to use",level=Qgis.MessageLevel.Warning)
+            self.warning_message("Please before creating the AGBUF control file first select the DEM you are going to use")
             return
         self.cagbuf.close()
-        #Reflejar forest, grass y umbrales en el diálogo principal
+        #El AGBUF.csv apartado (riparian buffers desactivados) ya no hace falta: manda el que se acaba de crear
+        desactivado = os.path.join(self.direccion, "Preprocessing_inputs", AGBUF_DESACTIVADO)
+        if os.path.exists(desactivado):
+            os.remove(desactivado)
+        #Reflejar rasters, forest, grass y umbrales (y "Simulate riparian buffers") en el diálogo principal
         self.cargar_campos_preprocesamiento("AGBUF.csv")
         #Update use of control files
         self.show_existing_control_files()
@@ -8972,7 +15364,7 @@ class qannagnps():
         try:
             control_file.to_csv(self.direccion+"\\"+"Preprocessing_inputs\\"+"AgWet.csv", index=False, float_format='%.5f')
         except:
-            iface.messageBar().pushMessage("Select DEM", "Please before creating the AGWET control file first select de DEM you are going to use",level=Qgis.MessageLevel.Warning)
+            self.warning_message("Please before creating the AGWET control file first select the DEM you are going to use")
             return 
         self.cagwet.close()
         #Update use of control files
@@ -8986,7 +15378,7 @@ class qannagnps():
         try:
             control_file.to_csv(self.direccion+"\\"+"Preprocessing_inputs\\"+"CONCEPTS.csv", index=False, float_format='%.5f')
         except:
-            iface.messageBar().pushMessage("Select DEM", "Please before creating the CONCEPTS control file first select de DEM you are going to use",level=Qgis.MessageLevel.Warning)
+            self.warning_message("Please before creating the CONCEPTS control file first select the DEM you are going to use")
             return 
         self.cconcepts.close()
         #Update use of control files
@@ -8999,7 +15391,7 @@ class qannagnps():
         try:
             control_file.to_csv(self.direccion+"\\"+"Preprocessing_inputs\\"+"POTHOLE.csv", index=False, float_format='%.5f')
         except:
-            iface.messageBar().pushMessage("Select DEM", "Please before creating the POTHOLE control file first select de DEM you are going to use",level=Qgis.MessageLevel.Warning)
+            self.warning_message("Please before creating the POTHOLE control file first select the DEM you are going to use")
             return 
         self.cpothole.close()
         #Update use of control files
@@ -9023,7 +15415,7 @@ class qannagnps():
         try:
             output_format+1
         except:
-            iface.messageBar().pushMessage("Select Output Format Option", "please choose among the four output format options",level=Qgis.MessageLevel.Warning)
+            self.warning_message("Please choose one of the four output format options")
             return
         #Inputs que se cogen de lo que haya elegido el usuario
         input_dem = int(self.crasfor.checkBox_6.isChecked())
@@ -9057,7 +15449,7 @@ class qannagnps():
         flow_p_elevation=int(self.crasfor.checkBox_30.isChecked())
         flow_p_elevation_drop=int(self.crasfor.checkBox_25.isChecked())
         #Se obtiene el texto de un archivo rasfor (un ejemplo) para luego añadirle los valores que se han escogido en el plugin
-        fichero = open(self.plugin_dir+r"\Documentos\rasfor.inp","r+")
+        fichero = open(self.plugin_dir+r"\Documentos\rasfor.inp","r", encoding="latin-1")
         texto = fichero.read()
         fichero.close()
         #Aquí se ponen los parámetros en el texto (el ejemplo) importado y se vuelve a guardar
@@ -9067,9 +15459,9 @@ class qannagnps():
         for i in range(len(lista_parametros)):
             texto_nuevo = texto_nuevo[0:lista[i]]+str(lista_parametros[i])+texto_nuevo[lista[i]+1:]
         try:
-            f = open(self.direccion+"\\"+"Preprocessing_inputs\\"+"rasfor.inp","w+")
+            f = open(self.direccion+"\\"+"Preprocessing_inputs\\"+"rasfor.inp","w", encoding="latin-1")
         except:
-            iface.messageBar().pushMessage("Select Project Folder", "Please before creating the RASFOR data first select de project folder you are going to use",level=Qgis.MessageLevel.Warning)
+            self.warning_message("Please before creating the RASFOR data first select the project folder you are going to use")
             return 
         f.write(texto_nuevo)
         f.close()
@@ -9089,7 +15481,7 @@ class qannagnps():
         compute_f = int(self.craspro.checkBox_5.isChecked())
         elevation_b = str(self.craspro.lineEdit.text())
         #Se obtiene el texto de un archivo raspro (un ejemplo) para luego añadirle los valores que se han escogido en el plugin
-        fichero = open(self.plugin_dir+r"\Documentos\raspro.inp","r+")
+        fichero = open(self.plugin_dir+r"\Documentos\raspro.inp","r", encoding="latin-1")
         texto = fichero.read()
         fichero.close()
         #Aquí se ponen los parámetros en el texto (el ejemplo) importado y se vuelve a guardar
@@ -9099,9 +15491,9 @@ class qannagnps():
         for i in range(len(lista_parametros)):
             texto_nuevo = texto_nuevo[0:lista[i]]+str(lista_parametros[i])+texto_nuevo[lista[i]+1:]
         try:
-            f = open(self.direccion+"\\"+"Preprocessing_inputs\\"+"raspro.inp","w+")
+            f = open(self.direccion+"\\"+"Preprocessing_inputs\\"+"raspro.inp","w", encoding="latin-1")
         except:
-            iface.messageBar().pushMessage("Select Project Folder", "Please before creating the RASPRO data first select de project folder you are going to use",level=Qgis.MessageLevel.Warning)
+            self.warning_message("Please before creating the RASPRO data first select the project folder you are going to use")
             return 
         f.write(texto_nuevo)
         f.close()
@@ -9109,10 +15501,36 @@ class qannagnps():
         #Update use of control files
         self.show_existing_control_files()
         
+    def comprobar_campos_control(self, dlg, campos, nombre, vacio_valido=False):
+        """Marks in red the wrong numeric fields of a control file window and stops with a notice that lists them"""
+        errores, vacios = [], []
+        for objeto, etiqueta, tipo in campos:
+            campo = getattr(dlg, objeto)
+            problema = problema_valor_numerico(campo.text(), tipo, vacio_valido)
+            self.marcar_campo(campo, f"{etiqueta}: {problema}" if problema else None)
+            if problema == "it is empty":
+                vacios.append(etiqueta)
+            elif problema:
+                errores.append(f"- {etiqueta}: {problema}")
+        if vacios:
+            errores.insert(0, "- Empty: " + ", ".join(vacios) + (" (select the DEM in the Preprocessing tab to fill "
+                           "the DEM values automatically)" if any(e.startswith("DEM") for e in vacios) else ""))
+        if errores:
+            raise AvisoUsuario(f"The {nombre} control file can't be created. Check these fields (marked in red):\n" +
+                               "\n".join(errores))
+
     def create_control_file_dednm(self):
         #Función para que cuando se le de al botón de aceptar en el control file de dednm se cree el control file dednm.inp con los datos que se han puesto
         #Si no existe la carpeta de preprocessing inputs entonces se crea
         self.create_preprocessing_inputs_folder()
+        self.comprobar_campos_control(self.dednm, CAMPOS_DEDNM, "DEDNM")
+        #Grupos de opciones sin ninguna elegida (antes daban el aviso genérico)
+        grupos = (("Partial DEM Processing Options", (1, 2, 3)), ("Depression Outlet Analysis/Adjustment Options", (4, 5, 6)),
+                  ("Calibration Options", (7, 8, 9, 10, 11)))
+        sin_elegir = [nombre for nombre, botones in grupos
+                      if not any(getattr(self.dednm, f"radioButton_{b}" if b > 1 else "radioButton").isChecked() for b in botones)]
+        if sin_elegir:
+            raise AvisoUsuario("The DEDNM control file can't be created: choose one option in " + ", ".join(sin_elegir) + ".")
         #Inputs
         try:
             utm_zone = int(self.dednm.lineEdit.text())
@@ -9120,10 +15538,10 @@ class qannagnps():
             utm_n = int(self.dednm.lineEdit_3.text())
             dem_r = int(self.dednm.lineEdit_4.text())
             dem_c=int(self.dednm.lineEdit_5.text())
-            min_e=float(self.dednm.lineEdit_6.text())
-            max_e=float(self.dednm.lineEdit_7.text())
-            indet_el =float(self.dednm.lineEdit_8.text())
-            dem_res=float(self.dednm.lineEdit_9.text())
+            min_e=numero_texto(self.dednm.lineEdit_6.text())
+            max_e=numero_texto(self.dednm.lineEdit_7.text())
+            indet_el =numero_texto(self.dednm.lineEdit_8.text())
+            dem_res=numero_texto(self.dednm.lineEdit_9.text())
             dem_or=int(self.dednm.lineEdit_10.text())
             out_row=int(self.dednm.lineEdit_11.text())
             out_col=int(self.dednm.lineEdit_16.text())
@@ -9166,17 +15584,17 @@ class qannagnps():
             subcatchment_area=int(self.dednm.checkBox_7.isChecked())
             subcatchment_window=int(self.dednm.checkBox_8.isChecked())
         except:
-            iface.messageBar().pushMessage("Check the data", "Check that all data have been entered correctly.",level=Qgis.MessageLevel.Warning)
+            self.warning_message("Check that all data have been entered correctly.")
             return 
         #Se obteiene el texto de un archivo rasfor (un ejemplo) para luego añadirle los valores que se han escogido en el plugin
-        fichero = open(self.plugin_dir+"\\Documentos\\dednm.inp","r+")
+        fichero = open(self.plugin_dir+"\\Documentos\\dednm.inp","r", encoding="latin-1")
         texto = fichero.read()
         fichero.close()
         #Aquí se ponen los parámetros en el texto (el ejemplo) importado y se vuelve a guardar
         try:
             lista_parametros = [utm_zone,utm_e,utm_n,dem_r,dem_c,min_e,max_e,indet_el,dem_res,dem_or,out_row,out_col,dem_proc,dem_smooth,passes,center,cross,diagonal,perform_raster,partial,csa,mscl,depression,cal_options,progr_rep,inp_data,drainage_area,subcatchment_area,subcatchment_window]
         except:
-            iface.messageBar().pushMessage("Check the data", "Check that all data have been entered correctly.",level=Qgis.MessageLevel.Warning)
+            self.warning_message("Check that all data have been entered correctly.")
             return 
         lista = [1101, 1377, 1657, 1871, 2088, 2249, 2411, 2765, 2879, 3258, 3632, 4012, 4480, 4817, 5096, 5346, 5830, 5834, 5838, 6202, 6740, 7506, 10873, 11034, 11419, 11498, 11568, 11639, 11714]
         texto_nuevo = texto
@@ -9185,9 +15603,9 @@ class qannagnps():
             texto_nuevo = texto_nuevo[0:lista[i]+contador]+str(lista_parametros[i])+texto_nuevo[lista[i]+contador+1:]
             contador += len(str(lista_parametros[i]))-1
         try:
-            f = open(self.direccion+"\\"+"Preprocessing_inputs\\"+"dednm.inp","w+")
+            f = open(self.direccion+"\\"+"Preprocessing_inputs\\"+"dednm.inp","w", encoding="latin-1")
         except:
-            iface.messageBar().pushMessage("Select DEM", "Please before creating the DEDNM data first select de DEM you are going to use",level=Qgis.MessageLevel.Warning)
+            self.warning_message("Please before creating the DEDNM data first select the DEM you are going to use")
             return 
         f.write(texto_nuevo)
         f.close()
@@ -9208,8 +15626,9 @@ class qannagnps():
         #Inputs
         #Create inp
         if control_type=="inp":
+            self.comprobar_campos_control(self.agflow, CAMPOS_AGFLOW, "AgFlow", vacio_valido=True)
             #Se obtiene el texto de un archivo rasfor (un ejemplo) para luego añadirle los valores que se han escogido en el plugin
-            fichero = open(self.plugin_dir+r"\Documentos\agflow.inp","r+")
+            fichero = open(self.plugin_dir+r"\Documentos\agflow.inp","r", encoding="latin-1")
             texto = fichero.read()
             fichero.close()
             #Aquí se ponen los parámetros en el texto (el ejemplo) importado y se vuelve a guardar
@@ -9218,13 +15637,13 @@ class qannagnps():
                 else:slope= str(int(self.agflow.lineEdit_4.text()))
 
                 if self.agflow.lineEdit_5.text()=="":maxim_d="0.99"
-                else:maxim_d=float(self.agflow.lineEdit_5.text())
+                else:maxim_d=numero_texto(self.agflow.lineEdit_5.text())
 
                 if self.agflow.lineEdit_6.text()=="":maxim_pl="300.0"
-                else:maxim_pl=float(self.agflow.lineEdit_6.text())
+                else:maxim_pl=numero_texto(self.agflow.lineEdit_6.text())
 
                 if self.agflow.lineEdit_7.text()=="":maxim_ps="100.0"
-                else:maxim_ps=float(self.agflow.lineEdit_7.text())
+                else:maxim_ps=numero_texto(self.agflow.lineEdit_7.text())
                 
                 use=funcion_t(int(self.agflow.checkBox.isChecked()))
                 write=funcion_t(int(self.agflow.checkBox_2.isChecked()))
@@ -9233,14 +15652,14 @@ class qannagnps():
                 use_file=funcion_t(int(self.agflow.checkBox_5.isChecked()))
             
             except:
-                iface.messageBar().pushMessage("Check the data", "Check that all data have been entered correctly.",level=Qgis.MessageLevel.Warning,duration = 10)
+                self.warning_message("Check that all data have been entered correctly.")
                 return
             
             texto_nuevo = texto.replace("aaaaa",f"    {slope}     {maxim_d}     {maxim_pl}     {maxim_ps}     {use}     {write}     {arc}     {dat}     {use_file}")
             try:
-                f = open(self.direccion+"\\"+"Preprocessing_inputs\\"+"AGFCNT.inp","w+")
+                f = open(self.direccion+"\\"+"Preprocessing_inputs\\"+"AGFCNT.inp","w", encoding="latin-1")
             except:
-                iface.messageBar().pushMessage("Select project folder", "Please before creating the agflow data first select de project folder you are going to use",level=Qgis.MessageLevel.Warning)
+                self.warning_message("Please before creating the agflow data first select the project folder you are going to use")
                 return 
             f.write(texto_nuevo)
             f.close()
@@ -9261,7 +15680,7 @@ class qannagnps():
         if hasattr(self,"direccion"):
             pass
         else:
-            iface.messageBar().pushMessage("Select the project folder", "To view the parameters of the control files and to modify them, first select the project folder",level=Qgis.MessageLevel.Warning,duration = 10)
+            self.warning_message("To view the parameters of the control files and to modify them, first select the project folder")
             return 
         #TOPAGNPS
         #Primero se borra lo que haya previamente
@@ -9334,7 +15753,7 @@ class qannagnps():
         if os.path.exists(self.direccion+"\\Preprocessing_inputs"+"\\AGFCNT.inp"):
             try:
                 #After we put the control files data
-                fichero = open(self.direccion+"\\Preprocessing_inputs"+"\\AGFCNT.inp","r+")
+                fichero = open(self.direccion+"\\Preprocessing_inputs"+"\\AGFCNT.inp","r", encoding="latin-1")
                 texto = fichero.read()
                 fichero.close()
                 def from_string_to_condition(string):
@@ -9465,25 +15884,77 @@ class qannagnps():
                     texto = os.path.basename(texto)
                 lineas_control_files[(control,columna)].setText(texto)
 
-    def outputs(self):
-        #Método para mostrar los resultados de la simulación
+    def outputs(self, pestana=None):
+        #Método para mostrar los resultados de la simulación. pestana: "annagnps" o "topagnps" (la que se enseña)
+        #El botón de la barra llama con checked (False) como argumento: solo cuentan los dos textos
+        if pestana == "annagnps":
+            self.output.tabWidget.setCurrentWidget(self.output.tab_4)
+        elif pestana == "topagnps":
+            self.output.tabWidget.setCurrentWidget(self.output.tab)
+        #Los ficheros pueden haber cambiado desde la última vez (una ejecución nueva)
+        if hasattr(self, "boton_capas_principales"):
+            self.actualizar_salidas_topagnps()
         self.output.show()
         self.output.raise_()
         self.output.activateWindow()
+        #La carpeta de resultados puede haberse puesto con la ventana cerrada (al abrir un proyecto o tras ejecutar):
+        #se vuelve a leer lo que se ve (Overview incluido) y los ficheros grandes se empiezan a leer en segundo plano
+        if hasattr(self, "paginas_salidas"):
+            self.actualizar_pagina_salidas()
     
+    def ruta_celdas_topagnps(self, carpeta_resultados):
+        """Path of AnnAGNPS_Cell_IDs.asc (raster of the cells, from TopAGNPS) for the results folder carpeta_resultados
+        (Processing_outputs of the project): first in the project's Preprocessing_outputs, then in the project folder
+        and in the results folder itself. None if it is in none of them"""
+        carpeta = os.path.normpath(carpeta_resultados)
+        proyecto = os.path.dirname(carpeta)
+        candidatos = [os.path.join(proyecto, "Preprocessing_outputs", "AnnAGNPS_Cell_IDs.asc"),
+                      os.path.join(proyecto, "AnnAGNPS_Cell_IDs.asc"), os.path.join(carpeta, "AnnAGNPS_Cell_IDs.asc")]
+        return next((c for c in candidatos if os.path.isfile(c)), None)
+
+    def crs_salidas_topagnps(self, carpeta_salidas):
+        """CRS (QgsCoordinateReferenceSystem) of the TopAGNPS outputs of carpeta_salidas (Preprocessing_outputs): the
+        one of the DEM of the TOPAGNPS.csv of the project's Preprocessing_inputs (also without EPSG code, e.g. read from
+        its .prj); if it has none, the one of the preprocessing (crs_preprocesamiento: DEM of the Preprocessing tab,
+        else the QGIS project). Not valid if none is known"""
+        entradas = os.path.join(os.path.dirname(os.path.normpath(carpeta_salidas)), "Preprocessing_inputs")
+        for control in ("TOPAGNPS.csv", "TOPAGNPS.CSV"):
+            valores = valores_control_file(os.path.join(entradas, control))
+            if valores:
+                dem = str(valores.get("FILENAME", "")).strip()
+                ruta_dem = dem if os.path.isabs(dem) else os.path.join(entradas, dem)
+                if dem and os.path.isfile(ruta_dem):
+                    crs = QgsRasterLayer(ruta_dem, "dem").crs()
+                    if crs.isValid():
+                        return crs
+                break
+        capa_dem = self.capa_seleccionada(self.dlg.comboBox)
+        if capa_dem is not None and capa_dem.crs().isValid():
+            return capa_dem.crs()
+        return QgsProject.instance().crs()
+
     def output_topagnps(self,output_type):
         #Método para mostrar los outputs de TopAGNPS
-        #Se pone el epsg del proyecto
-        self.epsg = QgsProject.instance().crs().authid()
         #Primero se pone condición para que se haya elegido el DEM
         if self.output.lineEdit_2.text()=="":
-            iface.messageBar().pushMessage("Select the project folder", "To view the parameters of the control files and to modify them, first select the project folder",level=Qgis.MessageLevel.Warning)
+            self.warning_message("First select the folder with the outputs of TopAGNPS (Preprocessing_outputs of the project)")
             return
+        #CRS de las salidas: el del DEM con el que se ejecutó TopAGNPS (sus rásters están en su malla). Antes era siempre
+        #el del proyecto de QGIS, que está vacío al abrir QGIS sin capas, y GDAL daba un error incomprensible
+        crs_salidas = self.crs_salidas_topagnps(self.output.lineEdit_2.text())
+        if not crs_salidas.isValid():
+            raise AvisoUsuario("The coordinate reference system (CRS) of the TopAGNPS outputs is not known: the DEM "
+                               "has none and the QGIS project has none either.\n\nSet the CRS of the QGIS project "
+                               "(Project > Properties > CRS) to the one of the DEM and try again.")
+        self.epsg = crs_salidas.authid()
+        #GDAL recibe el WKT: también entiende así los CRS sin código EPSG (p. ej. el .prj del DEM del ejemplo de
+        #Ohio), que como "USER:100000" no entendía
+        wkt_salidas = crs_salidas.toWkt(getattr(QgsCoordinateReferenceSystem, "WKT_PREFERRED_GDAL", 3))
         #Se pone una función para cambiar coordenadas y otra para la dirección de ficheros que será usada luego por varios
         def change_coordinates(filename,outputname):
             input_raster = gdal.Open(fichero(filename))
             output_raster = fichero(outputname)
-            warp = gdal.Warp(output_raster,input_raster,dstSRS=self.epsg)
+            warp = gdal.Warp(output_raster,input_raster,dstSRS=wkt_salidas)
             warp = None # Closes the files
         def fichero(nombre):
             return self.output.lineEdit_2.text()+"\\"+nombre
@@ -9515,16 +15986,16 @@ class qannagnps():
         #CELDAS RASTER
         if output_type == "Cell_raster":
             if not os.path.exists(fichero("AnnAGNPS_Cell_IDs.asc")):
-                iface.messageBar().pushMessage("Output not found", "AnnAGNPS_Cell_IDs.asc does not exist",level=Qgis.MessageLevel.Warning)
+                self.warning_message("AnnAGNPS_Cell_IDs.asc was not found in the selected folder. Choose the folder with the outputs of TopAGNPS (Preprocessing_outputs of the project), or run TopAGNPS first.")
                 return 
             change_coordinates("AnnAGNPS_Cell_IDs.asc","AnnAGNPS_Cell_IDs_EPSG.asc")
             layer = QgsRasterLayer(fichero("AnnAGNPS_Cell_IDs_EPSG.asc"),"Cells_ras")
-            QgsProject.instance().addMapLayer(layer)
+            self.anadir_capa_ordenada(layer, "topagnps")
                 
         #CELDAS VECTORIAL
         elif output_type == "Cell_vectorial":
             if not os.path.exists(fichero("AnnAGNPS_Cell_IDs.asc")):
-                iface.messageBar().pushMessage("Output not found", "AnnAGNPS_Cell_IDs.asc does not exist",level=Qgis.MessageLevel.Warning)
+                self.warning_message("AnnAGNPS_Cell_IDs.asc was not found in the selected folder. Choose the folder with the outputs of TopAGNPS (Preprocessing_outputs of the project), or run TopAGNPS first.")
                 return
             direccion = save_vectorials("cell")
             change_coordinates("AnnAGNPS_Cell_IDs.asc","cell_1.asc")
@@ -9544,52 +16015,46 @@ class qannagnps():
                     with edit(layer):
                         idx = layer.fields().indexFromName(field.name())
                         layer.renameAttribute(idx, 'Cell_ID')
-            QgsProject.instance().addMapLayer(layer)
-            #Poner etiquetas
-            label_settings = QgsPalLayerSettings()
-            label_settings.enabled = True
-            label_settings.fieldName = "Cell_ID"
-            text_format = QgsTextFormat()
-            text_format.setFont(QFont("Arial", 12))
-            text_format.setSize(15)
-            label_settings.setFormat(text_format)
-            layer.setLabeling(QgsVectorLayerSimpleLabeling(label_settings))
-            layer.setLabelsEnabled(True)
-            layer.triggerRepaint()
-        
+            #Colores suaves por celda y etiquetas pequeñas con halo (ver estilo_celdas_topagnps)
+            self.estilo_celdas_topagnps(layer)
+            self.anadir_capa_ordenada(layer, "topagnps")
+            self.ultima_capa_topagnps = layer
+
         #DELIMITACIÓN DE LA CUENCA RASTER
         elif output_type == "Boundary_raster":
             if not os.path.exists(fichero("BOUND.ASC")):
-                iface.messageBar().pushMessage("Output not found", "BOUND.ASC does not exist",level=Qgis.MessageLevel.Warning)
+                self.warning_message("BOUND.ASC was not found in the selected folder. Choose the folder with the outputs of TopAGNPS (Preprocessing_outputs of the project), or run TopAGNPS first.")
                 return
             change_coordinates("BOUND.ASC","BOUND_EPSG.ASC")
             layer = QgsRasterLayer(fichero("BOUND_EPSG.ASC"),"Watershed_boundary_ras")
-            QgsProject.instance().addMapLayer(layer)
+            self.anadir_capa_ordenada(layer, "topagnps")
             
         #DELIMITACIÓN DE LA CUENCA VECTORIAL
         elif output_type == "Boundary_vectorial":
             if not os.path.exists(fichero("BOUND.ASC")):
-                iface.messageBar().pushMessage("Output not found", "BOUND.ASC does not exist",level=Qgis.MessageLevel.Warning)
+                self.warning_message("BOUND.ASC was not found in the selected folder. Choose the folder with the outputs of TopAGNPS (Preprocessing_outputs of the project), or run TopAGNPS first.")
                 return
             direccion = save_vectorials("bound")
             change_coordinates("BOUND.ASC","BOUND_EPSG.ASC")
             vectorizar_raster(fichero("BOUND_EPSG.ASC"), direccion)
             layer = QgsVectorLayer(direccion,"Watershed_boundary_vec")
-            QgsProject.instance().addMapLayer(layer)
+            self.estilo_limite_topagnps(layer)
+            self.anadir_capa_ordenada(layer, "topagnps")
+            self.ultima_capa_topagnps = layer
             
         #REACHES RASTER
         elif output_type == "Reaches_raster":
             if not os.path.exists(fichero("AnnAGNPS_Reach_IDs.asc")):
-                iface.messageBar().pushMessage("Output not found", "AnnAGNPS_Reach_IDs.asc does not exist",level=Qgis.MessageLevel.Warning)
+                self.warning_message("AnnAGNPS_Reach_IDs.asc was not found in the selected folder. Choose the folder with the outputs of TopAGNPS (Preprocessing_outputs of the project), or run TopAGNPS first.")
                 return
             change_coordinates("AnnAGNPS_Reach_IDs.asc","AnnAGNPS_Reach_IDs_EPSG.asc")
             layer = QgsRasterLayer(fichero("AnnAGNPS_Reach_IDs_EPSG.asc"),"Reaches_ras")
-            QgsProject.instance().addMapLayer(layer)
+            self.anadir_capa_ordenada(layer, "topagnps")
         
         #REACHES VECTORIAL
         elif output_type == "Reaches_vectorial":
             if not os.path.exists(fichero("AnnAGNPS_Reach_IDs.asc")):
-                iface.messageBar().pushMessage("Output not found", "AnnAGNPS_Reach_IDs.asc does not exist",level=Qgis.MessageLevel.Warning)
+                self.warning_message("AnnAGNPS_Reach_IDs.asc was not found in the selected folder. Choose the folder with the outputs of TopAGNPS (Preprocessing_outputs of the project), or run TopAGNPS first.")
                 return
             change_coordinates("AnnAGNPS_Reach_IDs.asc","AnnAGNPS_Reach_IDs_EPSG.asc")
             direccion = save_vectorials("reaches")
@@ -9609,88 +16074,69 @@ class qannagnps():
                     with edit(layer):
                         idx = layer.fields().indexFromName(field.name())
                         layer.renameAttribute(idx, 'Reach_ID')
-            QgsProject.instance().addMapLayer(layer)
-            #Poner simbología categorizada
-            unique_values = list(set([x["Reach_ID"] for x in layer.getFeatures()]))
-            category_colors = {}
-            color_ramp = QgsStyle().defaultStyle().colorRamp('Spectral')
-            color_count = len(unique_values)
-            categories = []
-            line_width = 1 
-            for i, value in enumerate(unique_values):
-                color = color_ramp.color(i / color_count)
-                symbol = QgsSymbol.defaultSymbol(layer.geometryType())
-                symbol.setColor(color)
-                symbol.setWidth(line_width)  # Establecer el grosor de línea personalizado
-                category = QgsRendererCategory(value, symbol, str(value))
-                categories.append(category)
-            symbol = QgsSymbol.defaultSymbol(layer.geometryType())
-            symbol.setColor(QColor(200, 200, 200))  # Color gris para "Otros"
-            symbol.setWidth(line_width)  # Establecer el grosor de línea personalizado
-            category = QgsRendererCategory("Otros", symbol, "Otros")
-            categories.append(category)
-            renderer = QgsCategorizedSymbolRenderer("Reach_ID", categories)
-            layer.setRenderer(renderer)
-            layer.triggerRepaint()
+            #Cauces en azul, más gruesos cuanto más área drenan (antes, un color distinto por tramo, sin jerarquía)
+            self.estilo_tramos_topagnps(layer, self.output.lineEdit_2.text())
+            self.anadir_capa_ordenada(layer, "topagnps")
+            self.ultima_capa_topagnps = layer
         
         #ACCUMULATED AREA
         elif output_type == "Accumulated":
             if not os.path.exists(fichero("UPAREA.asc")):
-                iface.messageBar().pushMessage("Output not found", "UPAREA.asc does not exist",level=Qgis.MessageLevel.Warning)
+                self.warning_message("UPAREA.asc was not found in the selected folder. Choose the folder with the outputs of TopAGNPS (Preprocessing_outputs of the project), or run TopAGNPS first.")
                 return
             layer = QgsRasterLayer(fichero("UPAREA.asc"),"Accumulated_area")
-            QgsProject.instance().addMapLayer(layer)
+            self.anadir_capa_ordenada(layer, "topagnps")
         
         #TERRAIN SLOPE
         elif output_type == "Terrain_slope":
             if not os.path.exists(fichero("TSLOPE.ASC")):
-                iface.messageBar().pushMessage("Output not found", "TSLOPE.ASC does not exist",level=Qgis.MessageLevel.Warning)
+                self.warning_message("TSLOPE.ASC was not found in the selected folder. Choose the folder with the outputs of TopAGNPS (Preprocessing_outputs of the project), or run TopAGNPS first.")
                 return
             layer = QgsRasterLayer(fichero("TSLOPE.ASC"),"Terrain_slope")
-            QgsProject.instance().addMapLayer(layer)
+            self.anadir_capa_ordenada(layer, "topagnps")
         
         #HYDRAULIC SLOPE
         elif output_type == "Hydraulic":
             if not os.path.exists(fichero("HSLOPE.ASC")):
-                iface.messageBar().pushMessage("Output not found", "HSLOPE.ASC does not exist",level=Qgis.MessageLevel.Warning)
+                self.warning_message("HSLOPE.ASC was not found in the selected folder. Choose the folder with the outputs of TopAGNPS (Preprocessing_outputs of the project), or run TopAGNPS first.")
                 return
             layer = QgsRasterLayer(fichero("HSLOPE.ASC"),"Hydraulic_slope")
-            QgsProject.instance().addMapLayer(layer)
+            self.anadir_capa_ordenada(layer, "topagnps")
 
         #TERRAIN ASPECT
         elif output_type == "Terrain_aspect":
             if not os.path.exists(fichero("TASPEC.ASC")):
-                iface.messageBar().pushMessage("Output not found", "TASPEC.ASC does not exist",level=Qgis.MessageLevel.Warning)
+                self.warning_message("TASPEC.ASC was not found in the selected folder. Choose the folder with the outputs of TopAGNPS (Preprocessing_outputs of the project), or run TopAGNPS first.")
                 return
             layer = QgsRasterLayer(fichero("TASPEC.ASC"),"Terrain_aspect")
-            QgsProject.instance().addMapLayer(layer)
+            self.anadir_capa_ordenada(layer, "topagnps")
         
         #RUSLE LS FACTOR
         elif output_type == "RUSLE":
             if not os.path.exists(fichero("AgFlow_LS_Factor.asc")):
-                iface.messageBar().pushMessage("Output not found", "AgFlow_LS_Factor.asc does not exist",level=Qgis.MessageLevel.Warning)
+                self.warning_message("AgFlow_LS_Factor.asc was not found in the selected folder. Choose the folder with the outputs of TopAGNPS (Preprocessing_outputs of the project), or run TopAGNPS first.")
                 return
             layer = QgsRasterLayer(fichero("AgFlow_LS_Factor.asc"),"RUSLE_LS_factor")
-            QgsProject.instance().addMapLayer(layer)
+            self.anadir_capa_ordenada(layer, "topagnps")
         
         #CELL LONGEST FLOW PATH RASTER
         elif output_type == "Longest_raster":
             if not os.path.exists(fichero("AgFlow_Cell_Longest_Flow_Path.asc")):
-                iface.messageBar().pushMessage("Output not found", "AgFlow_Cell_Longest_Flow_Path.asc does not exist",level=Qgis.MessageLevel.Warning)
+                self.warning_message("AgFlow_Cell_Longest_Flow_Path.asc was not found in the selected folder. Choose the folder with the outputs of TopAGNPS (Preprocessing_outputs of the project), or run TopAGNPS first.")
                 return
             layer = QgsRasterLayer(fichero("AgFlow_Cell_Longest_Flow_Path.asc"),"Cell_longest_flow_raster")
-            QgsProject.instance().addMapLayer(layer)
+            self.anadir_capa_ordenada(layer, "topagnps")
 
         #CELL LONGEST FLOW PATH VECTORIAL
         elif output_type == "Longest_vectorial":
             if not os.path.exists(fichero("AgFlow_Cell_Longest_Flow_Path.asc")):
-                iface.messageBar().pushMessage("Output not found", "AgFlow_Cell_Longest_Flow_Path.asc does not exist",level=Qgis.MessageLevel.Warning)
+                self.warning_message("AgFlow_Cell_Longest_Flow_Path.asc was not found in the selected folder. Choose the folder with the outputs of TopAGNPS (Preprocessing_outputs of the project), or run TopAGNPS first.")
                 return
             direccion = save_vectorials("longpath")
             change_coordinates("AgFlow_Cell_Longest_Flow_Path.asc","AgFlow_Cell_Longest_Flow_Path_epsg.asc")
             vectorizar_raster(fichero("AgFlow_Cell_Longest_Flow_Path_epsg.asc"), direccion, lineas=True)
             layer = QgsVectorLayer(direccion,"Cell_longest_flow_raster_vec")
-            QgsProject.instance().addMapLayer(layer)
+            self.anadir_capa_ordenada(layer, "topagnps")
             #Cambio de formato de la capa
             symbol = QgsLineSymbol()
             symbol.setWidth(1)
@@ -9707,7 +16153,8 @@ class qannagnps():
                 summary = pd.read_csv(fichero_summary,encoding = "ISO-8859-1",delimiter=",")
                 #Función para crear la capa con los puntos PEG
                 def create_layer():
-                    layer = QgsVectorLayer("Point?crs={}".format(self.epsg), "PEG_Points", "memory")
+                    layer = QgsVectorLayer("Point", "PEG_Points", "memory")
+                    layer.setCrs(crs_salidas)
                     layer.dataProvider().addAttributes([QgsField("id", FIELD_TYPE_STRING), 
                                                         QgsField("Drainage_area", FIELD_TYPE_DOUBLE),
                                                         QgsField("Luparea", FIELD_TYPE_DOUBLE),
@@ -9744,7 +16191,7 @@ class qannagnps():
                     layer.dataProvider().addFeatures(features)
                     return layer
                 summary_layer = create_layer()
-                QgsProject.instance().addMapLayer(summary_layer)
+                self.anadir_capa_ordenada(summary_layer, "topagnps")
             except:
                 pass
 
@@ -9758,10 +16205,7 @@ class qannagnps():
     def add_master(self):
         #Método para añadir la información de un archivo master a los inputs de AnnAGNPS
         #Se abre la opción de escoger archivo y se obtiene la información
-        try:
-            fname = QFileDialog.getOpenFileName(self.inputs,"Select master file",self.direccion+"\\Processing_inputs","CSV files (*.csv)")
-        except:
-            fname = QFileDialog.getOpenFileName(self.inputs,"Select master file","C/","CSV files (*.csv)")
+        fname = QFileDialog.getOpenFileName(self.inputs,"Select master file",self.carpeta_inicio("Processing_inputs"),"CSV files (*.csv)")
         if fname[0]!="":
             try:
                 master_df = pd.read_csv(fname[0],encoding = "ISO-8859-1",delimiter=",")
@@ -9771,40 +16215,8 @@ class qannagnps():
             for i in [self.inputs.l_1,self.inputs.l_2,self.inputs.l_3,self.inputs.l_4,self.inputs.l_5,self.inputs.l_6,self.inputs.l_7,self.inputs.l_8,self.inputs.l_9,self.inputs.l_10,self.inputs.l_11,self.inputs.l_12,self.inputs.l_13,self.inputs.l_14,self.inputs.l_15,self.inputs.l_16,self.inputs.l_17,self.inputs.l_18,self.inputs.l_19,self.inputs.l_20,self.inputs.l_21,self.inputs.l_22,self.inputs.l_23,self.inputs.l_24,self.inputs.l_25,self.inputs.l_26,self.inputs.l_27,self.inputs.l_28,self.inputs.l_29,self.inputs.l_30,self.inputs.l_31,self.inputs.l_32,self.inputs.l_33,self.inputs.l_34,self.inputs.l_35,self.inputs.l_36,self.inputs.l_37,self.inputs.l_38,self.inputs.l_39,self.inputs.l_40,self.inputs.l_41,self.inputs.l_42,self.inputs.l_43,self.inputs.l_44,self.inputs.l_45,self.inputs.l_46,self.inputs.l_47,self.inputs.l_48,self.inputs.l_49,self.inputs.l_50,self.inputs.l_51,self.inputs.l_52,self.inputs.l_53,self.inputs.l_54,self.inputs.l_55,self.inputs.l_56,self.inputs.l_57,self.inputs.l_58,self.inputs.l_59,self.inputs.l_60,self.inputs.l_61,self.inputs.l_62,self.inputs.l_63,self.inputs.l_64,self.inputs.l_65,self.inputs.l_66,self.inputs.l_67,self.inputs.l_68,self.inputs.l_69,self.inputs.l_70,self.inputs.l_71]:
                 i.setText("")
             #Creación de diccionario que contiene las lineas de texto en donde hay que poner el nombre del archivo que contiene a cada sección 
-            master_dict = {"AnnAGNPS ID":self.inputs.l_54,"Aquaculture Pond Data":self.inputs.l_2,
-                               "Aquaculture Schedule Data":self.inputs.l_24,"Cell Data":self.inputs.l_3,"Classic Gully Data":self.inputs.l_4,
-                               "Contour Data":self.inputs.l_25,"Crop Data":self.inputs.l_26,"Crop Growth Data":self.inputs.l_27,
-                               "Ephemeral Gully Data":self.inputs.l_5,"Feedlot Data":self.inputs.l_6,"Feedlot Management Data":self.inputs.l_28,
-                               "Fertilizer Application Data":self.inputs.l_29,"Fertilizer Reference Data":self.inputs.l_30,
-                               "Field Pond Data":self.inputs.l_7,"Geology Data":self.inputs.l_31,
-                               "Global Error and Warning Limits Data":self.inputs.l_55,"Global IDs Factors and Flags Data":self.inputs.l_56,
-                               "Hydraulic Geometry Data":self.inputs.l_32,"Impoundment Data":self.inputs.l_8,
-                               "Irrigation Application Data":self.inputs.l_33,"Management Field Data":self.inputs.l_34,
-                               "Management Operation Data":self.inputs.l_35,"Management Schedule Data":self.inputs.l_36,
-                               "Non-Crop Data":self.inputs.l_37,
-                               "Pesticide Application Data":self.inputs.l_38,"Pesticide Initial Conditions Data":self.inputs.l_57,
-                               "Pesticide Reference Data":self.inputs.l_39,"PL Calibration Data":self.inputs.l_58,
-                               "Point Source Data":self.inputs.l_9,"RCN Calibration Data":self.inputs.l_59,"Reach Data":self.inputs.l_10,
-                               "Reach Nutrient Half-life Data":self.inputs.l_40,"Runoff Curve Number Data":self.inputs.l_42,
-                               "Simulation Period Data":self.inputs.l_60,"Soil Data":self.inputs.l_43,"Soil Layer Data":self.inputs.l_44,
-                               "Soil Initial Conditions Data":self.inputs.l_61,"Strip Crop Data":self.inputs.l_45,
-                               "Tile Drain Data":self.inputs.l_46,"Watershed Data":self.inputs.l_12,"EI Pct Data":self.inputs.l_50,
-                               "STORM TYPE DATA - RFD":self.inputs.l_51,"STORM TYPE DATA - UPDRC":self.inputs.l_52,
-                               "Output Options - Global":self.inputs.l_63,"Output Options - AA":self.inputs.l_68,"Output Options - EV":self.inputs.l_69,
-                               "Output Options - CSV":self.inputs.l_64,"Output Options - DPP":self.inputs.l_65,
-                               "Output Options - NPT":self.inputs.l_66,"Output Options - SIM":self.inputs.l_67,
-                               "Output Options - TBL":self.inputs.l_70,"Output Options - MN/MX":self.inputs.l_71,
-                               "Output Options - Cell":self.inputs.l_14,"Output Options - Feedlot":self.inputs.l_15,
-                               "Output Options - Field Pond":self.inputs.l_16,
-                               "Output Options - Classic Gully":self.inputs.l_17,
-                               "Output Options - Ephemeral Gully":self.inputs.l_18,
-                               "Output Options - Impoundment":self.inputs.l_19,
-                               "Output Options - Point Source":self.inputs.l_20,
-                               "Output Options - Reach":self.inputs.l_21,
-                               "Output Options - Wetland":self.inputs.l_22,
-                               "CLIMATE DATA - STATION":self.inputs.l_48,
-                               "CLIMATE DATA - DAILY":self.inputs.l_49,"Wetland Data":self.inputs.l_13,"Riparian Buffer Data":self.inputs.l_41,
-                               "RUSLE2 Data":self.inputs.l_62,"RiceWQ Data":self.inputs.l_11}
+            #Sección del master file -> campo de texto del diálogo de inputs (registro de procesamiento_inputs.py)
+            master_dict = {e.seccion: getattr(self.inputs,e.linea) for e in ENTRADAS_PROCESAMIENTO}
             inverted_dic = {value: key for key, value in master_dict.items()}
             #Aquí se añade a cada linea de texto (lineEdit) la dirección que habría que poner, teniendo en cuenta que se puede poner en formato .\general etc. o la dirección completa
             dic_watershed = {}
@@ -9901,34 +16313,30 @@ class qannagnps():
     def change_directory_input(self,section):
         #Método para cambiar el directorio de las secciones en el diálog de AnnAGNPS input editor
         if section =="watershed":
-            if hasattr(self, 'mdt_directory'):
-                fname = QFileDialog.getExistingDirectory(self.inputs, "Select folder", self.direccion)
-            else:
-                fname = QFileDialog.getExistingDirectory(self.inputs, "Select folder", "C/")
+            fname = QFileDialog.getExistingDirectory(self.inputs, "Select folder", self.carpeta_inicio_seccion("watershed", self.inputs.l_1))
             if fname!="":
                 self.inputs.l_1.setText(fname)
         if section =="general":
-            if hasattr(self, 'mdt_directory'):
-                fname = QFileDialog.getExistingDirectory(self.inputs, "Select folder", self.direccion)
-            else:
-                fname = QFileDialog.getExistingDirectory(self.inputs, "Select folder", "C/")
+            fname = QFileDialog.getExistingDirectory(self.inputs, "Select folder", self.carpeta_inicio_seccion("general", self.inputs.l_23))
             if fname!="":
                 self.inputs.l_23.setText(fname)
         if section =="climate":
-            if hasattr(self, 'mdt_directory'):
-                fname = QFileDialog.getExistingDirectory(self.inputs, "Select folder", self.direccion)
-            else:
-                fname = QFileDialog.getExistingDirectory(self.inputs, "Select folder", "C/")
+            fname = QFileDialog.getExistingDirectory(self.inputs, "Select folder", self.carpeta_inicio_seccion("climate", self.inputs.l_47))
             if fname!="":
                 self.inputs.l_47.setText(fname)
         if section =="simulation":
-            if hasattr(self, 'mdt_directory'):
-                fname = QFileDialog.getExistingDirectory(self.inputs, "Select folder", self.direccion)
-            else:
-                fname = QFileDialog.getExistingDirectory(self.inputs, "Select folder", "C/")
+            fname = QFileDialog.getExistingDirectory(self.inputs, "Select folder", self.carpeta_inicio_seccion("simulation", self.inputs.l_53))
             if fname!="":
                 self.inputs.l_53.setText(fname)
     
+    def carpeta_inicio_seccion(self, seccion, linea):
+        #Carpeta en la que se abre el "Change" de una sección: la que ya tiene si se ha elegido una; si no,
+        #Processing_inputs/<sección> del proyecto
+        actual = linea.text().strip()
+        if actual and os.path.isdir(actual) and not self.es_carpeta_generica(actual):
+            return actual
+        return self.carpeta_inicio(f"Processing_inputs/{seccion}", "Processing_inputs")
+
     def information_in_folder(self,carpeta):
         """Method to check if a folder has information about a QAnnAGNPS project"""
         carpetas_control = {
@@ -10036,6 +16444,10 @@ class qannagnps():
 
 
     def save_project(self,overwrite = False):
+        self.comprobar_ningun_analisis_en_marcha("saving the project")
+        problema = problema_nombre_carpeta(self.dlg.name_of_project.text())
+        if problema:
+            raise AvisoUsuario(problema + " (About tab, Name of the project): it is the name of the folder where the project is saved.")
         #Método para guardar el proyecto
         
         #Si no existe una carepta de trabajo entonces error
@@ -10163,13 +16575,19 @@ class qannagnps():
         unique_soil = self.dlg.lineEdit.text()
         unique_landuse = self.dlg.lineEdit_2.text()
         # Se crea el diccionario en el que se asigna a cada entrada un valor
-        dic_save = {"Input":"value","project_folder":str(self.dlg.project.text()),"epsg":QgsProject.instance().crs().authid(),"dem": dem_layer,"dem_name":dem_name,"soil_layer":soil_layer,"soil_name":soil_name,"soil_column":soil_column,"use_layer":use_layer,"use_name":use_name,"use_column":use_column,
+        dic_save = {"Input":"value","project_folder":str(self.dlg.project.text()),"epsg":crs_a_texto(QgsProject.instance().crs()),"dem": dem_layer,"dem_name":dem_name,"soil_layer":soil_layer,"soil_name":soil_name,"soil_column":soil_column,"use_layer":use_layer,"use_name":use_name,"use_column":use_column,
             "buffer_layer":buffer_layer,"buffer_name":buffer_name,"vegetation_layer":vegetation_layer,"vegetation_name":vegetation_name,"unique_soil":unique_soil,"unique_landuse":unique_landuse,
-            "add_outlet":self.dlg.checkBox_2.isChecked(),"execute_topagnps":self.dlg.cbTop.isChecked(),"execute_annagnps":self.dlg.cbAnn.isChecked()}
+            "add_outlet":self.dlg.checkBox_2.isChecked(),"execute_topagnps":self.dlg.cbTop.isChecked(),"execute_annagnps":self.dlg.cbAnn.isChecked(),
+            #CRS de cada capa (p. ej. un DEM .asc sin .prj no lo lleva en el fichero y al cargar quedaba sin CRS)
+            "dem_crs":crs_a_texto(dem.crs()) if dem is not None else "","soil_crs":crs_a_texto(soil.crs()) if soil is not None else "",
+            "use_crs":crs_a_texto(use.crs()) if use is not None else "","buffer_crs":crs_a_texto(buffer.crs()) if buffer is not None else "",
+            "vegetation_crs":crs_a_texto(vegetation.crs()) if vegetation is not None else ""}
         #Campos de Preprocessing (CAMPOS_PREPROCESAMIENTO, p.ej. "csa"): se guardan aquí y no en los control
         #files, que solo se modifican al ejecutar
         dic_save.update({nombre_objeto[len("line_"):]:getattr(self.dlg,nombre_objeto).text() for nombre_objeto,*_ in CAMPOS_PREPROCESAMIENTO})
         dic_save["ephemeral_gullies"] = self.dlg.check_peg.isChecked()
+        #Campos de la tarjeta Simulation de Processing editados y aún no escritos en sus ficheros (se escriben al ejecutar)
+        dic_save.update(self.campos_procesamiento_para_guardar())
             
         
         dic_save_two = {"watershed_directory":cambiar_carpeta_base(self.inputs.l_1.text(),"Processing_inputs"),
@@ -10256,16 +16674,17 @@ class qannagnps():
         # Se guarda el archivo CSV utilizando la API de QGIS
         report_save_stage(1)
         file_path = self.carpeta_guardar_proyectos+f"\\{name_of_project}\\{name_of_project}.csv"
+        #Con csv.writer: un valor con coma (p. ej. una carpeta "Cuenca, 2024") va entre comillas. Antes se escribía tal
+        #cual y al cargar pandas desplazaba las filas y todos los ajustes se leían mal
         try:
-            with open(file_path, 'w') as file:
+            with open(file_path, 'w', newline='', encoding="ISO-8859-1") as file:
+                escritor = csv.writer(file)
                 for key, value in dic_save.items():
                     if key in master_dict and os.path.isabs(value):
                         value = Path(value).name
-                        file.write(f"{key},{value}\n")
-                    else:
-                        file.write(f"{key},{value}\n")
-        except:
-            iface.messageBar().pushMessage("Error Saving Project", f"Please close {file_path}" ,level=Qgis.MessageLevel.Warning)
+                    escritor.writerow([key, value])
+        except PermissionError:
+            self.warning_message(f"Please close {file_path}")
             save_progress_dlg.close()
             return
         
@@ -10446,12 +16865,34 @@ class qannagnps():
 
 
     def load_project(self):
+        self.comprobar_ningun_analisis_en_marcha("loading a project")
         #Método para cargar el proyecto
         
         #If there is not working directory selected then error
         if self.dlg.project.text()=="":
             self.warning_message("Please select a working directory where the files are going to be loaded")
             return
+        problema = problema_carpeta_trabajo(self.dlg.project.text())
+        if problema:
+            raise AvisoUsuario(problema)
+
+        #Proyecto guardado elegido y su fichero de ajustes (<nombre>.csv). Si la carpeta se renombró a mano el
+        #fichero conserva el nombre antiguo: se usa el único .csv que haya en la carpeta del proyecto
+        name_of_project = self.dlg.combo_created_projects.currentText()
+        if name_of_project == "":
+            self.warning_message("There is no saved project selected to load.\n\n"
+                                 f"Saved projects are kept in:\n{self.carpeta_guardar_proyectos}")
+            return
+        carpeta_guardada = self.carpeta_guardar_proyectos +"\\"+name_of_project
+        csv_file = carpeta_guardada+"\\"+name_of_project+".csv"
+        if not os.path.isfile(csv_file):
+            ajustes = glob.glob(glob.escape(carpeta_guardada)+"\\*.csv")
+            if len(ajustes) != 1:
+                self.warning_message(f"The project '{name_of_project}' can't be loaded: its settings file "
+                                     f"{name_of_project}.csv is missing in\n{carpeta_guardada}\n\n"
+                                     "If the folder was renamed, rename its .csv file with the same name.",tipo="error")
+                return
+            csv_file = ajustes[0]
 
         #Progress dialog so the user can see what load_project is doing at each moment (loading can
         #take a long time when the saved project has a lot of data, e.g. a Sensitivity_analysis
@@ -10474,14 +16915,24 @@ class qannagnps():
             load_progress_dlg.setLabelText(f"{load_progress_stages[stage_index]} ({item_index}/{item_total}):\n{item_name}")
             QCoreApplication.processEvents()
 
-        #Se abre el archivo
-        name_of_project = self.dlg.combo_created_projects.currentText()
-        csv_file = self.carpeta_guardar_proyectos +"\\"+name_of_project+"\\"+name_of_project+".csv"
+        #Se abre el archivo (comprobado antes de mostrar el progreso). Si está vacío o no es el de ajustes del plugin
+        #(p. ej. se abrió y guardó en Excel con ";"), se avisa en vez del error de pandas
+        try:
+            project_df = pd.read_csv(csv_file,encoding = "ISO-8859-1",delimiter=",")
+            fila_epsg = project_df[project_df.iloc[:,0]=="epsg"]
+            epsg_proyecto = str(fila_epsg.iloc[0,1])
+        except Exception:
+            load_progress_dlg.close()
+            raise AvisoUsuario(f"The settings file of the saved project '{name_of_project}' is empty or damaged:\n{csv_file}\n\n"
+                               "It is the file where the plugin keeps the options of the project (it may have been opened "
+                               "and saved with Excel). The project can't be loaded with it: replace it with a copy, or create "
+                               "the project again.")
 
-        project_df = pd.read_csv(csv_file,encoding = "ISO-8859-1",delimiter=",")
-
-        #Se añade el epsg
-        QgsProject.instance().setCrs(QgsCoordinateReferenceSystem(str(project_df[project_df.iloc[:,0]=="epsg"].iloc[0,1])))
+        #Se añade el CRS del proyecto (código EPSG o, si es un CRS personalizado, su WKT). Si no se guardó ninguno
+        #válido se deja el que tenga QGIS (antes se ponía un CRS vacío)
+        crs_proyecto = crs_desde_texto(epsg_proyecto)
+        if crs_proyecto is not None:
+            QgsProject.instance().setCrs(crs_proyecto)
 
         #Put the name to the project
         self.dlg.name_of_project.setText(name_of_project)
@@ -10537,23 +16988,22 @@ class qannagnps():
         layers = {"dem":change_direction(project_df[project_df.iloc[:,0]=="dem"].iloc[0,1]),"soil_layer":change_direction(project_df[project_df.iloc[:,0]=="soil_layer"].iloc[0,1]),
             "use_layer":change_direction(project_df[project_df.iloc[:,0]=="use_layer"].iloc[0,1]),"buffer":change_direction(project_df[project_df.iloc[:,0]=="buffer_layer"].iloc[0,1]),
             "vegetation":change_direction(project_df[project_df.iloc[:,0]=="vegetation_layer"].iloc[0,1])}
-        #Bucle para añadir capas
-        names = {"dem":"dem_name","buffer":"buffer_name","vegetation":"vegetation_name"}
+        #Capas, cada una con el nombre y el CRS con los que se guardó, en un grupo con el nombre del proyecto y siempre en
+        #el mismo orden (usos, suelos, DEM, buffer, vegetación), como las del ejemplo (colocar_capas_en_grupo)
+        names = {"dem":"dem_name","buffer":"buffer_name","vegetation":"vegetation_name","soil_layer":"soil_name","use_layer":"use_name"}
+        claves_crs = {"dem":"dem_crs","soil_layer":"soil_crs","use_layer":"use_crs","buffer":"buffer_crs","vegetation":"vegetation_crs"}
+        claves_grupo = {"dem":"dem","buffer":"buffer","vegetation":"vegetation","soil_layer":"soil","use_layer":"management"}
+        def valor_guardado(clave):
+            fila = project_df[project_df.iloc[:,0]==clave]
+            return None if fila.empty or str(fila.iloc[0,1]) == "nan" else str(fila.iloc[0,1])
+        entradas = {}
         for i in layers.keys():
-            if i in project_df.iloc[:,0].values:
-                layer_exists = False
-                for layer in QgsProject.instance().mapLayers().values():
-                    if not layers[i]=="nan" and os.path.abspath(layer.source()) == project_df[project_df.iloc[:,0]==i].iloc[0,1]:
-                        layer_exists = True
-                        break
-                if not layer_exists:
-                    if (i == "dem" or i == "buffer" or i == "vegetation" ) and not layers[i]=="nan":
-                        layer = QgsRasterLayer(layers[i],project_df[project_df.iloc[:,0]==names[i]].iloc[0,1])
-                        QgsProject.instance().addMapLayer(layer)
-                    elif not layers[i]=="nan":
-                        layer = QgsVectorLayer(layers[i],i)
-                        QgsProject.instance().addMapLayer(layer)
-        
+            if layers[i]=="nan":
+                continue
+            nombre = valor_guardado(names[i]) or os.path.splitext(os.path.basename(layers[i].split("|")[0]))[0]
+            entradas[claves_grupo[i]] = (layers[i], nombre, crs_desde_texto(valor_guardado(claves_crs[i])))
+        capas_cargadas = self.colocar_capas_en_grupo(f"Project: {name_of_project}", entradas)
+
         #Se añaden al combobox la lista de las capas que hay en qgis. Sino, por ejemplo, cuando no tengo capas y cargo, no hay ninguna capa que elegir en el combobox. 
         #Hacer que los desplegables (y las columnas) se queden vacíos después de las cargas anteriores
         comboboxes = [self.dlg.comboBox,self.dlg.cbSoil,self.dlg.cbMan,self.dlg.comboBox_2,self.dlg.comboBox_3]
@@ -10563,13 +17013,10 @@ class qannagnps():
         self.dlg.cbColumnSoil.clear()
         self.dlg.cbColumnMan.clear()
 
-        #Se eligen en los desplegables las capas del proyecto guardado (buscando la capa por su ruta)
-        capas_qgis = [node.layer() for node in QgsProject.instance().layerTreeRoot().findLayers() if node.layer() is not None]
-        names = ["dem", "soil_layer","use_layer","buffer","vegetation"]
-        for i in range(len(comboboxes)):
-            capa = next((c for c in capas_qgis if os.path.normcase(os.path.abspath(c.source())) == os.path.normcase(os.path.abspath(layers[names[i]]))), None)
-            if capa is not None:
-                self.seleccionar_capa_combo(comboboxes[i], capa.id())
+        #Se eligen en los desplegables las capas del proyecto guardado
+        for combo, clave in zip(comboboxes, ["dem", "soil", "management", "buffer", "vegetation"]):
+            if clave in capas_cargadas:
+                self.seleccionar_capa_combo(combo, capas_cargadas[clave].id())
                 
         #Se añaden las columnas al combobox
         #Función para devolver información del archivo guardado
@@ -10591,6 +17038,11 @@ class qannagnps():
         indice_columna = self.dlg.cbColumnMan.findText(str(retrieve_data("use_column")))
         if indice_columna >= 0:
             self.dlg.cbColumnMan.setCurrentIndex(indice_columna)
+        #Las capas de suelo y manejo se etiquetan con la columna guardada (tipo de suelo / manejo de cada polígono)
+        if str(retrieve_data("soil_column")):
+            self.etiquetar_capa_columna(self.dlg.cbSoil, self.dlg.cbColumnSoil)
+        if str(retrieve_data("use_column")):
+            self.etiquetar_capa_columna(self.dlg.cbMan, self.dlg.cbColumnMan)
 
         #Campos de Preprocessing (CAMPOS_PREPROCESAMIENTO): lo que difiera de su control file es algo escrito y
         #aún no ejecutado, así que se marca como editado para que se guarde en el control file al ejecutar. Los
@@ -10686,11 +17138,23 @@ class qannagnps():
         #Inputs de AnnAGNPS
         for i in load_dict.keys():
             try:
-                load_dict[i].setText(str(retrieve_data(i)))
+                texto = str(retrieve_data(i))
+                #Proyectos guardados con el texto anterior ("-- Provided by TopAGNPS --"): se pone el actual
+                load_dict[i].setText(TEXTO_TOPAGNPS if texto in TEXTOS_TOPAGNPS_ANTIGUOS else texto)
             except:
                 load_progress_dlg.close()
                 self.warning_message("Error Loading Project\nThe file you have selected does not have the format or information necessary to upload a project",tipo="error")
                 return
+
+        #Campos de la tarjeta Simulation de Processing que estaban pendientes de escribir (proyectos nuevos)
+        self.restaurar_campos_procesamiento({clave: retrieve_data(clave) for clave in project_df.iloc[:,0].values
+                                             if str(clave).startswith("proc_")})
+
+        #Mapas de suelos y de usos con un color y un nombre por tipo (con los ficheros de Soil Data y Management Field
+        #Data ya cargados), como los del ejemplo; si el usuario les había puesto su propio estilo se mantiene
+        self.estilizar_mapas_preprocesamiento()
+        if "dem" in capas_cargadas:
+            self.acercar_a_capa(capas_cargadas["dem"])
 
         load_progress_dlg.setValue(len(load_progress_stages))
         load_progress_dlg.close()
@@ -10727,12 +17191,22 @@ class qannagnps():
         self.warning_message(f"Project '{name_of_project}' deleted.",tipo="success")
 
 
+    def proyectos_guardados(self):
+        """Names of the saved projects: the folders of the saved-projects folder that have the
+        project folders inside (Processing_inputs or Preprocessing_inputs). Other folders (e.g. parameter_sets, made
+        when a parameter table is saved without a project) gave errors when they were chosen as a project."""
+        carpeta = self.carpeta_guardar_proyectos
+        try:
+            nombres = os.listdir(carpeta)
+        except OSError:
+            return []
+        return [f for f in nombres if any(os.path.isdir(os.path.join(carpeta, f, s)) for s in ("Processing_inputs", "Preprocessing_inputs"))]
+
     def update_saved_projects(self,update_scenario = True):
         """Method to update the projects that are available in the computer"""
         #In the main windo. 
         project_names = [
-            f for f in os.listdir(self.carpeta_guardar_proyectos)
-            if os.path.isdir(os.path.join(self.carpeta_guardar_proyectos, f))
+            f for f in self.proyectos_guardados()
         ]
         
         self.dlg.combo_created_projects.clear()
@@ -10782,56 +17256,36 @@ class qannagnps():
     def search_document(self,line):
         #Método para elegir en el buscador de archivos el archivo de cada input de AnnAGNPS
         #Este diccionario es para que cuando vaya a seleccionar el archivo le diga exactamente qué archivo tiene que seleccionar
-        master_dict = {"AnnAGNPS ID":self.inputs.l_54,"Aquaculture Pond Data":self.inputs.l_2,
-                               "Aquaculture Schedule Data":self.inputs.l_24,"Cell Data":self.inputs.l_3,"Classic Gully Data":self.inputs.l_4,
-                               "Contour Data":self.inputs.l_25,"Crop Data":self.inputs.l_26,"Crop Growth Data":self.inputs.l_27,
-                               "Ephemeral Gully Data":self.inputs.l_5,"Feedlot Data":self.inputs.l_6,"Feedlot Management Data":self.inputs.l_28,
-                               "Fertilizer Application Data":self.inputs.l_29,"Fertilizer Reference Data":self.inputs.l_30,
-                               "Field Pond Data":self.inputs.l_7,"Geology Data":self.inputs.l_31,
-                               "Global Error and Warning Limits Data":self.inputs.l_55,"Global IDs Factors and Flags Data":self.inputs.l_56,
-                               "Hydraulic Geometry Data":self.inputs.l_32,"Impoundment Data":self.inputs.l_8,
-                               "Irrigation Application Data":self.inputs.l_33,"Management Field Data":self.inputs.l_34,
-                               "Management Operation Data":self.inputs.l_35,"Management Schedule Data":self.inputs.l_36,
-                               "Non-Crop Data":self.inputs.l_37,
-                               "Pesticide Application Data":self.inputs.l_38,"Pesticide Initial Conditions Data":self.inputs.l_57,
-                               "Pesticide Reference Data":self.inputs.l_39,"PL Calibration Data":self.inputs.l_58,
-                               "Point Source Data":self.inputs.l_9,"RCN Calibration Data":self.inputs.l_59,"Reach Data":self.inputs.l_10,
-                               "Reach Nutrient Half-life Data":self.inputs.l_40,"Runoff Curve Number Data":self.inputs.l_42,
-                               "Simulation Period Data":self.inputs.l_60,"Soil Data":self.inputs.l_43,"Soil Layer Data":self.inputs.l_44,
-                               "Soil Initial Conditions Data":self.inputs.l_61,"Strip Crop Data":self.inputs.l_45,
-                               "Tile Drain Data":self.inputs.l_46,"Watershed Data":self.inputs.l_12,"EI Pct Data":self.inputs.l_50,
-                               "STORM TYPE DATA - RFD":self.inputs.l_51,"STORM TYPE DATA - UPDRC":self.inputs.l_52,
-                               "Output Options - Global":self.inputs.l_63,"Output Options - AA":self.inputs.l_68,"Output Options - EV":self.inputs.l_69,
-                               "Output Options - CSV":self.inputs.l_64,"Output Options - DPP":self.inputs.l_65,
-                               "Output Options - NPT":self.inputs.l_66,"Output Options - SIM":self.inputs.l_67,
-                               "Output Options - TBL":self.inputs.l_70,"Output Options - MN/MX":self.inputs.l_71,
-                               "Output Options - Cell":self.inputs.l_14,"Output Options - Feedlot":self.inputs.l_15,
-                               "Output Options - Field Pond":self.inputs.l_16,
-                               "Output Options - Classic Gully":self.inputs.l_17,
-                               "Output Options - Ephemeral Gully":self.inputs.l_18,
-                               "Output Options - Impoundment":self.inputs.l_19,
-                               "Output Options - Point Source":self.inputs.l_20,
-                               "Output Options - Reach":self.inputs.l_21,
-                               "Output Options - Wetland":self.inputs.l_22,
-                               "CLIMATE DATA - STATION":self.inputs.l_48,
-                               "CLIMATE DATA - DAILY":self.inputs.l_49,"Wetland Data":self.inputs.l_13,"Riparian Buffer Data":self.inputs.l_41,
-                               "RUSLE2 Data":self.inputs.l_62,"RiceWQ Data":self.inputs.l_11}
+        #Sección del master file -> campo de texto del diálogo de inputs (registro de procesamiento_inputs.py)
+        master_dict = {e.seccion: getattr(self.inputs,e.linea) for e in ENTRADAS_PROCESAMIENTO}
         inverted_dic = {value: key for key, value in master_dict.items()}
         #Seleccionar archivo
-        fname = QFileDialog.getOpenFileName(self.inputs,f"Select {inverted_dic[line]} file","C/","CSV files (*.csv)")
+        #Carpeta en la que se abre: la del fichero que ya tiene puesto; si no, la carpeta de su sección si se ha
+        #elegido una (no la genérica del working directory); si no, Processing_inputs/<sección> del proyecto
+        entrada = next((e for e in ENTRADAS_PROCESAMIENTO if getattr(self.inputs, e.linea) is line), None)
+        actual = line.text().strip()
+        carpeta_seccion = self.dic_folder[line].text().strip() if line in self.dic_folder else ""
+        if actual and actual != TEXTO_TOPAGNPS and os.path.isabs(actual) and os.path.isdir(os.path.dirname(actual)):
+            inicio = os.path.dirname(actual)
+        elif carpeta_seccion and os.path.isdir(carpeta_seccion) and not self.es_carpeta_generica(carpeta_seccion):
+            inicio = carpeta_seccion
+        else:
+            inicio = self.carpeta_inicio(f"Processing_inputs/{entrada.carpeta}" if entrada else "", "Processing_inputs")
+        fname = QFileDialog.getOpenFileName(self.inputs,f"Select {inverted_dic[line]} file",inicio,"CSV files (*.csv)")
         #Condiciones en donde si se elige un archivo y la carpeta coincide con la de su sección, solo se pone el nombre del archivo, sino toda la dirección.
-        if fname[0]!="":
-            if os.path.split(fname[0])[0] == self.dic_folder[line].text():
-                line.setText(os.path.split(fname[0])[1])
-            else:
-                line.setText(fname[0])
-        
-        #Si se ha elegido antes que los datos provengan de TopAGNPS entonces se quita el check
+        #Si se cierra el buscador sin elegir nada no se cambia nada (antes se quitaba igualmente "Provided by TopAGNPS"
+        #y el campo se quedaba vacío)
+        if fname[0]=="":
+            return
+        #Si se ha elegido antes que los datos provengan de TopAGNPS entonces se quita el check (antes de poner el
+        #fichero: al quitarlo se borra el texto "Provided by TopAGNPS")
         dic_search_check = {self.inputs.l_3:self.inputs.checkBox,self.inputs.l_5:self.inputs.checkBox_2,self.inputs.l_10:self.inputs.checkBox_3,self.inputs.l_41:self.inputs.checkBox_4,self.inputs.l_13:self.inputs.checkBox_5}
-        try:
+        if line in dic_search_check:
             dic_search_check[line].setChecked(False)
-        except:
-            pass
+        if os.path.normcase(os.path.normpath(os.path.split(fname[0])[0])) == os.path.normcase(os.path.normpath(self.dic_folder[line].text() or ".")):
+            line.setText(os.path.split(fname[0])[1])
+        else:
+            line.setText(fname[0])
     def add_tooltipts(self):
         #Método para añadir los tooltips. La información que aparece cuando pasas el ratón. 
         
@@ -10975,6 +17429,7 @@ class qannagnps():
                 dlg.verticalLayout_2.addWidget(boton)
                 política_tamaño = QtWidgets.QSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding)
                 boton.setSizePolicy(política_tamaño)
+                self.estilo_boton_lista(boton)
                 boton.clicked.connect(lambda _, b = dic[nombre]+extra_parameters.get((section,nombre),[]): self.show_category_parameters(dlg,b,callback))
 
     def show_category_parameters(self,dlg,parameters,callback):
@@ -10991,6 +17446,7 @@ class qannagnps():
             dlg.verticalLayout_3.addWidget(boton)
             política_tamaño = QtWidgets.QSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding)
             boton.setSizePolicy(política_tamaño)
+            self.estilo_boton_lista(boton)
             boton.clicked.connect(lambda _, b = nombre: callback(b))
 
     def annagnps_inputs(self,section):
@@ -11070,8 +17526,94 @@ class qannagnps():
         project = self.dlg_identifiability.project_identifiability.currentText()
         self.build_category_inputs(self.dlg_identifiability,project,section,self.add_parameter_label_identifiability)
 
+    def validar_parametro_nuevo(self,dlg,distribucion=None):
+        """Checks the parameter and the values typed in an analysis window (sensitivity, identifiability or
+        calibration) before its row is added to the table. Before, an empty or wrong value was added and the
+        analysis failed later, after closing the windows. Stops with a notice (AvisoUsuario) if something is wrong"""
+        if dlg.parameter.text().strip()=="":
+            raise AvisoUsuario("Choose a parameter first: click a category (Spatial, Watershed, General, Climate or "
+                               "Simulation) and then the parameter in the list.")
+        etiquetas = {
+            None: ["Minimum","Maximum"],
+            "Uniform": ["Minimum","Maximum"],
+            "Logarithmic uniform": ["Minimum","Maximum"],
+            "Triangular": ["Minimum","Maximum","Peak"],
+            "Normal": ["Mean","Standard deviation"],
+            "Lognormal": ["Mean","Standard deviation"],
+            "Normal truncated": ["Minimum","Maximum","Mean","Standard deviation"],
+        }[distribucion]
+        campos = [dlg.first,dlg.second,getattr(dlg,"third",None),getattr(dlg,"fourth",None)]
+        valores = []
+        for etiqueta,campo in zip(etiquetas,campos):
+            texto = campo.text().strip()
+            try:
+                valores.append(float(texto))
+                if not math.isfinite(valores[-1]):
+                    raise ValueError
+            except ValueError:
+                raise AvisoUsuario(f"'{etiqueta}' must be a number (use a point for decimals)."
+                                   + (f"\n\nNow it is: {texto}" if texto else "\n\nNow it is empty."))
+        if etiquetas[:2]==["Minimum","Maximum"] and valores[0]>=valores[1]:
+            raise AvisoUsuario(f"The minimum ({valores[0]:g}) must be lower than the maximum ({valores[1]:g}).")
+        if distribucion=="Logarithmic uniform" and valores[0]<=0:
+            raise AvisoUsuario("For a logarithmic uniform distribution the minimum must be greater than 0.")
+        if "Standard deviation" in etiquetas and valores[etiquetas.index("Standard deviation")]<=0:
+            raise AvisoUsuario("The standard deviation must be greater than 0.")
+        if distribucion=="Triangular" and not valores[0]<=valores[2]<=valores[1]:
+            raise AvisoUsuario("The peak must be between the minimum and the maximum.")
+
+    def comprobar_ningun_analisis_en_marcha(self, accion="running another one"):
+        """Stops with a notice (AvisoUsuario) if an analysis (sensitivity, one-at-a-time, calibration or
+        identifiability) is still running: a second one would copy its files over the Core_N folders that the
+        running executions are using (it failed with "Permission denied" and mixed both analyses)"""
+        en_marcha = False
+        for tarea in list(getattr(self,"tareas_activas",[]) or []):
+            try:
+                if tarea.status() in (QgsTask.TaskStatus.Queued, QgsTask.TaskStatus.OnHold, QgsTask.TaskStatus.Running):
+                    en_marcha = True
+                    break
+            except RuntimeError:
+                pass #la tarea ya no existe
+        if en_marcha:
+            raise AvisoUsuario("An analysis is still running. Wait until it finishes, or stop it with the "
+                               f"Stop button of its progress window, before {accion}.")
+
+    def validar_tabla_parametros(self,tabla,analisis):
+        """Checks every row of an analysis table before running it (the rows can also come from a loaded
+        parameter set). Stops with a notice (AvisoUsuario) that says which row is wrong"""
+        if tabla.rowCount()==0:
+            raise AvisoUsuario("Please add at least one parameter to the table.")
+        def texto(fila,columna):
+            item = tabla.item(fila,columna)
+            return item.text().strip() if item is not None else ""
+        for fila in range(tabla.rowCount()):
+            nombre = texto(fila,0)
+            if nombre=="":
+                raise AvisoUsuario(f"Row {fila+1} of the table has no parameter. Delete it or add it again.")
+            if analisis=="calibration":
+                if nombre==EPHEMERAL_GULLY_WIDTH_PARAMETER:
+                    continue
+                valores = [texto(fila,1),texto(fila,2)]
+            elif analisis=="oat":
+                valores = [texto(fila,1),texto(fila,2),texto(fila,3)]
+            else:
+                valores = [x.split(":")[-1].strip() for x in texto(fila,2).split(",")]
+            try:
+                numeros = [float(x) for x in valores]
+                if not all(math.isfinite(x) for x in numeros):
+                    raise ValueError
+            except ValueError:
+                mostrados = ", ".join(v if v else "(empty)" for v in valores)
+                raise AvisoUsuario(f"The values of '{nombre}' (row {fila+1} of the table) are not valid numbers: "
+                                   f"{mostrados}\n\nDelete the row and add it again with numbers.")
+            if analisis in ("calibration","oat") and numeros[0]>=numeros[1]:
+                raise AvisoUsuario(f"The minimum of '{nombre}' (row {fila+1} of the table) must be lower than its maximum.")
+            if analisis=="oat" and numeros[2]<=0:
+                raise AvisoUsuario(f"The step of '{nombre}' (row {fila+1} of the table) must be greater than 0.")
+
     def add_sensitivity_table(self):
         #Metod to add sensitivity analysis parameters to table
+        self.validar_parametro_nuevo(self.sensitivity_dialog,self.sensitivity_dialog.distributions.currentText())
         #Añadir columnas
         self.init_parameter_table_columns("sensitivity")
 
@@ -11090,7 +17632,7 @@ class qannagnps():
         distribution = [self.sensitivity_dialog.distributions.itemText(i) for i in range(self.sensitivity_dialog.distributions.count())][self.sensitivity_dialog.distributions.currentIndex()]
         add_element(1,distribution)
         #Add distribution parameters
-        if distribution=="Uniform" or distribution=="Logaritmic uniform":
+        if distribution=="Uniform" or distribution=="Logarithmic uniform":
             add_element(2,f"min:{self.sensitivity_dialog.first.text()},max:{self.sensitivity_dialog.second.text()}")
         elif distribution == "Triangular":
             add_element(2,f"min:{self.sensitivity_dialog.first.text()},max:{self.sensitivity_dialog.second.text()},peak:{self.sensitivity_dialog.third.text()}")
@@ -11115,6 +17657,7 @@ class qannagnps():
         if self.dlg_calibration.parameter.text() == EPHEMERAL_GULLY_WIDTH_PARAMETER:
             self.add_width_equation_calibration_table()
             return
+        self.validar_parametro_nuevo(self.dlg_calibration)
         #Añadir columnas
         self.init_parameter_table_columns("calibration")
 
@@ -11275,6 +17818,7 @@ class qannagnps():
                     self.oat_dialog.verticalLayout_3.addWidget(boton)
                     política_tamaño = QtWidgets.QSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding)
                     boton.setSizePolicy(política_tamaño)
+                    self.estilo_boton_lista(boton)
                     boton.clicked.connect(lambda _, b = nombre: self.add_parameter_label_oat(b))
             except:
                 pass
@@ -11421,6 +17965,22 @@ class qannagnps():
                 "other parameter is held at its baseline while this one is swept. Select a "
                 "project first, or pick a different parameter.")
             return
+        #Mínimo, máximo y paso: números, mínimo < máximo y paso > 0 (antes se añadía cualquier texto y el análisis
+        #fallaba al lanzarlo con un mensaje técnico, p. ej. "arange: cannot compute length")
+        valores = {}
+        for etiqueta,campo in (("Minimum",self.oat_dialog.minimum),("Maximum",self.oat_dialog.maximum),("Step",self.oat_dialog.step)):
+            texto = campo.text().strip()
+            try:
+                valores[etiqueta] = float(texto)
+                if not math.isfinite(valores[etiqueta]):
+                    raise ValueError
+            except ValueError:
+                raise AvisoUsuario(f"'{etiqueta}' must be a number (use a point for decimals)."
+                                   + (f"\n\nNow it is: {texto}" if texto else "\n\nNow it is empty."))
+        if valores["Minimum"]>=valores["Maximum"]:
+            raise AvisoUsuario(f"The minimum ({valores['Minimum']:g}) must be lower than the maximum ({valores['Maximum']:g}).")
+        if valores["Step"]<=0:
+            raise AvisoUsuario("The step must be greater than 0.")
         self.init_parameter_table_columns("oat")
 
         def add_element(columna,texto):
@@ -11509,7 +18069,7 @@ class qannagnps():
                 distribution = "unif"
                 texto = str(self.sensitivity_dialog.table.item(row, 2).text())
                 parameters = [float(x.split(":")[-1]) for x in texto.split(",")]
-            elif str(self.sensitivity_dialog.table.item(row, 1).text()) == "Logaritmic uniform":
+            elif str(self.sensitivity_dialog.table.item(row, 1).text()) == "Logarithmic uniform":
                 distribution = "logunif"
                 texto = str(self.sensitivity_dialog.table.item(row, 2).text())
                 parameters = [float(x.split(":")[-1]) for x in texto.split(",")]
@@ -11626,7 +18186,15 @@ class qannagnps():
                             )
                     except Exception as e:
                         self.end_execution = 1
-                        self.warning_message(str(e),tipo="error")
+                        #shutil.Error trae una lista (origen, destino, motivo) por fichero: se enseña solo el primero
+                        motivo = e.args[0][0][2] if isinstance(e, shutil.Error) and e.args and e.args[0] else str(e)
+                        self.warning_message(f"The files of the project '{selected_project}' could not be copied to\n{destino}\n\n"
+                                             f"Reason: {motivo}\n\n"
+                                             "A file there may be open in another program (e.g. Excel), or another analysis "
+                                             "may still be using that folder. Close it and try again.",tipo="error")
+                        for dialogo_progreso in ("dlg_sensitivity_progress","dlg_oat_progress","dlg_calibration_progress","dlg_identifiability_progress"):
+                            if getattr(self,dialogo_progreso,None) is not None and getattr(self,dialogo_progreso).isVisible():
+                                getattr(self,dialogo_progreso).close()
                         return
             #Ya no se crean EjecutarTopagnps_N.bat / EjecutarAnnAGNPS_N.bat: los modelos se lanzan directamente en cada
             #Core_N (ver ejecutar_modelo)
@@ -11812,7 +18380,14 @@ class qannagnps():
                                  self.dlg_calibration_inputs.annual]:
             time_step_radio.toggled.connect(lambda checked: self.update_graph_calibration_inputs() if checked else None)
 
-        #Modern "control panel" style, applied to the 4 calibration dialogs and the main dialog
+        #The modern "control panel" style of every dialog is applied at the end of initGui, in aplicar_estetica_plugin
+
+
+    def aplicar_estetica_plugin(self):
+        """Common look of every dialog of the plugin: modern "control panel" style sheet with its cards, light buttons
+        for the icon-only and secondary ones (blue is kept for the main action of each place), and some sizes and
+        alignments. It is called at the end of initGui, after every dialog and its widgets have been created: if the
+        widgets are created later they would not get the cards' shadows or the light buttons."""
         dialogs_card_frames = {
             self.dlg_calibration: ["frame","frame_4","frame_5","frame_6","frame_7"],
             self.dlg_calibration_inputs: ["frame"],
@@ -11834,19 +18409,161 @@ class qannagnps():
             self.inputs: ["frame_2","frame_3","frame_4","frame_5"],
             #Mensajes de aviso (warning_message): el texto va en una tarjeta
             self.dlg_warning_message: ["frame"],
+            #Visualización de resultados: cada bloque (filtros, datos generales, gráficos, TopAGNPS) es una tarjeta
+            self.output: ["frame_8","frame_9","frame_10","frame_2"],
+            self.dlg_results_identifiability: ["frame","frame_left"],
+            #Diálogos pequeños que tenían el fondo azul claro antiguo
+            self.dlg_figure_settings: [], self.dlg_overwrite_project: [], self.existing: [], self.overwrite: [],
+            self.documentation: [],
         }
         for dialog,card_frames in dialogs_card_frames.items():
+            #Sin ensurePolished, en los diálogos que todavía no se han mostrado Qt dejaba los widgets con el estilo
+            #que traían del .ui (fondo azul claro, botones grises) aunque la hoja nueva estuviera puesta
+            dialog.ensurePolished()
             dialog.setStyleSheet(self.modern_panel_stylesheet(card_frames))
             for name in card_frames:
                 frame = getattr(dialog,name,None)
                 if frame is not None:
                     self.apply_card_shadow(frame)
 
-        #En el diálogo de inputs y en los control files, los botones solo con icono (sin texto) llevan el estilo claro,
-        #porque sus iconos oscuros (buscar, documento, info...) no se ven sobre el azul de los botones
-        for dialog in [self.inputs,self.ctopagnps,self.cpeg,self.cagbuf,self.cagwet,self.cconcepts,
-                       self.cpothole,self.crasfor,self.craspro,self.dednm,self.agflow]:
-            self.apply_flat_icon_style([boton for boton in dialog.findChildren(QtWidgets.QPushButton) if boton.text().strip()==""])
+        #Botones de añadir/borrar fila de los cuatro análisis iguales en todos (antes: con icono y texto en
+        #sensibilidad e identificabilidad, solo texto en calibración y solo icono en el análisis de uno en uno)
+        for dialog in [self.sensitivity_dialog,self.oat_dialog,self.dlg_calibration,self.dlg_identifiability]:
+            for boton,texto,icono in [(dialog.add,"Add","add.svg"),(dialog.delete_row,"Delete","remove.svg")]:
+                boton.setText(" "+texto)
+                boton.setIcon(QIcon(os.path.join(self.plugin_directory,"images",icono)))
+                boton.setIconSize(QSize(14,14))
+                boton.setMinimumWidth(72)
+        #Los campos de texto sin negrita en todos los diálogos (en los de los control files salían en negrita porque
+        #heredaban la fuente de su etiqueta), y todos con el mismo tamaño de letra
+        tamano = self.dlg.font().pointSizeF()
+        for dialog in dialogs_card_frames:
+            for campo in dialog.findChildren(QLineEdit):
+                fuente = campo.font()
+                if fuente.bold() or (tamano > 0 and fuente.pointSizeF() != tamano):
+                    fuente.setBold(False)
+                    if tamano > 0:
+                        fuente.setPointSizeF(tamano)
+                    campo.setFont(fuente)
+
+        #Resultados de sensibilidad y de uno en uno: las opciones y etiquetas iban a 12 pt (el resto del plugin va al
+        #tamaño normal); con ese tamaño el contenido era más ancho que la ventana y salía una barra de desplazamiento
+        #horizontal que cortaba el gráfico. Los títulos (12 pt en negrita) se quedan como los del resto de diálogos
+        for dialog in [self.dlg_results_sensitivity,self.dlg_results_oat]:
+            for widget in dialog.findChildren(QWidget):
+                if isinstance(widget,(QLabel,QtWidgets.QAbstractButton)):
+                    fuente = widget.font()
+                    if not fuente.bold() and tamano > 0 and fuente.pointSizeF() > tamano + 1:
+                        fuente.setPointSizeF(tamano)
+                        widget.setFont(fuente)
+            #Ancho inicial suficiente para el contenido (sin barra horizontal), sin pasar del 95 % de la pantalla
+            areas = dialog.findChildren(QtWidgets.QScrollArea)
+            if areas and areas[0].widget() is not None:
+                necesario = areas[0].widget().minimumSizeHint().width() + 40
+                pantalla = QApplication.primaryScreen().availableGeometry().width()
+                if dialog.width() < necesario:
+                    dialog.resize(min(necesario, int(pantalla * 0.95)), dialog.height())
+
+        #Botones que no tenían ni texto ni icono: buscar el fichero de resultados y mostrar los datos generales
+        for boton,icono in [(self.dlg_calibration_results.browse,"search.svg"),(self.dlg_results_oat.browse,"search.svg"),
+                            (self.output.general_run,"general.svg")]:
+            boton.setIcon(QIcon(os.path.join(self.plugin_directory,"images",icono)))
+
+        #Los botones solo con icono (sin texto) llevan el estilo claro en todos los diálogos, porque sus iconos oscuros
+        #(buscar, carpeta, documento, info...) no se ven sobre el azul de los botones
+        for dialog in dialogs_card_frames:
+            self.apply_flat_icon_style([boton for boton in dialog.findChildren(QtWidgets.QPushButton)
+                                        if boton.text().strip()=="" and not boton.icon().isNull()])
+
+        #Acciones secundarias en claro; el azul queda para la acción principal de cada sitio (OK, Run, Add, Accept...)
+        dlg = self.dlg
+        secundarios = [dlg.pushButton_7,dlg.pushButton_5,                  #Cancel de Preprocessing y de Processing
+                       dlg.pbControl,                                      #Control files de Preprocessing
+                       dlg.pb_proc_outputs,dlg.pb_ann,dlg.pb_import_master,dlg.pb_check_inputs,
+                       self.overwrite.pushButton_2,self.dlg_overwrite_project.no]
+        for dialog in [self.sensitivity_dialog,self.oat_dialog,self.dlg_calibration,self.dlg_identifiability]:
+            secundarios.append(dialog.delete_row)
+        for dialog in [self.dlg_calibration_results,self.dlg_results_identifiability]:
+            secundarios.append(dialog.pushButton_3)                        #Close
+        self.apply_flat_icon_style(secundarios)
+        #Buscar el fichero de resultados de identificabilidad: lupa como en el resto de diálogos en vez de "..."
+        self.dlg_results_identifiability.browse.setText("")
+        self.dlg_results_identifiability.browse.setIcon(QIcon(os.path.join(self.plugin_directory,"images","search.svg")))
+        self.apply_flat_icon_style([self.dlg_results_identifiability.browse])
+        #Iconos de los botones secundarios de Processing, como los de la barra del diálogo de inputs
+        for boton,icono in [(dlg.pb_ann,"annagnps_input.svg"),(dlg.pb_import_master,"import_master.svg"),
+                            (dlg.pb_check_inputs,"check_ok.svg")]:
+            boton.setIcon(QIcon(os.path.join(self.plugin_directory,"images",icono)))
+            boton.setIconSize(QSize(16,16))
+            #Un espacio para que el texto no quede pegado al icono
+            boton.setText(" "+boton.text().strip())
+
+        #Botones de categoría de los análisis (Spatial, Watershed...): en claro, como una lista de secciones, todos del
+        #mismo ancho y ocupando su columna
+        for dialog in [self.sensitivity_dialog,self.oat_dialog,self.dlg_calibration,self.dlg_identifiability]:
+            categorias = [getattr(dialog,nombre) for nombre in ["Spatial","Watershed","General","Climate","Simulation"] if hasattr(dialog,nombre)]
+            for boton in categorias:
+                boton.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Expanding)
+                boton.setMinimumHeight(30)
+            self.apply_flat_icon_style(categorias)
+
+        #Pestañas Sensitivity, Calibration y Scenario: botones de lanzar del mismo tamaño y alineados en una columna
+        #(cada fila es etiqueta + botón, así que todas las etiquetas de una pestaña llevan el ancho de la más larga)
+        for grupo in [[dlg.sensitivity,dlg.results_sensitivity,dlg.oat,dlg.results_oat],
+                      [dlg.calibration,dlg.calibration_results,dlg.identifiability],[dlg.scenario]]:
+            etiquetas = []
+            for boton in grupo:
+                boton.setFixedSize(40,30)
+                boton.setIconSize(QSize(18,18))
+                etiquetas += [w for w in self.vecinos_en_layout(boton) if isinstance(w,QLabel)]
+            ancho = max([e.sizeHint().width() for e in etiquetas] or [0])
+            for etiqueta in etiquetas:
+                etiqueta.setMinimumWidth(ancho)
+
+        #Filas de ficheros de Processing: botones con la misma altura que su campo, como en Preprocessing
+        for fila in getattr(self,"filas_procesamiento",{}).values():
+            fila["linea"].setFixedHeight(24)
+            for boton in fila["botones"]:
+                boton.setFixedSize(28,24)
+        self.apply_flat_icon_style([b for fila in getattr(self,"filas_procesamiento",{}).values() for b in fila["botones"]])
+
+        #Visualización de resultados: el output elegido en azul y el resto en claro
+        self.marcar_output_elegido(getattr(self, "boton_resumen_salidas", None) or self.output.pushButton_6)
+
+    def estilo_boton_lista(self,boton):
+        #Botones de las listas de subcategorías y parámetros de los análisis: en claro, con altura mínima para que no se
+        #aplasten (y la lista se pueda desplazar) cuando hay muchos, y el texto completo en el tooltip por si no cabe
+        boton.setToolTip(boton.text())
+        self.apply_flat_icon_style([boton])
+        #Algunos nombres tienen dos líneas (p. ej. "Critical Shear Stress\nEphemeral Gully")
+        boton.setMinimumHeight(max(28,boton.sizeHint().height()))
+
+    def vecinos_en_layout(self,widget):
+        #Widgets que están en el mismo layout que widget (p. ej. la etiqueta de su fila)
+        def buscar(layout):
+            if layout is None:
+                return None
+            items = [layout.itemAt(i) for i in range(layout.count())]
+            if any(item.widget() is widget for item in items):
+                return [item.widget() for item in items if item.widget() is not None and item.widget() is not widget]
+            for item in items:
+                encontrado = buscar(item.layout())
+                if encontrado is not None:
+                    return encontrado
+            return None
+        return buscar(widget.parentWidget().layout()) or []
+
+    def marcar_output_elegido(self,button):
+        #El botón del output elegido queda marcado (navActivo, en el menú de la pestaña AnnAGNPS) y el resto en claro
+        botones = list(self.output_selection)
+        if getattr(self, "boton_resumen_salidas", None) is not None:
+            botones.append(self.boton_resumen_salidas)
+        for boton in botones:
+            boton.setStyleSheet("")
+            boton.setProperty("flatIcon",boton is not button)
+            boton.setProperty("navActivo",boton is button)
+            boton.style().unpolish(boton)
+            boton.style().polish(boton)
 
 
     def setup_width_equation_parameter_widgets(self):
@@ -12068,6 +18785,37 @@ class qannagnps():
             QPushButton[flatIcon="true"]:pressed {{
                 background-color: #d8dee4;
             }}
+            QPushButton:disabled {{
+                background-color: #c9d3dc;
+                color: #f4f6f8;
+            }}
+            QPushButton[flatIcon="true"]:disabled {{
+                background-color: #f4f6f8;
+                border-color: #dde2e7;
+                color: #a0aab4;
+            }}
+            QDateEdit, QSpinBox, QDoubleSpinBox {{
+                background-color: #ffffff;
+                color: #2c3e50;
+                border: 1px solid #c3ccd4;
+                border-radius: 5px;
+                padding: 3px 6px;
+            }}
+            QDateEdit::drop-down {{
+                border: none;
+                width: 20px;
+            }}
+            QDateEdit::down-arrow {{
+                image: url("{flecha}");
+                width: 10px;
+                height: 10px;
+            }}
+            QTextEdit, QPlainTextEdit, QTextBrowser, QListWidget, QTreeWidget {{
+                background-color: #ffffff;
+                color: #2c3e50;
+                border: 1px solid #d8dee4;
+                border-radius: 6px;
+            }}
             QLineEdit, QComboBox {{
                 background-color: #ffffff;
                 color: #2c3e50;
@@ -12151,6 +18899,10 @@ class qannagnps():
                 background-color: #3f6ea5;
                 border-color: #3f6ea5;
             }}
+            QCheckBox::indicator:indeterminate {{
+                background-color: #a9c0da;
+                border-color: #3f6ea5;
+            }}
             QScrollArea {{
                 border: none;
                 background-color: transparent;
@@ -12226,6 +18978,58 @@ class qannagnps():
             boton.setMinimumHeight(30)
             boton.setMinimumWidth(boton.sizeHint().width())
 
+    def organizar_dialogo_inputs(self):
+        """The AnnAGNPS inputs dialog (advanced) had its four cards (Watershed, General, Climate, Simulation) in a 2x2
+        grid of about 1750 x 1080 px, which didn't fit on the screen. Each card is now a tab (the dialog is about half
+        as wide and tall), and over them a note explains the 'Provided by TopAGNPS' boxes, which weren't explained
+        anywhere in this dialog. The cards are moved by code, so no objectName of the .ui changes"""
+        d = self.inputs
+        rejilla = d.gridLayout_cards
+        pestanas = QtWidgets.QTabWidget(d.frame)
+        pestanas.setObjectName("pestanas_inputs")
+        pestanas.setDocumentMode(False)
+        for tarjeta, titulo, ayuda in ((d.frame_2, "Watershed", "Files of the watershed: cells, reaches, gullies, wetlands, ponds..."),
+                                       (d.frame_3, "General", "General data: soils, crops, management, fertilizers, pesticides, riparian buffers..."),
+                                       (d.frame_4, "Climate", "Climate files: station, daily climate, storm types..."),
+                                       (d.frame_5, "Simulation", "Simulation files: AnnAGNPS ID, simulation period, calibration and output options")):
+            rejilla.removeWidget(tarjeta)
+            pagina = QWidget()
+            capa = QVBoxLayout(pagina)
+            capa.setContentsMargins(6, 6, 6, 6)
+            capa.addWidget(tarjeta)
+            capa.addStretch(1)
+            pestanas.setTabToolTip(pestanas.addTab(pagina, titulo), ayuda)
+        d.pestanas_inputs = pestanas
+        #La rejilla de las tarjetas (fila 1 de gridLayout_10) se queda vacía: en su sitio van la nota y las pestañas
+        d.gridLayout_10.removeItem(rejilla)
+        nota = QLabel(d.frame)
+        nota.setObjectName("nota_topagnps_inputs")
+        nota.setWordWrap(True)
+        nota.setTextFormat(Qt.TextFormat.RichText)
+        nota.setText(
+            "<b>Boxes on the left of Cell, Ephemeral Gully, Reach, Wetland (Watershed tab) and Riparian Buffer "
+            "(General tab):</b> tick one to use the file that TopAGNPS created for it in the Preprocessing tab "
+            "(Preprocessing_outputs folder) instead of choosing a file. The field then shows "
+            f"<b>{TEXTO_TOPAGNPS}</b>. Untick it, or choose a file with the search button, to use your own file. "
+            "They are the same as the TopAGNPS boxes of the Watershed card in the Processing tab.")
+        nota.setStyleSheet("QLabel { background-color: #eef3f9; border: 1px solid #c9d6e6; border-radius: 6px; "
+                           "padding: 6px 8px; color: #2c3e50; }")
+        d.gridLayout_10.addWidget(nota, 1, 0)
+        d.gridLayout_10.addWidget(pestanas, 2, 0)
+        d.gridLayout_10.setRowStretch(2, 1)
+        #Mismo texto en el tooltip de cada casilla (antes solo decía "Use the file created by TopAGNPS...")
+        for casilla in (d.checkBox, d.checkBox_2, d.checkBox_3, d.checkBox_4, d.checkBox_5):
+            casilla.setToolTip("Tick it to use the file created by TopAGNPS in the Preprocessing tab (Preprocessing_outputs "
+                               f"folder): the field then shows {TEXTO_TOPAGNPS}. Untick it, or choose a file, to use your own file.")
+        #Tamaño: el que necesita la pestaña más grande, sin pasarse de la pantalla (si no cabe, queda la barra de scroll)
+        d.scrollAreaWidgetContents.adjustSize()
+        ancho = d.scrollAreaWidgetContents.minimumSizeHint().width() + 40
+        alto = d.scrollAreaWidgetContents.minimumSizeHint().height() + 60
+        pantalla = QApplication.primaryScreen().availableGeometry() if QApplication.primaryScreen() else None
+        if pantalla is not None:
+            ancho, alto = min(ancho, pantalla.width() - 40), min(alto, pantalla.height() - 80)
+        d.resize(ancho, alto)
+
     def setup_parameter_set_persistence(self):
         """Method to make the parameter tables of the sensitivity, one-at-a-time, calibration and
         identifiability dialogs persistent: every change is autosaved (debounced) to
@@ -12287,6 +19091,9 @@ class qannagnps():
         barra.setSpacing(6)
 
         titulo = QLabel("Parameters (0)",contenedor)
+        #Con nombre, como los títulos del .ui (botón de visita de esta sección, visitas_pasos.SECCIONES_VENTANAS)
+        titulo.setObjectName("label_parameters_title")
+        setattr(dlg,"label_parameters_title",titulo)
         fuente = titulo.font()
         fuente.setBold(True)
         titulo.setFont(fuente)
@@ -12446,6 +19253,9 @@ class qannagnps():
             raise ValueError("This file is not a QAnnAGNPS parameter set.")
         if datos.get("analysis") not in self.parameter_set_targets:
             raise ValueError(f"Unknown analysis type \"{datos.get('analysis')}\".")
+        #La distribución se llamaba "Logaritmic uniform" (con errata) en las tablas guardadas antes
+        datos["rows"] = [[c.replace("Logaritmic uniform","Logarithmic uniform") if isinstance(c,str) else c for c in fila]
+                         if isinstance(fila,list) else fila for fila in datos["rows"]]
         return datos
 
     def autosave_parameter_set(self,analysis):
@@ -12619,7 +19429,7 @@ class qannagnps():
     def convert_parameter_rows(self,rows,from_analysis,to_analysis,project):
         """Method to adapt the rows of a parameter set to another dialog and/or project. Returns
         (rows, warnings). Rows are matched by column name. Sensitivity and identifiability share the
-        same columns (identifiability only offers Uniform/Logaritmic uniform/Normal/Lognormal);
+        same columns (identifiability only offers Uniform/Logarithmic uniform/Normal/Lognormal);
         calibration and one-at-a-time use Minimum/Maximum, which becomes a Uniform distribution the
         other way round. One-at-a-time also needs a Step (range/4 when it comes from another dialog)
         and the parameter's Current value, always read again from the target project like add_oat_table
@@ -12637,7 +19447,7 @@ class qannagnps():
             return nombre.replace("\n"," ").replace("  "," ")
 
         con_distribucion = ("sensitivity","identifiability")
-        distribuciones_identifiability = ("Uniform","Logaritmic uniform","Normal","Lognormal")
+        distribuciones_identifiability = ("Uniform","Logarithmic uniform","Normal","Lognormal")
         columnas_origen = self.parameter_set_targets[from_analysis]["columns"]
         columnas_destino = self.parameter_set_targets[to_analysis]["columns"]
         curve_number_rows = None
@@ -12750,6 +19560,7 @@ class qannagnps():
 
     def run_calibration(self):
         #Metod to run sensitiviy analysis
+        self.comprobar_ningun_analisis_en_marcha()
         self.end_execution = 0
         self.calibration_stopped_by_user = False
         self.calibration_error_count = 0
@@ -12777,6 +19588,14 @@ class qannagnps():
             self.warning_message("Pixel Size can't be calibrated (it is only available in the sensitivity analysis). "
                                  "Please remove it from the calibration table.")
             return
+        #Mínimos/máximos y número de iteraciones comprobados antes de cerrar ninguna ventana (antes un valor no
+        #numérico fallaba con la ventana de progreso ya abierta y los ficheros ya copiados)
+        self.validar_tabla_parametros(self.dlg_calibration.table,"calibration")
+        try:
+            if int(self.dlg_calibration.trajectories.text())<=0:
+                raise ValueError
+        except ValueError:
+            raise AvisoUsuario("Please enter a whole number greater than 0 for the maximum number of iterations.")
 
         #Import diferido del optimizador bayesiano (skopt, vendorizado en libraries/): depende de
         #scikit-learn y joblib, que no vienen instalados con QGIS. Importarlo al cargar el módulo
@@ -12814,7 +19633,11 @@ class qannagnps():
 
         #Check if the period of the observed is the same as the simulation
         if self.check_period_match_observed_simulated_calibration():
-            self.warning_message("The observed data cover a period that is not simulated. \nPlease make sure that the observed period falls within the simulation period (Simulation period data).")
+            problema = self.problema_periodo_observados(self.dlg_calibration_inputs.lineEdit.text(),
+                                                        [self.dlg_calibration.project_calibration.currentText()])
+            self.warning_message((problema[0] + "\n\n" if problema else "The observed data cover a period that is not simulated.\n\n") +
+                                 "Remove the observed values outside the simulation period, or change the simulation "
+                                 "period of the project (Processing tab, Simulation period data) and run it again.")
             return
 
         #Check that the selected objective metric can actually be computed with the observed data
@@ -12825,7 +19648,6 @@ class qannagnps():
 
         #Close dialogs
         self.dlg_calibration.close()
-        self.dlg.close()
 
         #Start with the calibration progress dialog (shows live progress + a working Stop button)
         self.dlg_calibration_progress = CalibrationProgressDialog()
@@ -12944,15 +19766,23 @@ class qannagnps():
 
     def run_sensitivity_analysis(self):
         #Metod to run sensitiviy analysis
+        self.comprobar_ningun_analisis_en_marcha()
         self.end_execution = 0
         #If there is not working directory selected then error
         if self.dlg.project.text()=="":
             self.warning_message("Please select a working directory where the files are going to be loaded")
             return
-        
+        #Tabla y número de muestras comprobados antes de cerrar ninguna ventana: si algo falla se avisa y la
+        #ventana sigue abierta (antes fallaba con la ventana de progreso ya abierta, que se quedaba colgada)
+        self.validar_tabla_parametros(self.sensitivity_dialog.table,"sensitivity")
+        try:
+            if int(self.sensitivity_dialog.trajectories.text())<=0:
+                raise ValueError
+        except ValueError:
+            raise AvisoUsuario("Please enter a whole number greater than 0 for the number of samples/trajectories.")
+
         #Close dialogs
         self.sensitivity_dialog.close()
-        self.dlg.close()
 
         #Start with the sensitivity progress dialog (same look/detail as calibration's: live
         #progress bar, status text, execution count, running count, and a Stop button). Unlike
@@ -13136,6 +19966,7 @@ class qannagnps():
         execution stop the whole analysis" handling - only the sample design (create_dictionary_
         oat_analysis instead of Sobol/Morris sampling) and the final analysis step (run_oat_
         analysis_two: no Sobol/Morris indices, just the swept-value results) differ."""
+        self.comprobar_ningun_analisis_en_marcha()
         self.end_execution = 0
         if self.dlg.project.text()=="":
             self.warning_message("Please select a working directory where the files are going to be loaded")
@@ -13143,6 +19974,7 @@ class qannagnps():
         if self.oat_dialog.table.rowCount()==0:
             self.warning_message("Please add at least one parameter to the table")
             return
+        self.validar_tabla_parametros(self.oat_dialog.table,"oat")
 
         #Create the dictionary with the input data and the baseline+sweep parameter values -
         #before closing any dialog or opening the progress dialog, so a validation failure (e.g.
@@ -13159,7 +19991,6 @@ class qannagnps():
 
         #Close dialogs
         self.oat_dialog.close()
-        self.dlg.close()
 
         self.dlg_oat_progress = CalibrationProgressDialog(
             title="Running one-at-a-time analysis…",
@@ -13457,6 +20288,57 @@ class qannagnps():
             len(self.tareas_activas),metric,last_value,best_value)
         QCoreApplication.processEvents()
 
+    def periodo_simulado_proyecto(self, proyecto):
+        """(start, end) of the simulation period of a saved project (Simulation Period Data of its annagnps_master.csv),
+        None if it can't be read"""
+        try:
+            carpeta = self.carpeta_guardar_proyectos + f"\\{proyecto}\\Processing_inputs"
+            master = pd.read_csv(carpeta + "\\annagnps_master.csv", encoding="ISO-8859-1", delimiter=",")
+            ruta = os.path.join(carpeta, master[master.iloc[:,0]=="Simulation Period Data"].iloc[0,1])
+            sim = pd.read_csv(ruta, sep=',', encoding=self.obtener_codificacion(ruta))
+            fecha = lambda q: datetime(int(sim[f"Simulation_{q}_Year"].iloc[0]), int(sim[f"Simulation_{q}_Month"].iloc[0]),
+                                       int(sim[f"Simulation_{q}_Day"].iloc[0]))
+            return fecha("Begin"), fecha("End")
+        except Exception:
+            return None
+
+    def fechas_observados(self, ruta):
+        """Valid dates of an observed data file (empty if it can't be read)"""
+        try:
+            df = self.leer_datos_observados(ruta)
+        except Exception:
+            return pd.Series([], dtype="datetime64[ns]")
+        fechas = pd.to_datetime(df['date'], format='%d/%m/%Y', errors='coerce')
+        valores = pd.to_numeric(df['value'], errors='coerce')
+        return fechas[fechas.notna() & valores.notna()]
+
+    def problema_periodo_observados(self, ruta, proyectos):
+        """(message, none_inside) if the observed data (ruta) fall, totally or partly, outside the simulation period
+        of the projects, else None. none_inside: True if for some project none of them is inside (nothing to compare)"""
+        fechas = self.fechas_observados(ruta)
+        if len(fechas) == 0:
+            return None
+        lineas, ninguno = [], False
+        for proyecto in proyectos:
+            periodo = self.periodo_simulado_proyecto(proyecto)
+            if periodo is None:
+                continue
+            ini, fin = periodo
+            fuera = int(((fechas < ini) | (fechas > fin)).sum())
+            if fuera == 0:
+                continue
+            texto_periodo = f"{ini:%d/%m/%Y} - {fin:%d/%m/%Y}"
+            if fuera == len(fechas):
+                ninguno = True
+                lineas.append(f"- {proyecto} (simulated {texto_periodo}): NONE of the observed data are inside its period")
+            else:
+                lineas.append(f"- {proyecto} (simulated {texto_periodo}): {fuera} of the {len(fechas)} observed values are outside")
+        if not lineas:
+            return None
+        texto = (f"The observed data ({fechas.min():%d/%m/%Y} - {fechas.max():%d/%m/%Y}) are not inside the simulation period:\n"
+                 + "\n".join(lineas))
+        return texto, ninguno
+
     def check_period_match_observed_simulated_calibration(self):
         """Method to check if observed and simulated periods are the same in the calibration"""
         #Obtain observed date
@@ -13708,7 +20590,7 @@ class qannagnps():
         "Gregorian Day". Data rows are trimmed/kept to match the header length, so it works whether or
         not a file's data rows end in an extra trailing comma.
         Returns the full table as a DataFrame, with a 'date' column added from Year/Month/Day."""
-        with open(fichero) as file:
+        with open(fichero, encoding="ISO-8859-1") as file:
             rows = list(csv.reader(file))
 
         header = None
@@ -13825,7 +20707,7 @@ class qannagnps():
         "Gregorian" - the next row is a units row, also skipped - then read data with the fixed
         EPHEMERAL_GULLY_SECTIONS_COLUMNS names. Returns that DataFrame plus a 'date' column."""
         fichero = project_folder+"\\Processing_outputs\\AnnAGNPS_SIM_Ephemeral_Gully_Sections.csv"
-        with open(fichero) as file:
+        with open(fichero, encoding="ISO-8859-1") as file:
             rows = list(csv.reader(file))
 
         header_found = False
@@ -13877,7 +20759,7 @@ class qannagnps():
         fichero = project_folder+"\\Processing_outputs\\AnnAGNPS_SIM_Ephemeral_Gully_Repair_Date.csv"
         if not os.path.isfile(fichero):
             return empty
-        with open(fichero) as file:
+        with open(fichero, encoding="ISO-8859-1") as file:
             rows = list(csv.reader(file))
 
         header_found = False
@@ -14624,7 +21506,7 @@ class qannagnps():
         #Calculate sensitivity indexes
         path = self.direccion_sensitivity + "\\"+self.sensitivity_dialog.file_save.text()
         if self.sensitivity_dialog.sobol.isChecked():
-            with open(path, 'w') as f:
+            with open(path, 'w', encoding="ISO-8859-1") as f:
                 #Add first row
                 f.write("Sobol sensitivity indexes (S1_S1 conf_ST_ST conf)" + '\n')
                 #Add sensitivity indexes for each output
@@ -14638,7 +21520,7 @@ class qannagnps():
                 f.write("----------------------------------------------------------------------" + '\n')
                 
         elif self.sensitivity_dialog.morris.isChecked():
-            with open(path, 'w') as f:
+            with open(path, 'w', encoding="ISO-8859-1") as f:
                 #Add first row
                 f.write("Morris sensitivity indexes (mu star_sigma_mu_mu star confidence)" + '\n')
                 #Add sensitivity indexes for each output
@@ -14765,6 +21647,7 @@ class qannagnps():
             self.dlg_identifiability.verticalLayout_3.addWidget(boton)
             política_tamaño = QtWidgets.QSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding)
             boton.setSizePolicy(política_tamaño)
+            self.estilo_boton_lista(boton)
             boton.clicked.connect(lambda _, b = nombre: self.add_parameter_label_identifiability(b))
 
 
@@ -14777,6 +21660,7 @@ class qannagnps():
 
     def add_identifiability_table(self):
         """Method to add identifiability analysis parameters to the table"""
+        self.validar_parametro_nuevo(self.dlg_identifiability,self.dlg_identifiability.distributions.currentText())
         self.init_parameter_table_columns("identifiability")
 
         def add_element(columna,texto):
@@ -14789,7 +21673,7 @@ class qannagnps():
         add_element(0,self.dlg_identifiability.parameter.text())
         distribution = [self.dlg_identifiability.distributions.itemText(i) for i in range(self.dlg_identifiability.distributions.count())][self.dlg_identifiability.distributions.currentIndex()]
         add_element(1,distribution)
-        if distribution in ("Uniform","Logaritmic uniform"):
+        if distribution in ("Uniform","Logarithmic uniform"):
             add_element(2,f"min:{self.dlg_identifiability.first.text()},max:{self.dlg_identifiability.second.text()}")
         else: #Normal or Lognormal
             add_element(2,f"mean:{self.dlg_identifiability.first.text()},stdv:{self.dlg_identifiability.second.text()}")
@@ -14866,7 +21750,7 @@ class qannagnps():
             texto = str(self.dlg_identifiability.table.item(row, 2).text())
             parameters = [float(x.split(":")[-1]) for x in texto.split(",")]
             distribution_name = str(self.dlg_identifiability.table.item(row, 1).text())
-            distribution = {"Uniform":"unif","Logaritmic uniform":"logunif","Normal":"norm","Lognormal":"lognorm"}[distribution_name]
+            distribution = {"Uniform":"unif","Logarithmic uniform":"logunif","Normal":"norm","Lognormal":"lognorm"}[distribution_name]
             return distribution, parameters
 
         self.dic_data = {}
@@ -14889,6 +21773,7 @@ class qannagnps():
 
     def run_identifiability_analysis(self):
         """Method to run the identifiability analysis"""
+        self.comprobar_ningun_analisis_en_marcha()
         self.end_execution = 0
         if self.dlg.project.text()=="":
             self.warning_message("Please select a working directory where the files are going to be loaded")
@@ -14897,12 +21782,20 @@ class qannagnps():
         if self.dlg_identifiability.table.rowCount()==0:
             self.warning_message("Please add at least one parameter before running the identifiability analysis.")
             return
+        self.validar_tabla_parametros(self.dlg_identifiability.table,"identifiability")
 
         #Check that an observed data file has been selected (same dialog/field as calibration)
         observed_file_path = self.dlg_calibration_inputs.lineEdit.text()
         if observed_file_path == "" or not os.path.isfile(observed_file_path):
             self.warning_message("Please select an observed data file before running the identifiability analysis.")
             return
+        problema = self.problema_periodo_observados(observed_file_path, [self.dlg_identifiability.project_identifiability.currentText()])
+        if problema:
+            self.warning_message(problema[0] + "\n\n" + ("Nothing can be compared: choose observed data of the simulation period, "
+                                 "or change the simulation period of the project." if problema[1] else
+                                 "Only the observed values inside the period will be compared."), tipo="error" if problema[1] else "warning")
+            if problema[1]:
+                return
 
         #Check that the saved project already has the AnnAGNPS output enabled that the selected output needs
         prerequisite_error = self.check_calibration_output_prerequisites(self.dlg_identifiability,self.dlg_identifiability.project_identifiability.currentText())
@@ -14922,7 +21815,6 @@ class qannagnps():
 
         #Close dialogs
         self.dlg_identifiability.close()
-        self.dlg.close()
 
         #Start with the identifiability progress dialog (same look/detail as calibration's: live
         #progress bar, status text, execution count, objective metric, last result, Stop button -
@@ -15195,10 +22087,7 @@ class qannagnps():
 
     def browse_results_identifiability(self):
         """Method to browse results for the identifiability analysis"""
-        try:
-            fname = QFileDialog.getOpenFileName(self.dlg_results_identifiability, "Select Results for identifiability analysis",self.direccion+"\\Identifiability_analysis", "CSV files (*.csv)")
-        except:
-            fname = QFileDialog.getOpenFileName(self.dlg_results_identifiability, "Select Results for identifiability analysis","C:\\" , "CSV files (*.csv)")
+        fname = QFileDialog.getOpenFileName(self.dlg_results_identifiability, "Select Results for identifiability analysis",self.carpeta_inicio("Identifiability_analysis"), "CSV files (*.csv)")
         if fname[0]!="":
             self.dlg_results_identifiability.results.setText(fname[0])
 
@@ -15216,7 +22105,11 @@ class qannagnps():
         try:
             with open(path,"r",encoding="utf-8-sig") as f:
                 lineas = [linea.rstrip("\n") for linea in f.readlines()]
-            titulo = lineas[0].strip()
+            titulo = lineas[0].strip() if lineas else ""
+            #Solo los informes que escribe el análisis de identificabilidad ("... (identifiability)")
+            if not titulo.endswith("(identifiability)") or len(lineas) < 2:
+                self.warning_message("Please select a csv file that contains identifiability analysis results")
+                return
             header = [x.strip() for x in lineas[1].split(",")]
             filas = []
             i = 2
@@ -15234,6 +22127,8 @@ class qannagnps():
                         break
                     exec_filas.append([x.strip() for x in linea.split(",")])
         except Exception:
+            self.warning_message("Please select a csv file that contains identifiability analysis results "
+                                 "(the selected file can't be read)")
             return
 
         #Sensitivity indices table (one row per parameter)
@@ -15517,7 +22412,7 @@ class qannagnps():
         path = self.dlg_calibration_results.results.text()
         if os.path.exists(path) and os.path.isfile(path):    
             #First add the text
-            with open(path, "r") as archivo:
+            with open(path, "r", encoding="ISO-8859-1") as archivo:
                 lineas = archivo.readlines()
             contenido = ""
             times = []
@@ -15670,7 +22565,7 @@ class qannagnps():
             #H0: NSE <= threshold. H1: NSE > threshold. p-value = fraction of the bootstrap NSE
             #distribution that falls below the threshold, i.e. P(NSE as low as or lower than the
             #threshold). A small p-value means that's unlikely, so it's evidence NSE > threshold.
-            threshold = float(dialog.nash.text())
+            threshold = numero_texto(dialog.nash.text())
             p_value = sum(1 for nash in values if nash < threshold) / len(values)
             dialog.p_value.setText(f"p-value: {round(p_value,3)}")
 
@@ -15705,6 +22600,9 @@ class qannagnps():
     
     def calibration_bootstraping_update(self):
         """Method to update graph of bootstraping fo hydrograph"""
+        #Sin bootstrap calculado todavía (p. ej. se escribe en el campo NSE antes) no hay nada que actualizar
+        if not hasattr(self,"nashes_bootstraping"):
+            return
         #Update values in lineEdits
         self.update_values_bootstrapping()
         
@@ -15754,8 +22652,8 @@ class qannagnps():
         #Vertical/horizontal threshold markers, with a small label next to the threshold line
         #instead of a bare dashed line
         try:
-            threshold = float(dialog.nash.text())
-            p_value = float(dialog.p_value.text().split(":")[-1])
+            threshold = numero_texto(dialog.nash.text())
+            p_value = numero_texto(dialog.p_value.text().split(":")[-1])
             ax1.axvline(x=threshold, color=threshold_color, linestyle='--', linewidth=1.75, zorder=3)
             ax1.text(threshold, ax1.get_ylim()[1]*0.97, f" Threshold = {threshold:g}", color=threshold_color,
                 size=9, weight="bold", va="top", ha="left" if threshold < np.median(nashes) else "right")
@@ -15857,8 +22755,14 @@ class qannagnps():
         self.unique_use_sensitivity = project_df[project_df.iloc[:,0]=="unique_landuse"].iloc[0,1] 
         self.column_use_sensitivity = project_df[project_df.iloc[:,0]=="use_column"].iloc[0,1]
         
-        #Epsg
+        #CRS de trabajo: el del fichero DEM del proyecto (en él trabaja TopAGNPS). El "epsg" guardado es el del proyecto
+        #de QGIS, que puede ser otro (p. ej. Web Mercator por un fondo de OpenStreetMap); solo se usa si el DEM no tiene
+        #CRS con código. Antes se usaba siempre el guardado, y el DEM se reetiquetaba con él al remuestrearlo
         self.epsg_sensitivity = project_df[project_df.iloc[:,0]=="epsg"].iloc[0,1]
+        if os.path.isfile(str(self.fichero_mdt_sensitivity)):
+            crs_dem = QgsRasterLayer(self.fichero_mdt_sensitivity, "dem").crs()
+            if crs_dem.isValid() and crs_dem.authid() and not crs_dem.authid().upper().startswith("USER:"):
+                self.epsg_sensitivity = crs_dem.authid()
     
     
         
@@ -15867,14 +22771,14 @@ class qannagnps():
         #Metod to go from line edit to the final direction
         #If input is topagnps provided then return the file TopAGNPS writes in Preprocessing_outputs, which is the one
         #the AnnAGNPS execution uses (same names as names_list in the execution)
-        if lineEdit.text()=="-- Provided by TopAGNPS --":
+        if lineEdit.text()==TEXTO_TOPAGNPS:
             proporcionados = {self.inputs.l_3: "AnnAGNPS_Cell_Data_Section.csv",
                               #Ephemeral gully: según el último control file usado (AgWet > AgBuf > PEG). Si aún no hay
                               #ninguno, el nombre de PEG: la ruta no existirá y quien llama avisa de que no existe
                               self.inputs.l_5: self.ephemeral_gully_file() or "AnnAGNPS_Ephemeral_Gully_Data_Section.csv",
                               self.inputs.l_10: "AnnAGNPS_Reach_Data_Section.csv",
                               self.inputs.l_13: "AnnAGNPS_Wetland_Data_Section.csv",
-                              self.inputs.l_41: "AnnAGNPS_Riparian_Buffer_Data_Section_AgBuf.csv"}
+                              self.inputs.l_41: self.riparian_file() or "AnnAGNPS_Riparian_Buffer_Data_Section_AgBuf.csv"}
             if lineEdit in proporcionados:
                 return self.direccion+"\\Preprocessing_outputs\\"+proporcionados[lineEdit]
 
@@ -15889,7 +22793,7 @@ class qannagnps():
         #Metod to add and update de progress bar
         if start == True:
             #Start of the progress bar
-            self.progress_dialog = QProgressDialog(f"Starting {type_analysis} analysis...", "Cancelar", 0, 101)
+            self.progress_dialog = QProgressDialog(f"Starting {type_analysis} analysis...", "Cancel", 0, 101)
             self.progress_dialog.setWindowModality(Qt.WindowModality.WindowModal)
             self.progress_dialog.setWindowTitle("Progress")
             self.progress_dialog.show()
@@ -15935,6 +22839,7 @@ class qannagnps():
                     self.sensitivity_dialog.verticalLayout_3.addWidget(boton)
                     política_tamaño = QtWidgets.QSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding)
                     boton.setSizePolicy(política_tamaño)
+                    self.estilo_boton_lista(boton)
                     boton.clicked.connect(lambda _, b = nombre: self.add_parameter_label(b))
             except:
                 pass
@@ -15966,6 +22871,7 @@ class qannagnps():
                     self.dlg_calibration.verticalLayout_3.addWidget(boton)
                     política_tamaño = QtWidgets.QSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding)
                     boton.setSizePolicy(política_tamaño)
+                    self.estilo_boton_lista(boton)
                     boton.clicked.connect(lambda _, b = nombre: self.add_parameter_label_calibration(b))
             except:
                 pass
@@ -15979,7 +22885,7 @@ class qannagnps():
         
         if distribution=="Uniform":
             change_lines("Minimum","Maximum")
-        if distribution=="Logaritmic uniform":
+        if distribution=="Logarithmic uniform":
             change_lines("Minimum","Maximum")
         if distribution=="Triangular":
             change_lines("Minimum","Maximum","Peak")
@@ -16012,7 +22918,7 @@ class qannagnps():
             except:
                 pass
         
-        elif distribution=="Logaritmic uniform":
+        elif distribution=="Logarithmic uniform":
             #Primero se borra
             try:
                 delete_elements(4,0)
@@ -16123,6 +23029,10 @@ class qannagnps():
             
             # Añadir el canvas al layout
             layout.addWidget(self.canvas_sensitivity_graph)
+            #Se conecta solo aquí, una vez: antes se conectaba en cada redibujo (cada cambio de método, salida o
+            #gráfico) y "Print" abría el diálogo de guardar tantas veces como se hubiera redibujado
+            self.dlg_results_sensitivity.print_graph_sensitivity.clicked.connect(
+                lambda _, b=[self.dlg_results_sensitivity,self.canvas_sensitivity_graph]:self.figure_settings(b))
         else:
             # Si ya existe, simplemente limpiar el canvas
             self.canvas_sensitivity_graph.figure.clear()
@@ -16187,10 +23097,10 @@ class qannagnps():
             if self.dlg_results_sensitivity.radio_morris.isChecked():
                 ruta = self.dlg_results_sensitivity.csv_results_morris.text()
                 if os.path.exists(ruta) and os.path.isfile(ruta):
-                    with open(ruta, "r") as archivo:
+                    with open(ruta, "r", encoding="ISO-8859-1") as archivo:
                         lineas = archivo.readlines()
                     #If the csv is not of a Morris sensitivity analysis then give error
-                    if lineas[0]!="Morris sensitivity indexes (mu star_sigma_mu_mu star confidence)" + '\n':
+                    if not lineas or lineas[0]!="Morris sensitivity indexes (mu star_sigma_mu_mu star confidence)" + '\n':
                         self.warning_message("Please select a csv file that contains Morris sensitivity analysis results")
                         return
                     
@@ -16318,10 +23228,10 @@ class qannagnps():
             elif self.dlg_results_sensitivity.radio_sobol.isChecked():
                 ruta = self.dlg_results_sensitivity.csv_results_2.text()
                 if os.path.exists(ruta) and os.path.isfile(ruta):
-                    with open(ruta, "r") as archivo:
+                    with open(ruta, "r", encoding="ISO-8859-1") as archivo:
                         lineas = archivo.readlines()
                     #If the csv is not of a Sobol sensitivity analysis then give error
-                    if lineas[0]!="Sobol sensitivity indexes (S1_S1 conf_ST_ST conf)" + '\n':
+                    if not lineas or lineas[0]!="Sobol sensitivity indexes (S1_S1 conf_ST_ST conf)" + '\n':
                         self.warning_message("Please select a csv file that contains Sobol sensitivity analysis results")
                         return
                     
@@ -16417,17 +23327,17 @@ class qannagnps():
                 elif self.dlg_results_sensitivity.radio_sobol.isChecked():
                     ruta = self.dlg_results_sensitivity.csv_results_2.text()
                 if os.path.exists(ruta):
-                    with open(ruta, "r") as archivo:
+                    with open(ruta, "r", encoding="ISO-8859-1") as archivo:
                         lineas = archivo.readlines()
                     #If the csv is not of a Uncertainity sensitivity analysis then give error
-                    if lineas[0]!="Uncertainty analysis results" + '\n' and lineas[0]!="Morris sensitivity indexes (mu star_sigma_mu_mu star confidence)" + '\n' and lineas[0]!="FAST sensitivity indexes S1_S1 conf_ST_ST conf" + '\n' and lineas[0]!="Sobol sensitivity indexes (S1_S1 conf_ST_ST conf)" + '\n':
+                    if not lineas or lineas[0]!="Uncertainty analysis results" + '\n' and lineas[0]!="Morris sensitivity indexes (mu star_sigma_mu_mu star confidence)" + '\n' and lineas[0]!="FAST sensitivity indexes S1_S1 conf_ST_ST conf" + '\n' and lineas[0]!="Sobol sensitivity indexes (S1_S1 conf_ST_ST conf)" + '\n':
                         self.warning_message("Please select a csv file that contains Uncertainity analysis results")
                         return
                         
                     self.ax_uncertainity = self.canvas_sensitivity_graph.figure.subplots(1,2)
                     
                     #Obtain data 
-                    with open(ruta, "r") as archivo:
+                    with open(ruta, "r", encoding="ISO-8859-1") as archivo:
                          lines = archivo.readlines()
                     #Function to give nan if the value is not a number
                     def nan_function(value):    
@@ -16506,16 +23416,81 @@ class qannagnps():
                 self.ax_uncertainity[0].clear()
                 self.ax_uncertainity[1].clear()
                 self.canvas_sensitivity_graph.draw()
-        
-        
-        #Save figure
-        self.dlg_results_sensitivity.print_graph_sensitivity.clicked.connect(lambda _, b= [self.dlg_results_sensitivity,self.canvas_sensitivity_graph]:self.figure_settings(b))
+
     
     
     def figure_settings(self, information):
         """Method to select the settings of the image that is going to be saved"""
         self.dlg_figure_settings.show()
+        self.dlg_figure_settings.raise_()
+        self.dlg_figure_settings.activateWindow()
         self.information_figure_save = information
+
+    def mostrar_grafico_output(self, figura, nombre, carpeta=None, desplazable=False):
+        """Shows a graph of Data Visualization in a window of the plugin, with zoom/pan and Print Plot (the same
+        save dialog as the analysis graphs). Before, it was saved as <nombre>.png in the outputs folder (replacing
+        the previous one) and opened with the Windows image viewer. nombre is the suggested file name to save it."""
+        plt.close(figura) #la ventana es del plugin: pyplot ya no la gestiona (ni se acumulan figuras abiertas)
+        if carpeta is None:
+            #Gráficos de resultados de AnnAGNPS: aspecto moderno y, salvo con "Open in window", dentro de la pestaña
+            salidas_annagnps.estilo_grafico_moderno(figura)
+            if hasattr(self, "contenedor_grafico_salida") and not getattr(self, "grafico_salida_en_ventana", False):
+                self.poner_grafico_en_panel(figura, nombre)
+                return
+        ventana = QtWidgets.QDialog(self.output)
+        ventana.setWindowFlags(Qt.WindowType.Window)
+        ventana.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        titulo = figura._suptitle.get_text() if getattr(figura, "_suptitle", None) is not None else ""
+        for eje in figura.axes:
+            if not titulo:
+                titulo = eje.get_title()
+        ventana.setWindowTitle(" ".join((titulo or nombre.replace("_", " ")).split()))
+        ventana.setStyleSheet(self.modern_panel_stylesheet([]))
+        figura.set_facecolor("white")
+        #Las etiquetas largas de los ejes (p. ej. "Rainfall + Snowfall + Snowmelt + Irrigation (mm)") se cortaban en
+        #pantallas bajas: se parten en dos líneas
+        for eje in figura.axes:
+            etiqueta = eje.get_ylabel()
+            if len(etiqueta) > 30 and "\n" not in etiqueta:
+                eje.set_ylabel(textwrap.fill(etiqueta, 26))
+        #Tamaño de la figura antes de crear el lienzo (el lienzo la redimensiona a su tamaño inicial)
+        ancho_fig, alto_fig = figura.get_size_inches() * figura.dpi
+        #Al cambiar el tamaño de la ventana se recolocan títulos y ejes para que no se corten (antes se guardaba
+        #con bbox_inches="tight", que hacía lo mismo al guardar)
+        try:
+            figura.set_layout_engine("tight")
+        except AttributeError:
+            figura.set_tight_layout(True)
+        lienzo = FigureCanvas(figura)
+        disposicion = QVBoxLayout(ventana)
+        disposicion.setContentsMargins(10, 8, 10, 10)
+        barra = QHBoxLayout()
+        barra.addWidget(BarraGrafico(lienzo, ventana, coordinates=False))
+        barra.addStretch()
+        boton = QtWidgets.QPushButton("Print Plot", ventana)
+        boton.setToolTip("Save the graph as an image (PNG, JPG or PDF), choosing its resolution")
+        carpeta = carpeta or self.output.lineEdit.text()
+        ruta_inicial = os.path.join(carpeta if os.path.isdir(carpeta) else os.path.expanduser("~"), nombre + ".png")
+        boton.clicked.connect(lambda _=False: self.figure_settings([ventana, lienzo, ruta_inicial]))
+        barra.addWidget(boton)
+        disposicion.addLayout(barra)
+        if desplazable:
+            #La figura a su tamaño (como mucho 100 ppp) dentro de un área con barras de desplazamiento, en vez de
+            #encogerla hasta la ventana (la línea de tiempo de muchos calendarios o años quedaba ilegible)
+            area = QtWidgets.QScrollArea(ventana)
+            area.setWidgetResizable(False)
+            area.setStyleSheet("QScrollArea { background: white; border: none; }")
+            lienzo.setFixedSize(int(ancho_fig), int(alto_fig))
+            area.setWidget(lienzo)
+            disposicion.addWidget(area, 1)
+        else:
+            disposicion.addWidget(lienzo, 1)
+        #Tamaño según la figura, sin pasar del 85 % de la pantalla
+        pantalla = (self.output.screen() if hasattr(self.output, "screen") else QApplication.primaryScreen()).availableGeometry()
+        boton.setMinimumHeight(30)
+        ventana.resize(int(min(ancho_fig + 20, pantalla.width() * 0.85)), int(min(alto_fig + 60, pantalla.height() * 0.85)))
+        ventana.show()
+        ventana.raise_()
 
 
     def update_oat_graph(self):
@@ -16546,6 +23521,8 @@ class qannagnps():
             df = pd.read_csv(path,encoding="ISO-8859-1")
         except Exception:
             self.canvas_oat_graph.draw()
+            self.warning_message("Please select a csv file that contains one-at-a-time analysis results "
+                                 "(the selected file is empty or can't be read)")
             return
         if "Swept Parameter" not in df.columns:
             self.warning_message("Please select a csv file that contains one-at-a-time analysis results")
@@ -16695,7 +23672,7 @@ def read_agflow_baseline(path):
     if not os.path.exists(path):
         return valores_por_defecto
     try:
-        with open(path,"r") as fichero:
+        with open(path,"r", encoding="ISO-8859-1") as fichero:
             texto = fichero.read()
         valores = texto[237:].split("     ")
         def normalize_bool_token(valor):
@@ -16809,6 +23786,8 @@ class Sensitivity_Parallelization(QgsTask):
             #EJECUCIÓN DE TOPAGNPS
             #Directamente en Preprocessing_inputs, sin .bat (ver ejecutar_modelo: rutas con tildes/ñ)
             carpeta_preprocessing = self.direccion_sensitivity+f"\\Core_{self.core}"+"\\Preprocessing_inputs"
+            #Módulos opcionales sin datos (p. ej. AGBUF.csv sin rasters): no se ejecutan
+            apartar_control_files_vacios(carpeta_preprocessing)
             error_ejecucion = ejecutar_modelo(os.path.join(self.executable_directory, TOPAGNPS_EXECUTABLE), carpeta_preprocessing,
                                               fichero_error="TopAGNPS_err.csv", procesos=None)
             if error_ejecucion:
@@ -17008,7 +23987,7 @@ class Sensitivity_Parallelization(QgsTask):
             core_agfcnt_path = self.direccion_sensitivity+f"\\Core_{self.core}"+"\\Preprocessing_inputs\\AGFCNT.inp"
             baseline = read_agflow_baseline(core_agfcnt_path)
 
-            fichero = open(self.plugin_dir+r"\Documentos\agflow.inp","r+")
+            fichero = open(self.plugin_dir+r"\Documentos\agflow.inp","r", encoding="latin-1")
             texto = fichero.read()
             fichero.close()
 
@@ -17023,7 +24002,7 @@ class Sensitivity_Parallelization(QgsTask):
 
             texto_nuevo = texto.replace("aaaaa",f"    {slope}     {maxim_d}     {maxim_pl}     {maxim_ps}     {use}     {write}     {arc}     {dat}     {use_file}")
             try:
-                f = open(core_agfcnt_path,"w+")
+                f = open(core_agfcnt_path,"w", encoding="latin-1")
             except:
                 iface.messageBar().pushMessage("Select project folder", "Please before creating the agflow data first select de project folder you are going to use",level=Qgis.MessageLevel.Warning)
                 return
@@ -17241,6 +24220,16 @@ class Sensitivity_Parallelization(QgsTask):
                 layer.updateFields()
                 return tipos_suelo_dic
 
+            #Solo los polígonos de la zona de la cuenca (recuadro de sus celdas), como en add_soil_and_management_cell:
+            #con un mapa de todo el DEM (p. ej. las parcelas de la PAC) cada ejecución tardaba minutos
+            sin_crs = not QgsVectorLayer(fichero_suelo, "temp", "ogr").crs().isValid()
+            recuadro = recuadro_celdas(fichero(fichero_cell))
+            if recuadro is not None:
+                xmin, ymin, xmax, ymax = recuadro
+                with qgis_processing_lock:
+                    fichero_suelo = processing.run("native:extractbyextent",
+                        {'INPUT':fichero_suelo,'EXTENT':f"{xmin},{xmax},{ymin},{ymax} [{self.epsg_sensitivity}]",
+                         'CLIP':False,'OUTPUT':fichero(f"recorte_{sufijo}.gpkg")})["OUTPUT"]
             #Pasar de shp a gpkg
             with qgis_processing_lock: #esto es para que no se use más de un hilo en la paralelización que puede dar problemas en la paralelización.
                 #Se reproyecta al CRS en el que se reproyectan las celdas (antes se dejaba en su propio CRS y, si no era
@@ -17248,7 +24237,7 @@ class Sensitivity_Parallelization(QgsTask):
                 #tarea no tiene: daba AttributeError)
                 parametros = {'INPUT':fichero_suelo,'TARGET_CRS':QgsCoordinateReferenceSystem('{}'.format(self.epsg_sensitivity)),
                               'OUTPUT':fichero(f"reproyect_{sufijo}")}
-                if not QgsVectorLayer(fichero_suelo, "temp", "ogr").crs().isValid():
+                if sin_crs:
                     parametros['OPERATION'] = '+proj=noop'
                 e = processing.run("native:reprojectlayer", parametros)
             #Reproyectar celdas al epsg del proyecto
@@ -17292,11 +24281,14 @@ class Sensitivity_Parallelization(QgsTask):
                 d = processing.run("native:fixgeometries",
                     {'INPUT':c["OUTPUT"],
                     'OUTPUT':fichero(f"fixed_geometries_{sufijo}")})
-            #Se unen las capas de celdas de celdas con las de suelo/uso
+            #Se cruzan las celdas con las de suelo/uso. Intersección y no unión (como en add_soil_and_management_cell):
+            #mismo resultado (los trozos fuera de las celdas o de la capa se ignoraban) y mucho más rápido. La capa de
+            #suelo/uso va de entrada y las celdas de overlay: al revés, con la capa en un .gpkg como overlay, tardaba 21 s
+            #en vez de 3,5 s con las parcelas de la PAC (los campos se leen por su nombre, el orden da igual)
             with qgis_processing_lock:
-                processing.run("native:union",
-                {'INPUT':d["OUTPUT"],
-                'OVERLAY':capa_superponer,
+                processing.run("native:intersection",
+                {'INPUT':capa_superponer,
+                'OVERLAY':d["OUTPUT"],
                 'OVERLAY_FIELDS_PREFIX':'','OUTPUT':fichero("union_capas{}_{}.gpkg".format(numero,self.n))})
             #Esta función es para crear una columna en una capa vectorial según la expresión que le pongas
             def create_attribute(layer_name, expresion,nombre_columna):
@@ -17559,7 +24551,9 @@ class Sensitivity_Parallelization(QgsTask):
         #mismo que usa la ejecución normal. Antes se copiaba siempre el de PEG y se perdían los cambios de AgBuf/AgWet
         carpeta_core = self.direccion_sensitivity+f"\\Core_{self.core}"
         nombre_eg = fichero_carcavas(carpeta_core+"\\Preprocessing_inputs", carpeta_core+"\\Preprocessing_outputs") or "AnnAGNPS_Ephemeral_Gully_Data_Section.csv"
-        names_list = ["AnnAGNPS_Cell_Data_Section.csv",nombre_eg,"AnnAGNPS_Reach_Data_Section.csv","AnnAGNPS_Riparian_Buffer_Data_Section_AgBuf.csv","AnnAGNPS_Wetland_Data_Section.csv"]
+        #Riparian buffers: los de AgBuf, los de AgWet o los dos juntos, como en la ejecución normal
+        nombre_rip = fichero_riparian(os.path.join(carpeta_core, "Preprocessing_inputs"), os.path.join(carpeta_core, "Preprocessing_outputs"), combinar=True) or "AnnAGNPS_Riparian_Buffer_Data_Section_AgBuf.csv"
+        names_list = ["AnnAGNPS_Cell_Data_Section.csv",nombre_eg,"AnnAGNPS_Reach_Data_Section.csv",nombre_rip,"AnnAGNPS_Wetland_Data_Section.csv"]
         names_in_master = ["Cell Data","Ephemeral Gully Data","Reach Data","Riparian Buffer Data","Wetland Data"]
         master = pd.read_csv(self.direccion_sensitivity+f"\\Core_{self.core}"+"\\Processing_inputs\\annagnps_master.csv",encoding = "ISO-8859-1",delimiter=",")
         for i in range(len(names_list)):
@@ -17670,6 +24664,8 @@ class Calibration_Parallelization(QgsTask):
             #EJECUCIÓN DE TOPAGNPS
             #Directamente en Preprocessing_inputs, sin .bat (ver ejecutar_modelo: rutas con tildes/ñ)
             carpeta_preprocessing = self.direccion_sensitivity+f"\\Core_{self.core}"+"\\Preprocessing_inputs"
+            #Módulos opcionales sin datos (p. ej. AGBUF.csv sin rasters): no se ejecutan
+            apartar_control_files_vacios(carpeta_preprocessing)
             error_ejecucion = ejecutar_modelo(os.path.join(self.executable_directory, TOPAGNPS_EXECUTABLE), carpeta_preprocessing,
                                               fichero_error="TopAGNPS_err.csv", procesos=self.procesos_lanzados)
             if error_ejecucion:
@@ -17876,7 +24872,7 @@ class Calibration_Parallelization(QgsTask):
             core_agfcnt_path = self.direccion_sensitivity+f"\\Core_{self.core}"+"\\Preprocessing_inputs\\AGFCNT.inp"
             baseline = read_agflow_baseline(core_agfcnt_path)
 
-            fichero = open(self.plugin_dir+r"\Documentos\agflow.inp","r+")
+            fichero = open(self.plugin_dir+r"\Documentos\agflow.inp","r", encoding="latin-1")
             texto = fichero.read()
             fichero.close()
 
@@ -17891,7 +24887,7 @@ class Calibration_Parallelization(QgsTask):
 
             texto_nuevo = texto.replace("aaaaa",f"    {slope}     {maxim_d}     {maxim_pl}     {maxim_ps}     {use}     {write}     {arc}     {dat}     {use_file}")
             try:
-                f = open(core_agfcnt_path,"w+")
+                f = open(core_agfcnt_path,"w", encoding="latin-1")
             except:
                 iface.messageBar().pushMessage("Select project folder", "Please before creating the agflow data first select de project folder you are going to use",level=Qgis.MessageLevel.Warning)
                 return
@@ -18068,6 +25064,16 @@ class Calibration_Parallelization(QgsTask):
                 layer.updateFields()
                 return tipos_suelo_dic
 
+            #Solo los polígonos de la zona de la cuenca (recuadro de sus celdas), como en add_soil_and_management_cell:
+            #con un mapa de todo el DEM (p. ej. las parcelas de la PAC) cada ejecución tardaba minutos
+            sin_crs = not QgsVectorLayer(fichero_suelo, "temp", "ogr").crs().isValid()
+            recuadro = recuadro_celdas(fichero(fichero_cell))
+            if recuadro is not None:
+                xmin, ymin, xmax, ymax = recuadro
+                with qgis_processing_lock:
+                    fichero_suelo = processing.run("native:extractbyextent",
+                        {'INPUT':fichero_suelo,'EXTENT':f"{xmin},{xmax},{ymin},{ymax} [{self.epsg_sensitivity}]",
+                         'CLIP':False,'OUTPUT':fichero(f"recorte_{sufijo}.gpkg")})["OUTPUT"]
             #Pasar de shp a gpkg
             with qgis_processing_lock: #esto es para que no se use más de un hilo en la paralelización que puede dar problemas en la paralelización.
                 #Se reproyecta al CRS en el que se reproyectan las celdas (antes se dejaba en su propio CRS y, si no era
@@ -18075,7 +25081,7 @@ class Calibration_Parallelization(QgsTask):
                 #tarea no tiene: daba AttributeError)
                 parametros = {'INPUT':fichero_suelo,'TARGET_CRS':QgsCoordinateReferenceSystem('{}'.format(self.epsg_sensitivity)),
                               'OUTPUT':fichero(f"reproyect_{sufijo}")}
-                if not QgsVectorLayer(fichero_suelo, "temp", "ogr").crs().isValid():
+                if sin_crs:
                     parametros['OPERATION'] = '+proj=noop'
                 e = processing.run("native:reprojectlayer", parametros)
             #Reproyectar celdas al epsg del proyecto
@@ -18119,11 +25125,14 @@ class Calibration_Parallelization(QgsTask):
                 d = processing.run("native:fixgeometries",
                     {'INPUT':c["OUTPUT"],
                     'OUTPUT':fichero(f"fixed_geometries_{sufijo}")})
-            #Se unen las capas de celdas de celdas con las de suelo/uso
+            #Se cruzan las celdas con las de suelo/uso. Intersección y no unión (como en add_soil_and_management_cell):
+            #mismo resultado (los trozos fuera de las celdas o de la capa se ignoraban) y mucho más rápido. La capa de
+            #suelo/uso va de entrada y las celdas de overlay: al revés, con la capa en un .gpkg como overlay, tardaba 21 s
+            #en vez de 3,5 s con las parcelas de la PAC (los campos se leen por su nombre, el orden da igual)
             with qgis_processing_lock:
-                processing.run("native:union",
-                {'INPUT':d["OUTPUT"],
-                'OVERLAY':capa_superponer,
+                processing.run("native:intersection",
+                {'INPUT':capa_superponer,
+                'OVERLAY':d["OUTPUT"],
                 'OVERLAY_FIELDS_PREFIX':'','OUTPUT':fichero("union_capas{}_{}.gpkg".format(numero,self.n))})
             #Esta función es para crear una columna en una capa vectorial según la expresión que le pongas
             def create_attribute(layer_name, expresion,nombre_columna):
@@ -18386,7 +25395,9 @@ class Calibration_Parallelization(QgsTask):
         #mismo que usa la ejecución normal. Antes se copiaba siempre el de PEG y se perdían los cambios de AgBuf/AgWet
         carpeta_core = self.direccion_sensitivity+f"\\Core_{self.core}"
         nombre_eg = fichero_carcavas(carpeta_core+"\\Preprocessing_inputs", carpeta_core+"\\Preprocessing_outputs") or "AnnAGNPS_Ephemeral_Gully_Data_Section.csv"
-        names_list = ["AnnAGNPS_Cell_Data_Section.csv",nombre_eg,"AnnAGNPS_Reach_Data_Section.csv","AnnAGNPS_Riparian_Buffer_Data_Section_AgBuf.csv","AnnAGNPS_Wetland_Data_Section.csv"]
+        #Riparian buffers: los de AgBuf, los de AgWet o los dos juntos, como en la ejecución normal
+        nombre_rip = fichero_riparian(os.path.join(carpeta_core, "Preprocessing_inputs"), os.path.join(carpeta_core, "Preprocessing_outputs"), combinar=True) or "AnnAGNPS_Riparian_Buffer_Data_Section_AgBuf.csv"
+        names_list = ["AnnAGNPS_Cell_Data_Section.csv",nombre_eg,"AnnAGNPS_Reach_Data_Section.csv",nombre_rip,"AnnAGNPS_Wetland_Data_Section.csv"]
         names_in_master = ["Cell Data","Ephemeral Gully Data","Reach Data","Riparian Buffer Data","Wetland Data"]
         master = pd.read_csv(self.direccion_sensitivity+f"\\Core_{self.core}"+"\\Processing_inputs\\annagnps_master.csv",encoding = "ISO-8859-1",delimiter=",")
         for i in range(len(names_list)):
@@ -18403,3 +25414,100 @@ class Calibration_Parallelization(QgsTask):
             else:
                 master = master[master.iloc[:,0]!=names_in_master[i]]
                 master.to_csv(self.direccion_sensitivity+f"\\Core_{self.core}"+"\\Processing_inputs\\annagnps_master.csv", encoding='utf-8', index=False)
+
+
+#----------------------------------------------------------------------------------------------------------
+#Red de seguridad: si una acción del usuario (un botón, una casilla, un desplegable...) acaba en un error de
+#Python que no se ha previsto, en vez de la ventana de error de QGIS con el traceback se muestra un mensaje
+#claro y el detalle completo queda en el panel de registro de QGIS (pestaña "QAnnAGNPS").
+#Solo actúa en el método más externo (el que llama Qt): dentro, las excepciones siguen subiendo con
+#normalidad para que los try/except del propio código funcionen igual. En los hilos de las tareas
+#(QgsTask) no hace nada, porque desde ellos no se puede mostrar ninguna ventana.
+#----------------------------------------------------------------------------------------------------------
+import functools as _functools
+import threading as _threading
+
+_estado_red_seguridad = _threading.local()
+#Métodos que no se envuelven: el arranque y la descarga del plugin deben fallar de forma visible
+_SIN_RED_SEGURIDAD = {"__init__", "initGui", "unload", "warning_message", "mostrar_error_inesperado", "tr"}
+
+def _con_red_seguridad(funcion):
+    #Qt pasa a los slots tantos argumentos como el slot acepte (p. ej. el "checked" de clicked): la envoltura
+    #acepta cualquiera, así que se recortan a los que admite el método original, como haría Qt con él
+    import inspect as _inspect
+    try:
+        parametros = list(_inspect.signature(funcion).parameters.values())
+    except (TypeError, ValueError):
+        parametros = None
+    if parametros is None or any(p.kind == p.VAR_POSITIONAL for p in parametros):
+        max_posicionales = None
+    else:
+        max_posicionales = sum(p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in parametros) - 1
+    @_functools.wraps(funcion)
+    def envoltura(self, *args, **kwargs):
+        if max_posicionales is not None and len(args) > max_posicionales:
+            args = args[:max_posicionales]
+        if _threading.current_thread() is not _threading.main_thread():
+            return funcion(self, *args, **kwargs)
+        profundidad = getattr(_estado_red_seguridad, "profundidad", 0)
+        _estado_red_seguridad.profundidad = profundidad + 1
+        try:
+            return funcion(self, *args, **kwargs)
+        except AvisoUsuario as aviso:
+            if profundidad > 0:
+                raise
+            self.warning_message(str(aviso), tipo=aviso.tipo)
+            return None
+        except Exception as error:
+            if profundidad > 0:
+                raise
+            self.mostrar_error_inesperado(funcion.__name__, error)
+            return None
+        finally:
+            _estado_red_seguridad.profundidad = profundidad
+    return envoltura
+
+def _mostrar_error_inesperado(self, metodo, error):
+    """Mensaje para el usuario cuando algo falla sin haberlo previsto; el traceback va al registro de QGIS"""
+    detalle = traceback.format_exc()
+    try:
+        QgsMessageLog.logMessage(f"Unexpected error in '{metodo}':\n{detalle}", "QAnnAGNPS", Qgis.Critical)
+    except Exception:
+        pass
+    #Una ventana de progreso modal que se quedase abierta (guardar/cargar proyecto, convertir el DEM) bloquearía
+    #la ventana principal: se cierran las del plugin que sigan visibles
+    try:
+        for ventana in [v for v in vars(self).values() if isinstance(v, QWidget)]:
+            for progreso in ventana.findChildren(QProgressDialog):
+                if progreso.isVisible():
+                    progreso.close()
+    except Exception:
+        pass
+    registro = "The full technical report is in the QGIS log: click on \"Show details\"."
+    #Los dos casos más habituales se explican directamente
+    if isinstance(error, PermissionError):
+        texto = ("This action could not be completed because a file can't be written:\n"
+                 f"{error.filename or error}\n\n"
+                 "It is probably open in another program (e.g. Excel) or read-only. Close it and try again.\n\n" + registro)
+    elif isinstance(error, FileNotFoundError):
+        texto = ("This action could not be completed because a file or folder was not found:\n"
+                 f"{error.filename or error}\n\n"
+                 "Check that the project folder and the input files are correct (they may have been moved, renamed "
+                 "or deleted) and try again.\n\n" + registro)
+    else:
+        texto = (
+            "Something went wrong and this action could not be completed.\n\n"
+            f"Reason: {type(error).__name__}: {error}\n\n"
+            "Check that the project folder, the input files and the values typed in the window are correct and try again. "
+            "If it keeps happening: " + registro
+        )
+    try:
+        self.warning_message(texto, tipo="error")
+        self.dlg_warning_message.detalles.show()
+    except Exception:
+        QMessageBox.critical(None, "QAnnAGNPS", texto)
+
+qannagnps.mostrar_error_inesperado = _mostrar_error_inesperado
+for _nombre, _valor in list(vars(qannagnps).items()):
+    if callable(_valor) and not isinstance(_valor, (staticmethod, classmethod, type)) and _nombre not in _SIN_RED_SEGURIDAD and not _nombre.startswith("__"):
+        setattr(qannagnps, _nombre, _con_red_seguridad(_valor))

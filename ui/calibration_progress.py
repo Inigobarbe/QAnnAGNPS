@@ -136,3 +136,59 @@ class CalibrationProgressDialog(QtWidgets.QDialog):
     def disable_stop(self):
         """Disable the stop button (e.g. once the calibration is already finishing up)"""
         self.stop_button.setEnabled(False)
+
+
+class ModelProgressDialog(CalibrationProgressDialog):
+    """Progress window for one execution of TopAGNPS, AnnAGNPS or STEAD launched from the main window (OK of
+    Preprocessing/Processing, scenario executions). Same look as the analysis progress windows: busy bar,
+    elapsed time and a Stop button (asks for confirmation). It is modal, so nothing else of the plugin can be
+    pressed while the model runs, but QGIS keeps responding (before, QGIS froze until the model finished)."""
+
+    def __init__(self, nombre_modelo, parent=None):
+        super(ModelProgressDialog, self).__init__(parent, title=f"Running {nombre_modelo}…",
+                                                  window_title="QAnnAGNPS - execution", show_best=False,
+                                                  show_last=False, stop_button_text="Stop execution")
+        self.nombre_modelo = nombre_modelo
+        self.parada_confirmada = False
+        self.setWindowModality(Qt.WindowModality.ApplicationModal)
+        #Solo hacen falta el título, el estado, la barra y el botón
+        for etiqueta in (self.executions_label, self.running_label, self.metric_label):
+            etiqueta.hide()
+        for separador in self.findChildren(QtWidgets.QFrame):
+            if not isinstance(separador, QtWidgets.QLabel) and separador.frameShape() == QtWidgets.QFrame.Shape.HLine:
+                separador.hide()
+        self.progress_bar.setRange(0, 0) #barra "ocupado": no se sabe cuánto falta
+        self.progress_bar.setTextVisible(False)
+        self.stop_requested.connect(self.confirmar_parada)
+        self.set_elapsed(0)
+
+    def set_elapsed(self, segundos):
+        minutos, segundos = divmod(int(segundos), 60)
+        self.status_label.setText(f"Elapsed time: {minutos}:{segundos:02d}\n"
+                                  f"The {self.nombre_modelo} window shows the details of its progress.")
+
+    def confirmar_parada(self):
+        respuesta = QtWidgets.QMessageBox.question(
+            self, "Stop execution",
+            f"Stop {self.nombre_modelo}?\n\nThe results of this execution will be incomplete and the next steps won't run.",
+            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.No)
+        if respuesta == QtWidgets.QMessageBox.StandardButton.Yes:
+            self.parada_confirmada = True
+            self.stop_button.setEnabled(False)
+            self.status_label.setText(f"Stopping {self.nombre_modelo}...")
+
+    def closeEvent(self, event):
+        #La X de la ventana hace lo mismo que el botón (con confirmación); se cierra sola al terminar el modelo
+        if getattr(self, "cerrar_permitido", False):
+            event.accept()
+        else:
+            event.ignore()
+            self.confirmar_parada()
+
+    def keyPressEvent(self, event):
+        #Esc no cierra la ventana (sería parar el modelo sin querer)
+        if event.key() == Qt.Key.Key_Escape:
+            event.ignore()
+            return
+        super(ModelProgressDialog, self).keyPressEvent(event)

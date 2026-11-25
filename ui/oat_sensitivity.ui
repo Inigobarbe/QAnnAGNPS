@@ -129,9 +129,6 @@
                 <height>16777215</height>
                </size>
               </property>
-              <property name="styleSheet">
-               <string notr="true">background-color: #becbd1;</string>
-              </property>
               <property name="text">
                <string>Accept</string>
               </property>
@@ -709,16 +706,6 @@
             <layout class="QHBoxLayout" name="horizontalLayout">
              <item>
               <widget class="QPushButton" name="add">
-               <property name="styleSheet">
-                <string notr="true">QPushButton {
-    background-color: #becbd1;
-    color: black;
-}
-
-QPushButton:hover {
-    color: white;
-}</string>
-               </property>
                <property name="text">
                 <string/>
                </property>
@@ -726,16 +713,6 @@ QPushButton:hover {
              </item>
              <item>
               <widget class="QPushButton" name="delete_row">
-               <property name="styleSheet">
-                <string notr="true">QPushButton {
-    background-color: #becbd1;
-    color: black;
-}
-
-QPushButton:hover {
-    color: white;
-}</string>
-               </property>
                <property name="text">
                 <string/>
                </property>

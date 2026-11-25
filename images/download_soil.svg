@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <!-- Descargar suelos: perfil de suelo en capas con una flecha de descarga -->
+  <path d="M2 6 H20 V11 H2 Z" fill="#6b4e2e"/>
+  <path d="M2 11 H20 V18 H2 Z" fill="#a67c52"/>
+  <path d="M2 18 H20 V28 H2 Z" fill="#d9b382"/>
+  <path d="M2 6 H20" stroke="#6aa84f" stroke-width="2"/>
+  <circle cx="24" cy="23" r="7" fill="#0066ff"/>
+  <path d="M24 18.8 V26.4 M20.8 23.4 L24 26.6 L27.2 23.4" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

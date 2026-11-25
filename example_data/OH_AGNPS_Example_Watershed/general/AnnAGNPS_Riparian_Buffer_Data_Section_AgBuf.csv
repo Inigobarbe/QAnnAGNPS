@@ -1,0 +1,5 @@
+Buffer_ID,Location_ID,Vegetative_Type,Buffer_Slope,Max_Trap_Efficiency,Eff_Wdth_Thru_Buffer,Eff_Wdth_Along_Buffer,Buffer_Location_Code,Drainage_Area_to_Buffer,Actual_Trap_Efficiency_Clay,Actual_Trap_Efficiency_Silt,Actual_Trap_Efficiency_Sand,Actual_Trap_Efficiency_Sm_Agg,Actual_Trap_Efficiency_Lg_Agg,Fraction_Trapped_Clay,Fraction_Trapped_Silt,Fraction_Trapped_Sand,Fraction_Trapped_Sm_Agg,Fraction_Trapped_Lg_Agg,Input_Units_Code
+C_312_R_31,312,Grass,0.024368,0.191399,33.9659167877677,,T,1.28988599681854,,,,,,,,,,,0
+C_313_R_31,313,Grass,0.028327,0.756032,37.3414171869149,,T,6.6696001801014,,,,,,,,,,,0
+C_352_R_35,352,Grass,0.006527,0.095022,55.0943908480411,,T,1.94150081934929,,,,,,,,,,,0
+C_353_R_35,353,Grass,0.011444,0.827124,49.2227888328609,,T,11.2998461204052,,,,,,,,,,,0

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <!-- Simulación: calendario con reloj (periodo simulado) -->
+  <rect x="3" y="5" width="21" height="20" rx="2" fill="#ffffff" stroke="#5b6b7b" stroke-width="1.5"/>
+  <path d="M3 10.5 L24 10.5" stroke="#5b6b7b" stroke-width="1.5"/>
+  <path d="M8 3 L8 7 M19 3 L19 7" stroke="#5b6b7b" stroke-width="1.8" stroke-linecap="round"/>
+  <g fill="#c3ccd4"><rect x="6.5" y="13" width="3" height="2.6"/><rect x="11.5" y="13" width="3" height="2.6"/><rect x="16.5" y="13" width="3" height="2.6"/><rect x="6.5" y="18" width="3" height="2.6"/></g>
+  <circle cx="22.5" cy="22.5" r="7" fill="#87aade" stroke="#0066ff" stroke-width="1.5"/>
+  <path d="M22.5 18.3 L22.5 22.7 L25.6 24.4" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

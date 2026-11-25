@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <!-- Resultados one-at-a-time: curva de respuesta de la salida al valor de un parámetro -->
+  <path d="M5 3 V27 H29" fill="none" stroke="#5b6b7b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M7 24 C13 23 16 8 28 7" fill="none" stroke="#0066ff" stroke-width="3" stroke-linecap="round"/>
+</svg>

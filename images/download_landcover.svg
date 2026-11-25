@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <!-- Descargar usos del suelo: mosaico de parcelas con una flecha de descarga -->
+  <path d="M2 4 H14 V14 H2 Z" fill="#6aa84f"/>
+  <path d="M15 4 H22 V14 H15 Z" fill="#e6c84f"/>
+  <path d="M2 15 H9 V28 H2 Z" fill="#e69138"/>
+  <path d="M10 15 H17 V28 H10 Z" fill="#38761d"/>
+  <path d="M2 4 H22 M2 28 H17" stroke="#4e5d6c" stroke-width="0.8"/>
+  <circle cx="24" cy="23" r="7" fill="#0066ff"/>
+  <path d="M24 18.8 V26.4 M20.8 23.4 L24 26.6 L27.2 23.4" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

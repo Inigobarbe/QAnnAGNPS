@@ -1204,16 +1204,6 @@ QPushButton:hover {
                       <bold>true</bold>
                      </font>
                     </property>
-                    <property name="styleSheet">
-                     <string notr="true">QPushButton {
-    background-color: #becbd1;
-    color: black;
-}
-
-QPushButton:hover {
-    color: white;
-}</string>
-                    </property>
                     <property name="text">
                      <string/>
                     </property>
@@ -1694,19 +1684,16 @@ QPushButton:hover {
                       </item>
                       <item>
                        <widget class="QPushButton" name="pushButton_6">
-                        <property name="styleSheet">
-                         <string notr="true">background-color: #becbd1;</string>
+                        <property name="toolTip">
+                         <string>Runs TopAGNPS if &quot;Execute TopAGNPS&quot; is ticked. The fields of this tab are written to the control files first.</string>
                         </property>
                         <property name="text">
-                         <string>OK</string>
+                         <string>Execute</string>
                         </property>
                        </widget>
                       </item>
                       <item>
                        <widget class="QPushButton" name="pushButton_7">
-                        <property name="styleSheet">
-                         <string notr="true">background-color: #becbd1;</string>
-                        </property>
                         <property name="text">
                          <string>Cancel</string>
                         </property>
@@ -1744,8 +1731,11 @@ QPushButton:hover {
                    <bold>true</bold>
                   </font>
                  </property>
+                 <property name="toolTip">
+                  <string>With the buffer and vegetation rasters, AgBuf (run by TopAGNPS) creates the riparian buffers of the reaches. In the Processing tab they are used as the Riparian buffers file by ticking its TopAGNPS box. Wetlands (and the buffers around them) are created by AgWet: set it up with Modify Control Files.</string>
+                 </property>
                  <property name="text">
-                  <string>Vegetation</string>
+                  <string>Riparian buffers (vegetation)</string>
                  </property>
                 </widget>
                </item>
@@ -1753,6 +1743,22 @@ QPushButton:hover {
                 <widget class="Line" name="line_vegetation_section">
                  <property name="orientation">
                   <enum>Qt::Horizontal</enum>
+                 </property>
+                </widget>
+               </item>
+               <item>
+                <widget class="QCheckBox" name="check_agbuf">
+                 <property name="font">
+                  <font>
+                   <weight>75</weight>
+                   <bold>true</bold>
+                  </font>
+                 </property>
+                 <property name="toolTip">
+                  <string>Run AgBuf in TopAGNPS to create the riparian buffers, with the buffer and vegetation rasters below. Unchecking it doesn't delete the AgBuf control file: it is kept aside (AGBUF_disabled.csv) and used again when checked.</string>
+                 </property>
+                 <property name="text">
+                  <string>Simulate riparian buffers</string>
                  </property>
                 </widget>
                </item>
@@ -1770,7 +1776,7 @@ QPushButton:hover {
                     </font>
                    </property>
                    <property name="toolTip">
-                    <string>Spatial buffer layer (BUFFER in AGBUF.csv): raster with the location of the riparian buffers. AgBuf needs it together with the vegetation raster. Select a raster layer already loaded in QGIS, or browse a file with the button on the right.</string>
+                    <string>Spatial buffer layer (BUFFER in AGBUF.csv): raster with the location of the riparian buffers: buffer pixels = 2. ASCII grid (.asc) on the same grid as the DEM. AgBuf needs it together with the vegetation raster. Select a raster layer already loaded in QGIS, or browse a file with the button on the right.</string>
                    </property>
                    <property name="text">
                     <string>Buffer raster</string>
@@ -1805,7 +1811,7 @@ QPushButton:hover {
                     </size>
                    </property>
                    <property name="toolTip">
-                    <string>Spatial buffer layer (BUFFER in AGBUF.csv): raster with the location of the riparian buffers. AgBuf needs it together with the vegetation raster. Select a raster layer already loaded in QGIS, or browse a file with the button on the right.</string>
+                    <string>Spatial buffer layer (BUFFER in AGBUF.csv): raster with the location of the riparian buffers: buffer pixels = 2. ASCII grid (.asc) on the same grid as the DEM. AgBuf needs it together with the vegetation raster. Select a raster layer already loaded in QGIS, or browse a file with the button on the right.</string>
                    </property>
                   </widget>
                  </item>
@@ -1847,7 +1853,7 @@ QPushButton:hover {
                     </font>
                    </property>
                    <property name="toolTip">
-                    <string>Spatial vegetation layer (VEGETATION in AGBUF.csv): raster with the vegetation of the buffers. AgBuf only recognises forest and grass, identified by the values below. Select a raster layer already loaded in QGIS, or browse a file with the button on the right.</string>
+                    <string>Spatial vegetation layer (VEGETATION in AGBUF.csv): raster with the vegetation of the buffers. ASCII grid (.asc) on the same grid as the DEM. AgBuf only recognises forest and grass, identified by the values below. Select a raster layer already loaded in QGIS, or browse a file with the button on the right.</string>
                    </property>
                    <property name="text">
                     <string>Vegetation raster</string>
@@ -1882,7 +1888,7 @@ QPushButton:hover {
                     </size>
                    </property>
                    <property name="toolTip">
-                    <string>Spatial vegetation layer (VEGETATION in AGBUF.csv): raster with the vegetation of the buffers. AgBuf only recognises forest and grass, identified by the values below. Select a raster layer already loaded in QGIS, or browse a file with the button on the right.</string>
+                    <string>Spatial vegetation layer (VEGETATION in AGBUF.csv): raster with the vegetation of the buffers. ASCII grid (.asc) on the same grid as the DEM. AgBuf only recognises forest and grass, identified by the values below. Select a raster layer already loaded in QGIS, or browse a file with the button on the right.</string>
                    </property>
                   </widget>
                  </item>
@@ -2263,7 +2269,7 @@ QPushButton:hover {
             <widget class="QFrame" name="frame_6">
              <property name="minimumSize">
               <size>
-               <width>305</width>
+               <width>430</width>
                <height>0</height>
               </size>
              </property>
@@ -2276,63 +2282,831 @@ QPushButton:hover {
              <layout class="QGridLayout" name="gridLayout_8">
               <item row="0" column="0">
                <layout class="QVBoxLayout" name="verticalLayout_14">
+                <property name="spacing">
+                 <number>10</number>
+                </property>
                 <item>
-                 <layout class="QVBoxLayout" name="verticalLayout_5">
+                 <widget class="QLabel" name="label_proc_ayuda">
+                  <property name="font">
+                   <font>
+                    <italic>true</italic>
+                   </font>
+                  </property>
+                  <property name="text">
+                   <string>Required files are marked with *. The files are checked when you press Execute; the values of the Simulation card are written to their files as soon as you set them (with a project open).</string>
+                  </property>
+                  <property name="wordWrap">
+                   <bool>true</bool>
+                  </property>
+                 </widget>
+                </item>
+                <item>
+                 <layout class="QVBoxLayout" name="vl_card_watershed">
+                  <property name="spacing">
+                   <number>6</number>
+                  </property>
                   <item>
-                   <widget class="QLabel" name="label_36">
-                    <property name="font">
-                     <font>
-                      <pointsize>12</pointsize>
-                      <weight>75</weight>
-                      <bold>true</bold>
-                     </font>
+                   <layout class="QHBoxLayout" name="hl_titulo_watershed">
+                    <property name="spacing">
+                     <number>4</number>
                     </property>
-                    <property name="text">
-                     <string>Input Files</string>
-                    </property>
-                   </widget>
+                    <item>
+                     <widget class="QLabel" name="label_titulo_watershed">
+                      <property name="font">
+                       <font>
+                        <pointsize>12</pointsize>
+                        <weight>75</weight>
+                        <bold>true</bold>
+                       </font>
+                      </property>
+                      <property name="toolTip">
+                       <string>Cells, reaches and the other spatial features of the watershed.</string>
+                      </property>
+                      <property name="text">
+                       <string>Watershed</string>
+                      </property>
+                     </widget>
+                    </item>
+                    <item>
+                     <spacer name="hs_titulo_watershed">
+                      <property name="orientation">
+                       <enum>Qt::Horizontal</enum>
+                      </property>
+                      <property name="sizeHint" stdset="0">
+                       <size>
+                        <width>40</width>
+                        <height>20</height>
+                       </size>
+                      </property>
+                     </spacer>
+                    </item>
+                    <item>
+                     <widget class="QLabel" name="lbl_estado_watershed">
+                      <property name="text">
+                       <string/>
+                      </property>
+                     </widget>
+                    </item>
+                   </layout>
                   </item>
                   <item>
-                   <widget class="Line" name="line_11">
+                   <widget class="Line" name="line_watershed">
                     <property name="orientation">
                      <enum>Qt::Horizontal</enum>
                     </property>
                    </widget>
                   </item>
                   <item>
-                   <layout class="QHBoxLayout" name="horizontalLayout_12">
+                   <layout class="QHBoxLayout" name="hl_proc_topagnps">
+                    <property name="spacing">
+                     <number>4</number>
+                    </property>
                     <item>
-                     <widget class="QLabel" name="label_18">
+                     <widget class="QCheckBox" name="cb_proc_topagnps">
                       <property name="font">
                        <font>
                         <weight>75</weight>
                         <bold>true</bold>
                        </font>
                       </property>
+                      <property name="toolTip">
+                       <string>Use all the cell, reach, ephemeral gully, wetland and riparian buffer files created by TopAGNPS in the Preprocessing tab (Preprocessing_outputs folder). Untick it to choose your own files. Each file also has its own TopAGNPS box in its row, to use TopAGNPS for some files and your own files for others (then this box is half ticked).</string>
+                      </property>
                       <property name="text">
-                       <string>Set AnnAGNPS Input Files</string>
+                       <string>Use the files created by TopAGNPS (Preprocessing)</string>
                       </property>
                      </widget>
                     </item>
                     <item>
-                     <widget class="QPushButton" name="pb_ann">
-                      <property name="styleSheet">
-                       <string notr="true">QPushButton {
-    background-color: #becbd1;
-    color: black;
-}
-
-QPushButton:hover {
-    color: white;
-}</string>
+                     <spacer name="hs_proc_topagnps">
+                      <property name="orientation">
+                       <enum>Qt::Horizontal</enum>
                       </property>
+                      <property name="sizeHint" stdset="0">
+                       <size>
+                        <width>40</width>
+                        <height>20</height>
+                       </size>
+                      </property>
+                     </spacer>
+                    </item>
+                   </layout>
+                  </item>
+                  <item>
+                   <widget class="QLabel" name="lbl_resumen_watershed">
+                    <property name="text">
+                     <string/>
+                    </property>
+                    <property name="wordWrap">
+                     <bool>true</bool>
+                    </property>
+                    <property name="textInteractionFlags">
+                     <set>Qt::TextSelectableByMouse</set>
+                    </property>
+                   </widget>
+                  </item>
+                  <item>
+                   <layout class="QVBoxLayout" name="vl_filas_watershed">
+                    <property name="spacing">
+                     <number>4</number>
+                    </property>
+                   </layout>
+                  </item>
+                 </layout>
+                </item>
+                <item>
+                 <layout class="QVBoxLayout" name="vl_card_soils">
+                  <property name="spacing">
+                   <number>6</number>
+                  </property>
+                  <item>
+                   <layout class="QHBoxLayout" name="hl_titulo_soils">
+                    <property name="spacing">
+                     <number>4</number>
+                    </property>
+                    <item>
+                     <widget class="QLabel" name="label_titulo_soils">
+                      <property name="font">
+                       <font>
+                        <pointsize>12</pointsize>
+                        <weight>75</weight>
+                        <bold>true</bold>
+                       </font>
+                      </property>
+                      <property name="toolTip">
+                       <string>Soil properties of every soil used by the cells (Soil_ID).</string>
+                      </property>
+                      <property name="text">
+                       <string>Soils</string>
+                      </property>
+                     </widget>
+                    </item>
+                    <item>
+                     <spacer name="hs_titulo_soils">
+                      <property name="orientation">
+                       <enum>Qt::Horizontal</enum>
+                      </property>
+                      <property name="sizeHint" stdset="0">
+                       <size>
+                        <width>40</width>
+                        <height>20</height>
+                       </size>
+                      </property>
+                     </spacer>
+                    </item>
+                    <item>
+                     <widget class="QLabel" name="lbl_estado_soils">
+                      <property name="text">
+                       <string/>
+                      </property>
+                     </widget>
+                    </item>
+                   </layout>
+                  </item>
+                  <item>
+                   <widget class="Line" name="line_soils">
+                    <property name="orientation">
+                     <enum>Qt::Horizontal</enum>
+                    </property>
+                   </widget>
+                  </item>
+                  <item>
+                   <widget class="QLabel" name="lbl_resumen_soils">
+                    <property name="text">
+                     <string/>
+                    </property>
+                    <property name="wordWrap">
+                     <bool>true</bool>
+                    </property>
+                    <property name="textInteractionFlags">
+                     <set>Qt::TextSelectableByMouse</set>
+                    </property>
+                   </widget>
+                  </item>
+                  <item>
+                   <layout class="QVBoxLayout" name="vl_filas_soils">
+                    <property name="spacing">
+                     <number>4</number>
+                    </property>
+                   </layout>
+                  </item>
+                 </layout>
+                </item>
+                <item>
+                 <layout class="QVBoxLayout" name="vl_card_management">
+                  <property name="spacing">
+                   <number>6</number>
+                  </property>
+                  <item>
+                   <layout class="QHBoxLayout" name="hl_titulo_management">
+                    <property name="spacing">
+                     <number>4</number>
+                    </property>
+                    <item>
+                     <widget class="QLabel" name="label_titulo_management">
+                      <property name="font">
+                       <font>
+                        <pointsize>12</pointsize>
+                        <weight>75</weight>
+                        <bold>true</bold>
+                       </font>
+                      </property>
+                      <property name="toolTip">
+                       <string>Fields, management schedules and the files the schedules refer to (crops, operations, fertilizers...).</string>
+                      </property>
+                      <property name="text">
+                       <string>Land management</string>
+                      </property>
+                     </widget>
+                    </item>
+                    <item>
+                     <spacer name="hs_titulo_management">
+                      <property name="orientation">
+                       <enum>Qt::Horizontal</enum>
+                      </property>
+                      <property name="sizeHint" stdset="0">
+                       <size>
+                        <width>40</width>
+                        <height>20</height>
+                       </size>
+                      </property>
+                     </spacer>
+                    </item>
+                    <item>
+                     <widget class="QLabel" name="lbl_estado_management">
+                      <property name="text">
+                       <string/>
+                      </property>
+                     </widget>
+                    </item>
+                   </layout>
+                  </item>
+                  <item>
+                   <widget class="Line" name="line_management">
+                    <property name="orientation">
+                     <enum>Qt::Horizontal</enum>
+                    </property>
+                   </widget>
+                  </item>
+                  <item>
+                   <widget class="QLabel" name="lbl_resumen_management">
+                    <property name="text">
+                     <string/>
+                    </property>
+                    <property name="wordWrap">
+                     <bool>true</bool>
+                    </property>
+                    <property name="textInteractionFlags">
+                     <set>Qt::TextSelectableByMouse</set>
+                    </property>
+                   </widget>
+                  </item>
+                  <item>
+                   <layout class="QVBoxLayout" name="vl_filas_management">
+                    <property name="spacing">
+                     <number>4</number>
+                    </property>
+                   </layout>
+                  </item>
+                 </layout>
+                </item>
+                <item>
+                 <layout class="QVBoxLayout" name="vl_card_climate">
+                  <property name="spacing">
+                   <number>6</number>
+                  </property>
+                  <item>
+                   <layout class="QHBoxLayout" name="hl_titulo_climate">
+                    <property name="spacing">
+                     <number>4</number>
+                    </property>
+                    <item>
+                     <widget class="QLabel" name="label_titulo_climate">
+                      <property name="font">
+                       <font>
+                        <pointsize>12</pointsize>
+                        <weight>75</weight>
+                        <bold>true</bold>
+                       </font>
+                      </property>
+                      <property name="toolTip">
+                       <string>Climate station and daily climate data.</string>
+                      </property>
+                      <property name="text">
+                       <string>Climate</string>
+                      </property>
+                     </widget>
+                    </item>
+                    <item>
+                     <spacer name="hs_titulo_climate">
+                      <property name="orientation">
+                       <enum>Qt::Horizontal</enum>
+                      </property>
+                      <property name="sizeHint" stdset="0">
+                       <size>
+                        <width>40</width>
+                        <height>20</height>
+                       </size>
+                      </property>
+                     </spacer>
+                    </item>
+                    <item>
+                     <widget class="QLabel" name="lbl_estado_climate">
+                      <property name="text">
+                       <string/>
+                      </property>
+                     </widget>
+                    </item>
+                   </layout>
+                  </item>
+                  <item>
+                   <widget class="Line" name="line_climate">
+                    <property name="orientation">
+                     <enum>Qt::Horizontal</enum>
+                    </property>
+                   </widget>
+                  </item>
+                  <item>
+                   <widget class="QLabel" name="lbl_resumen_climate">
+                    <property name="text">
+                     <string/>
+                    </property>
+                    <property name="wordWrap">
+                     <bool>true</bool>
+                    </property>
+                    <property name="textInteractionFlags">
+                     <set>Qt::TextSelectableByMouse</set>
+                    </property>
+                   </widget>
+                  </item>
+                  <item>
+                   <layout class="QVBoxLayout" name="vl_filas_climate">
+                    <property name="spacing">
+                     <number>4</number>
+                    </property>
+                   </layout>
+                  </item>
+                 </layout>
+                </item>
+                <item>
+                 <layout class="QVBoxLayout" name="vl_card_simulation">
+                  <property name="spacing">
+                   <number>6</number>
+                  </property>
+                  <item>
+                   <layout class="QHBoxLayout" name="hl_titulo_simulation">
+                    <property name="spacing">
+                     <number>4</number>
+                    </property>
+                    <item>
+                     <widget class="QLabel" name="label_titulo_simulation">
+                      <property name="font">
+                       <font>
+                        <pointsize>12</pointsize>
+                        <weight>75</weight>
+                        <bold>true</bold>
+                       </font>
+                      </property>
+                      <property name="toolTip">
+                       <string>Simulation period, units and output options.</string>
+                      </property>
+                      <property name="text">
+                       <string>Simulation</string>
+                      </property>
+                     </widget>
+                    </item>
+                    <item>
+                     <spacer name="hs_titulo_simulation">
+                      <property name="orientation">
+                       <enum>Qt::Horizontal</enum>
+                      </property>
+                      <property name="sizeHint" stdset="0">
+                       <size>
+                        <width>40</width>
+                        <height>20</height>
+                       </size>
+                      </property>
+                     </spacer>
+                    </item>
+                    <item>
+                     <widget class="QLabel" name="lbl_estado_simulation">
+                      <property name="text">
+                       <string/>
+                      </property>
+                     </widget>
+                    </item>
+                   </layout>
+                  </item>
+                  <item>
+                   <widget class="Line" name="line_simulation">
+                    <property name="orientation">
+                     <enum>Qt::Horizontal</enum>
+                    </property>
+                   </widget>
+                  </item>
+                  <item>
+                   <layout class="QHBoxLayout" name="hl_sim_start">
+                    <property name="spacing">
+                     <number>4</number>
+                    </property>
+                    <item>
+                     <widget class="QLabel" name="label_sim_start">
+                      <property name="font">
+                       <font>
+                        <weight>75</weight>
+                        <bold>true</bold>
+                       </font>
+                      </property>
+                      <property name="toolTip">
+                       <string>First day of the simulation. Saved to sim_period.csv (Simulation_Begin_Month/Day/Year) as soon as you set it (with a project open; otherwise when you press Execute), creating the file if needed. If sim_period.csv has no dates, it is set to the first day of the daily climate data (the management schedules repeat as rotations, so only the climate limits the period).</string>
+                      </property>
+                      <property name="text">
+                       <string>Simulation start</string>
+                      </property>
+                     </widget>
+                    </item>
+                    <item>
+                     <spacer name="hs_sim_start">
+                      <property name="orientation">
+                       <enum>Qt::Horizontal</enum>
+                      </property>
+                      <property name="sizeHint" stdset="0">
+                       <size>
+                        <width>10</width>
+                        <height>20</height>
+                       </size>
+                      </property>
+                     </spacer>
+                    </item>
+                    <item>
+                     <widget class="QDateEdit" name="date_sim_start">
+                      <property name="minimumSize">
+                       <size>
+                        <width>214</width>
+                        <height>0</height>
+                       </size>
+                      </property>
+                      <property name="maximumSize">
+                       <size>
+                        <width>214</width>
+                        <height>16777215</height>
+                       </size>
+                      </property>
+                      <property name="toolTip">
+                       <string>First day of the simulation. Saved to sim_period.csv (Simulation_Begin_Month/Day/Year) as soon as you set it (with a project open; otherwise when you press Execute), creating the file if needed. If sim_period.csv has no dates, it is set to the first day of the daily climate data (the management schedules repeat as rotations, so only the climate limits the period).</string>
+                      </property>
+                      <property name="alignment">
+                       <set>Qt::AlignCenter</set>
+                      </property>
+                      <property name="displayFormat">
+                       <string>dd/MM/yyyy</string>
+                      </property>
+                      <property name="calendarPopup">
+                       <bool>true</bool>
+                      </property>
+                     </widget>
+                    </item>
+                   </layout>
+                  </item>
+                  <item>
+                   <layout class="QHBoxLayout" name="hl_sim_end">
+                    <property name="spacing">
+                     <number>4</number>
+                    </property>
+                    <item>
+                     <widget class="QLabel" name="label_sim_end">
+                      <property name="font">
+                       <font>
+                        <weight>75</weight>
+                        <bold>true</bold>
+                       </font>
+                      </property>
+                      <property name="toolTip">
+                       <string>Last day of the simulation. Saved to sim_period.csv (Simulation_End_Month/Day/Year) as soon as you set it (with a project open; otherwise when you press Execute), creating the file if needed. If sim_period.csv has no dates, it is set to the last day of the daily climate data (the management schedules repeat as rotations, so only the climate limits the period).</string>
+                      </property>
+                      <property name="text">
+                       <string>Simulation end</string>
+                      </property>
+                     </widget>
+                    </item>
+                    <item>
+                     <spacer name="hs_sim_end">
+                      <property name="orientation">
+                       <enum>Qt::Horizontal</enum>
+                      </property>
+                      <property name="sizeHint" stdset="0">
+                       <size>
+                        <width>10</width>
+                        <height>20</height>
+                       </size>
+                      </property>
+                     </spacer>
+                    </item>
+                    <item>
+                     <widget class="QDateEdit" name="date_sim_end">
+                      <property name="minimumSize">
+                       <size>
+                        <width>214</width>
+                        <height>0</height>
+                       </size>
+                      </property>
+                      <property name="maximumSize">
+                       <size>
+                        <width>214</width>
+                        <height>16777215</height>
+                       </size>
+                      </property>
+                      <property name="toolTip">
+                       <string>Last day of the simulation. Saved to sim_period.csv (Simulation_End_Month/Day/Year) as soon as you set it (with a project open; otherwise when you press Execute), creating the file if needed. If sim_period.csv has no dates, it is set to the last day of the daily climate data (the management schedules repeat as rotations, so only the climate limits the period).</string>
+                      </property>
+                      <property name="alignment">
+                       <set>Qt::AlignCenter</set>
+                      </property>
+                      <property name="displayFormat">
+                       <string>dd/MM/yyyy</string>
+                      </property>
+                      <property name="calendarPopup">
+                       <bool>true</bool>
+                      </property>
+                     </widget>
+                    </item>
+                   </layout>
+                  </item>
+                  <item>
+                   <layout class="QHBoxLayout" name="hl_output_units">
+                    <property name="spacing">
+                     <number>4</number>
+                    </property>
+                    <item>
+                     <widget class="QLabel" name="label_output_units">
+                      <property name="font">
+                       <font>
+                        <weight>75</weight>
+                        <bold>true</bold>
+                       </font>
+                      </property>
+                      <property name="toolTip">
+                       <string>Units of the AnnAGNPS results. Saved to annaid.csv (Output_Units) as soon as you set it (with a project open; otherwise when you press Execute), creating the file if needed. It does not change the units of your input files.</string>
+                      </property>
+                      <property name="text">
+                       <string>Output units</string>
+                      </property>
+                     </widget>
+                    </item>
+                    <item>
+                     <spacer name="hs_output_units">
+                      <property name="orientation">
+                       <enum>Qt::Horizontal</enum>
+                      </property>
+                      <property name="sizeHint" stdset="0">
+                       <size>
+                        <width>10</width>
+                        <height>20</height>
+                       </size>
+                      </property>
+                     </spacer>
+                    </item>
+                    <item>
+                     <widget class="QComboBox" name="combo_output_units">
+                      <property name="minimumSize">
+                       <size>
+                        <width>214</width>
+                        <height>0</height>
+                       </size>
+                      </property>
+                      <property name="maximumSize">
+                       <size>
+                        <width>214</width>
+                        <height>16777215</height>
+                       </size>
+                      </property>
+                      <item>
+                       <property name="text">
+                        <string>Metric (SI)</string>
+                       </property>
+                      </item>
+                      <item>
+                       <property name="text">
+                        <string>English</string>
+                       </property>
+                      </item>
+                     </widget>
+                    </item>
+                   </layout>
+                  </item>
+                  <item>
+                   <layout class="QHBoxLayout" name="hl_watershed_name">
+                    <property name="spacing">
+                     <number>4</number>
+                    </property>
+                    <item>
+                     <widget class="QLabel" name="label_watershed_name">
+                      <property name="font">
+                       <font>
+                        <weight>75</weight>
+                        <bold>true</bold>
+                       </font>
+                      </property>
+                      <property name="toolTip">
+                       <string>Name of the watershed (by default, the name of the project). Saved to watershed_data.csv (Wshd_Name) as soon as you set it (with a project open; otherwise when you press Execute), creating the file if needed.</string>
+                      </property>
+                      <property name="text">
+                       <string>Watershed name</string>
+                      </property>
+                     </widget>
+                    </item>
+                    <item>
+                     <spacer name="hs_watershed_name">
+                      <property name="orientation">
+                       <enum>Qt::Horizontal</enum>
+                      </property>
+                      <property name="sizeHint" stdset="0">
+                       <size>
+                        <width>10</width>
+                        <height>20</height>
+                       </size>
+                      </property>
+                     </spacer>
+                    </item>
+                    <item>
+                     <widget class="QLineEdit" name="line_watershed_name">
+                      <property name="minimumSize">
+                       <size>
+                        <width>214</width>
+                        <height>0</height>
+                       </size>
+                      </property>
+                      <property name="maximumSize">
+                       <size>
+                        <width>214</width>
+                        <height>16777215</height>
+                       </size>
+                      </property>
+                      <property name="alignment">
+                       <set>Qt::AlignCenter</set>
+                      </property>
+                     </widget>
+                    </item>
+                   </layout>
+                  </item>
+                  <item>
+                   <widget class="QLabel" name="lbl_resumen_simulation">
+                    <property name="text">
+                     <string/>
+                    </property>
+                    <property name="wordWrap">
+                     <bool>true</bool>
+                    </property>
+                    <property name="textInteractionFlags">
+                     <set>Qt::TextSelectableByMouse</set>
+                    </property>
+                   </widget>
+                  </item>
+                  <item>
+                   <layout class="QVBoxLayout" name="vl_filas_simulation">
+                    <property name="spacing">
+                     <number>4</number>
+                    </property>
+                   </layout>
+                  </item>
+                  <item>
+                   <layout class="QHBoxLayout" name="hl_proc_outputs">
+                    <property name="spacing">
+                     <number>4</number>
+                    </property>
+                    <item>
+                     <widget class="QLabel" name="label_proc_outputs">
+                      <property name="font">
+                       <font>
+                        <weight>75</weight>
+                        <bold>true</bold>
+                       </font>
+                      </property>
+                      <property name="toolTip">
+                       <string>Which results AnnAGNPS writes (Output Options files). They are edited in the advanced window.</string>
+                      </property>
+                      <property name="text">
+                       <string>Output options</string>
+                      </property>
+                     </widget>
+                    </item>
+                    <item>
+                     <spacer name="hs_proc_outputs">
+                      <property name="orientation">
+                       <enum>Qt::Horizontal</enum>
+                      </property>
+                      <property name="sizeHint" stdset="0">
+                       <size>
+                        <width>10</width>
+                        <height>20</height>
+                       </size>
+                      </property>
+                     </spacer>
+                    </item>
+                    <item>
+                     <widget class="QLabel" name="lbl_proc_outputs">
                       <property name="text">
                        <string/>
                       </property>
                      </widget>
                     </item>
                     <item>
-                     <spacer name="horizontalSpacer_4">
+                     <widget class="QPushButton" name="pb_proc_outputs">
+                      <property name="toolTip">
+                       <string>Open the output options files in the advanced window (AnnAGNPS Inputs).</string>
+                      </property>
+                      <property name="text">
+                       <string>Edit...</string>
+                      </property>
+                     </widget>
+                    </item>
+                   </layout>
+                  </item>
+                 </layout>
+                </item>
+                <item>
+                 <layout class="QVBoxLayout" name="vl_card_other">
+                  <property name="spacing">
+                   <number>6</number>
+                  </property>
+                  <item>
+                   <layout class="QHBoxLayout" name="hl_titulo_other">
+                    <property name="spacing">
+                     <number>4</number>
+                    </property>
+                    <item>
+                     <widget class="QLabel" name="label_titulo_other">
+                      <property name="font">
+                       <font>
+                        <pointsize>12</pointsize>
+                        <weight>75</weight>
+                        <bold>true</bold>
+                       </font>
+                      </property>
+                      <property name="toolTip">
+                       <string>All the AnnAGNPS input files, including the less common ones.</string>
+                      </property>
+                      <property name="text">
+                       <string>Other files</string>
+                      </property>
+                     </widget>
+                    </item>
+                    <item>
+                     <spacer name="hs_titulo_other">
+                      <property name="orientation">
+                       <enum>Qt::Horizontal</enum>
+                      </property>
+                      <property name="sizeHint" stdset="0">
+                       <size>
+                        <width>40</width>
+                        <height>20</height>
+                       </size>
+                      </property>
+                     </spacer>
+                    </item>
+                    <item>
+                     <widget class="QLabel" name="lbl_estado_other">
+                      <property name="text">
+                       <string/>
+                      </property>
+                     </widget>
+                    </item>
+                   </layout>
+                  </item>
+                  <item>
+                   <widget class="Line" name="line_other">
+                    <property name="orientation">
+                     <enum>Qt::Horizontal</enum>
+                    </property>
+                   </widget>
+                  </item>
+                  <item>
+                   <layout class="QHBoxLayout" name="hl_proc_otros">
+                    <property name="spacing">
+                     <number>4</number>
+                    </property>
+                    <item>
+                     <widget class="QPushButton" name="pb_ann">
+                      <property name="toolTip">
+                       <string>Open the window with all the AnnAGNPS input files (67 sections), including the less common ones.</string>
+                      </property>
+                      <property name="text">
+                       <string>All AnnAGNPS input files (advanced)</string>
+                      </property>
+                     </widget>
+                    </item>
+                    <item>
+                     <widget class="QPushButton" name="pb_import_master">
+                      <property name="toolTip">
+                       <string>Choose an existing annagnps_master.csv: every file listed in it is set in its place.</string>
+                      </property>
+                      <property name="text">
+                       <string>Import master file...</string>
+                      </property>
+                     </widget>
+                    </item>
+                    <item>
+                     <spacer name="hs_proc_otros">
                       <property name="orientation">
                        <enum>Qt::Horizontal</enum>
                       </property>
@@ -2349,27 +3123,97 @@ QPushButton:hover {
                  </layout>
                 </item>
                 <item>
-                 <layout class="QVBoxLayout" name="verticalLayout_11">
+                 <layout class="QVBoxLayout" name="vl_card_execution">
+                  <property name="spacing">
+                   <number>6</number>
+                  </property>
                   <item>
-                   <widget class="QLabel" name="label_37">
-                    <property name="font">
-                     <font>
-                      <pointsize>12</pointsize>
-                      <weight>75</weight>
-                      <bold>true</bold>
-                     </font>
+                   <layout class="QHBoxLayout" name="hl_titulo_execution">
+                    <property name="spacing">
+                     <number>4</number>
                     </property>
-                    <property name="text">
-                     <string>Execution</string>
-                    </property>
-                   </widget>
+                    <item>
+                     <widget class="QLabel" name="label_titulo_execution">
+                      <property name="font">
+                       <font>
+                        <pointsize>12</pointsize>
+                        <weight>75</weight>
+                        <bold>true</bold>
+                       </font>
+                      </property>
+                      <property name="text">
+                       <string>Execution</string>
+                      </property>
+                     </widget>
+                    </item>
+                    <item>
+                     <spacer name="hs_titulo_execution">
+                      <property name="orientation">
+                       <enum>Qt::Horizontal</enum>
+                      </property>
+                      <property name="sizeHint" stdset="0">
+                       <size>
+                        <width>40</width>
+                        <height>20</height>
+                       </size>
+                      </property>
+                     </spacer>
+                    </item>
+                    <item>
+                     <widget class="QLabel" name="lbl_estado_execution">
+                      <property name="text">
+                       <string/>
+                      </property>
+                     </widget>
+                    </item>
+                   </layout>
                   </item>
                   <item>
-                   <widget class="Line" name="line_12">
+                   <widget class="Line" name="line_execution">
                     <property name="orientation">
                      <enum>Qt::Horizontal</enum>
                     </property>
                    </widget>
+                  </item>
+                  <item>
+                   <layout class="QHBoxLayout" name="hl_proc_check">
+                    <property name="spacing">
+                     <number>4</number>
+                    </property>
+                    <item>
+                     <widget class="QPushButton" name="pb_check_inputs">
+                      <property name="toolTip">
+                       <string>Check that the required files are set and that every file set exists and can be read.</string>
+                      </property>
+                      <property name="text">
+                       <string>Check inputs</string>
+                      </property>
+                     </widget>
+                    </item>
+                    <item>
+                     <widget class="QLabel" name="lbl_check_inputs">
+                      <property name="text">
+                       <string/>
+                      </property>
+                      <property name="wordWrap">
+                       <bool>true</bool>
+                      </property>
+                     </widget>
+                    </item>
+                    <item>
+                     <spacer name="hs_proc_check">
+                      <property name="orientation">
+                       <enum>Qt::Horizontal</enum>
+                      </property>
+                      <property name="sizeHint" stdset="0">
+                       <size>
+                        <width>40</width>
+                        <height>20</height>
+                       </size>
+                      </property>
+                     </spacer>
+                    </item>
+                   </layout>
                   </item>
                   <item>
                    <widget class="QCheckBox" name="cbAnn">
@@ -2385,7 +3229,25 @@ QPushButton:hover {
                    </widget>
                   </item>
                   <item>
+                   <widget class="QLabel" name="lbl_nota_topagnps">
+                    <property name="font">
+                     <font>
+                      <italic>true</italic>
+                     </font>
+                    </property>
+                    <property name="text">
+                     <string>Note: &quot;Execute TopAGNPS&quot; is also ticked in the Preprocessing tab, so Execute will run TopAGNPS first.</string>
+                    </property>
+                    <property name="wordWrap">
+                     <bool>true</bool>
+                    </property>
+                   </widget>
+                  </item>
+                  <item>
                    <layout class="QHBoxLayout" name="horizontalLayout_14">
+                    <property name="spacing">
+                     <number>4</number>
+                    </property>
                     <item>
                      <spacer name="horizontalSpacer">
                       <property name="orientation">
@@ -2401,19 +3263,16 @@ QPushButton:hover {
                     </item>
                     <item>
                      <widget class="QPushButton" name="pushButton_4">
-                      <property name="styleSheet">
-                       <string notr="true">background-color: #becbd1;</string>
+                      <property name="toolTip">
+                       <string>Runs what is ticked: TopAGNPS (if &quot;Execute TopAGNPS&quot; is ticked in the Preprocessing tab) and then AnnAGNPS (if &quot;Execute AnnAGNPS&quot; is ticked).</string>
                       </property>
                       <property name="text">
-                       <string>OK</string>
+                       <string>Execute</string>
                       </property>
                      </widget>
                     </item>
                     <item>
                      <widget class="QPushButton" name="pushButton_5">
-                      <property name="styleSheet">
-                       <string notr="true">background-color: #becbd1;</string>
-                      </property>
                       <property name="text">
                        <string>Cancel</string>
                       </property>
@@ -2431,7 +3290,7 @@ QPushButton:hover {
                   <property name="sizeHint" stdset="0">
                    <size>
                     <width>20</width>
-                    <height>40</height>
+                    <height>10</height>
                    </size>
                   </property>
                  </spacer>
@@ -2450,26 +3309,6 @@ QPushButton:hover {
               <enum>QFrame::Raised</enum>
              </property>
              <layout class="QGridLayout" name="gridLayout_14">
-              <item row="1" column="0">
-               <widget class="Line" name="line_9">
-                <property name="orientation">
-                 <enum>Qt::Horizontal</enum>
-                </property>
-               </widget>
-              </item>
-              <item row="2" column="0">
-               <widget class="QLabel" name="label_34">
-                <property name="text">
-                 <string>In this section the input data required for the execution of AnnAGNPS will be selected. First there is the option to select the AnnAGNPS input data and then there is the option to choose whether to run AnnAGNPS or not. </string>
-                </property>
-                <property name="alignment">
-                 <set>Qt::AlignJustify|Qt::AlignVCenter</set>
-                </property>
-                <property name="wordWrap">
-                 <bool>true</bool>
-                </property>
-               </widget>
-              </item>
               <item row="0" column="0">
                <widget class="QLabel" name="label_33">
                 <property name="font">
@@ -2483,6 +3322,26 @@ QPushButton:hover {
                 </property>
                </widget>
               </item>
+              <item row="1" column="0">
+               <widget class="Line" name="line_9">
+                <property name="orientation">
+                 <enum>Qt::Horizontal</enum>
+                </property>
+               </widget>
+              </item>
+              <item row="2" column="0">
+               <widget class="QLabel" name="label_34">
+                <property name="text">
+                 <string>In this section the input data for the execution of AnnAGNPS are chosen. They are grouped in cards: Watershed (the cells, reaches and gullies, by default the ones created by TopAGNPS in the Preprocessing tab), Soils, Land management, Climate and Simulation. Required files are marked with *, and each card shows a summary of its files and warns when something is missing (for example a soil used by the cells that is not in the soil file). Each file can be chosen with the folder button or created and edited as a table with the table button. The simulation period, the output units and the watershed name are written to their files only when you press Execute. The less common files are in &quot;All AnnAGNPS input files (advanced)&quot;, which always shows the same files as the cards. Finally, &quot;Check inputs&quot; checks the files before running, and there is the option to choose whether to run AnnAGNPS or not.</string>
+                </property>
+                <property name="alignment">
+                 <set>Qt::AlignJustify|Qt::AlignVCenter</set>
+                </property>
+                <property name="wordWrap">
+                 <bool>true</bool>
+                </property>
+               </widget>
+              </item>
               <item row="3" column="0">
                <spacer name="verticalSpacer_3">
                 <property name="orientation">
@@ -2491,7 +3350,7 @@ QPushButton:hover {
                 <property name="sizeHint" stdset="0">
                  <size>
                   <width>20</width>
-                  <height>40</height>
+                  <height>10</height>
                  </size>
                 </property>
                </spacer>
@@ -2581,16 +3440,6 @@ QPushButton:hover {
                 </item>
                 <item>
                  <widget class="QPushButton" name="sensitivity">
-                  <property name="styleSheet">
-                   <string notr="true">QPushButton {
-    background-color: #becbd1;
-    color: black;
-}
-
-QPushButton:hover {
-    color: white;
-}</string>
-                  </property>
                   <property name="text">
                    <string/>
                   </property>
@@ -2628,16 +3477,6 @@ QPushButton:hover {
                 </item>
                 <item>
                  <widget class="QPushButton" name="results_sensitivity">
-                  <property name="styleSheet">
-                   <string notr="true">QPushButton {
-    background-color: #becbd1;
-    color: black;
-}
-
-QPushButton:hover {
-    color: white;
-}</string>
-                  </property>
                   <property name="text">
                    <string/>
                   </property>
@@ -2681,16 +3520,6 @@ QPushButton:hover {
                 </item>
                 <item>
                  <widget class="QPushButton" name="oat">
-                  <property name="styleSheet">
-                   <string notr="true">QPushButton {
-    background-color: #becbd1;
-    color: black;
-}
-
-QPushButton:hover {
-    color: white;
-}</string>
-                  </property>
                   <property name="text">
                    <string/>
                   </property>
@@ -2728,16 +3557,6 @@ QPushButton:hover {
                 </item>
                 <item>
                  <widget class="QPushButton" name="results_oat">
-                  <property name="styleSheet">
-                   <string notr="true">QPushButton {
-    background-color: #becbd1;
-    color: black;
-}
-
-QPushButton:hover {
-    color: white;
-}</string>
-                  </property>
                   <property name="text">
                    <string/>
                   </property>
@@ -2799,7 +3618,7 @@ QPushButton:hover {
               <item row="2" column="0">
                <widget class="QLabel" name="label_19">
                 <property name="text">
-                 <string>In this section it is possible to perform a sensitivity analysis of most of the quantitative variables of AnnAGNPS using the Sobol and Morris methods.</string>
+                 <string>In this section it is possible to analyse how sensitive the AnnAGNPS results are to its input parameters. The sensitivity and uncertainty analysis varies several parameters at the same time with the Sobol or Morris methods, while the one-at-a-time analysis changes one parameter at a time, keeping the rest at their current project values. Each analysis has its own results window.</string>
                 </property>
                 <property name="alignment">
                  <set>Qt::AlignJustify|Qt::AlignVCenter</set>
@@ -2896,16 +3715,6 @@ QPushButton:hover {
             </item>
             <item>
              <widget class="QPushButton" name="calibration">
-              <property name="styleSheet">
-               <string notr="true">QPushButton {
-    background-color: #becbd1;
-    color: black;
-}
-
-QPushButton:hover {
-    color: white;
-}</string>
-              </property>
               <property name="text">
                <string/>
               </property>
@@ -2949,16 +3758,6 @@ QPushButton:hover {
             </item>
             <item>
              <widget class="QPushButton" name="calibration_results">
-              <property name="styleSheet">
-               <string notr="true">QPushButton {
-    background-color: #becbd1;
-    color: black;
-}
-
-QPushButton:hover {
-    color: white;
-}</string>
-              </property>
               <property name="text">
                <string/>
               </property>
@@ -3002,16 +3801,6 @@ QPushButton:hover {
             </item>
             <item>
              <widget class="QPushButton" name="identifiability">
-              <property name="styleSheet">
-               <string notr="true">QPushButton {
-    background-color: #becbd1;
-    color: black;
-}
-
-QPushButton:hover {
-    color: white;
-}</string>
-              </property>
               <property name="text">
                <string/>
               </property>
@@ -3073,7 +3862,7 @@ QPushButton:hover {
           <item row="2" column="0">
            <widget class="QLabel" name="label_43">
             <property name="text">
-             <string>Calibration</string>
+             <string>In this section the parameters of a saved project are calibrated against observed data (streamflow, erosion, nitrogen, phosphorus...). AnnAGNPS is run repeatedly guided by a Bayesian optimizer, which looks for the parameter values with the best objective metric (NSE, RMSE, PBIAS or KGE). The calibration results window compares the simulated and observed data, and the identifiability analysis shows how much each parameter influences the objective metric, that is, which parameters can be calibrated with the observed data.</string>
             </property>
             <property name="alignment">
              <set>Qt::AlignJustify|Qt::AlignVCenter</set>
@@ -3166,16 +3955,6 @@ QPushButton:hover {
             </item>
             <item>
              <widget class="QPushButton" name="scenario">
-              <property name="styleSheet">
-               <string notr="true">QPushButton {
-    background-color: #becbd1;
-    color: black;
-}
-
-QPushButton:hover {
-    color: white;
-}</string>
-              </property>
               <property name="text">
                <string/>
               </property>
@@ -3250,7 +4029,7 @@ QPushButton:hover {
           <item row="2" column="0">
            <widget class="QLabel" name="label_46">
             <property name="text">
-             <string>Scenario analysis</string>
+             <string>In this section several saved projects (scenarios) are compared: AnnAGNPS is run for each of them over the chosen simulation period and the selected output is plotted with a daily, monthly or annual time step, optionally together with observed data.</string>
             </property>
             <property name="alignment">
              <set>Qt::AlignJustify|Qt::AlignVCenter</set>

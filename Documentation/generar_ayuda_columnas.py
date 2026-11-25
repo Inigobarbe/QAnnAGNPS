@@ -7,7 +7,7 @@ hace falta volver a ejecutarlo si se sustituye el PDF por una versión nueva del
 Uso (desde PowerShell, con el Python de QGIS, que trae PyPDF2):
     & "C:\\Program Files\\QGIS 3.32.2\\bin\\python-qgis.bat" generar_ayuda_columnas.py
 
-Lee Input_Specifications.pdf y ../qannagnps.py (de donde saca los nombres de columna que usa el plugin),
+Lee Input_Specifications.pdf y ../procesamiento_inputs.py (de donde saca los nombres de columna que usa el plugin),
 escribe input_columns_help.json junto a este script y muestra, para cada tabla del plugin, cuántas de sus
 columnas tienen descripción.
 
@@ -26,7 +26,7 @@ import PyPDF2
 
 CARPETA = os.path.dirname(os.path.abspath(__file__))
 PDF = os.path.join(CARPETA, "Input_Specifications.pdf")
-PLUGIN = os.path.join(os.path.dirname(CARPETA), "qannagnps.py")
+PLUGIN = os.path.join(os.path.dirname(CARPETA), "procesamiento_inputs.py")
 SALIDA = os.path.join(CARPETA, "input_columns_help.json")
 
 
@@ -36,7 +36,7 @@ def norm(nombre):
 
 
 def columnas_plugin():
-    #Listas xxx_col = [...] de qannagnps.py: {nombre de la lista: [columnas]}
+    #Listas xxx_col = [...] de procesamiento_inputs.py: {nombre de la lista: [columnas]}
     listas = {}
     with open(PLUGIN, encoding="utf-8") as archivo:
         arbol = ast.parse(archivo.read())
@@ -134,8 +134,8 @@ def generar():
                 titulo, descripcion = limpio(m.group(1)), limpio(desc[m.end():])
             else:
                 titulo, descripcion = "", limpio(re.sub(r"^(\s*The following (record|line)[^\n]*\n)+", "", desc))
-            if len(descripcion) > 900:
-                descripcion = descripcion[:900].rsplit(" ", 1)[0] + " …"
+            #La descripción se guarda entera (antes se recortaba a 900 caracteres): en el diálogo de tablas se recorta
+            #y el enlace "Show more" la despliega
             #Lo que queda tras las cabeceras son las unidades y los valores permitidos
             dominio = limpio(re.sub(r"^\s*\d+\.\s", "", re.sub(r"“[^”]*”|for layer \d+ and", " ", cola)))
             dominio = re.sub(r"(\s*\d*[AFI]\d+(\.\d+)?,)+\s*$", "", dominio).strip(" ,")

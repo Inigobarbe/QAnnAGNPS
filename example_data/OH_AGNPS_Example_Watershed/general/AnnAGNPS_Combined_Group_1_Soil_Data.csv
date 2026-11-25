@@ -1,0 +1,81 @@
+Soil_ID,Hydrologic_Soil_Group,K_Factor,Albedo,Time_to_Consolidation,Impervious_Depth,Specific_Gravity,Initial_Soil_Conditions_ID,Soil_Name,Soil_Texture,Number_of_Soil_Layers,Input_Units_Code
+BnA,C,0.32,0.1600,,27.9527,,,Blount,loam,3,0
+BoA,C,0.43,0.3000,,,,,Blount,silt loam,5,0
+BoB,C,0.32,0.3000,,,,,Blount,silt loam,6,0
+BoB2,C,0.32,0.1600,,24.0157,,,Blount,silt loam,3,0
+BpB,C,0.32,0.3000,,44.8818,,,Blount,silt loam,4,0
+Ca,A,0.37,0.0200,,,,,Carlisle,silty clay loam,1,0
+CyA,B,0.24,0.3000,,49.9999,,,Cygnet,loam,2,0
+Dc,C,0.37,0.3000,,,,,Defiance,silty clay,3,0
+DdA,C,0.43,0.3000,,,,,Del Rey,silt loam,3,0
+DeA,C,0.43,0.3700,,,,,Del Rey,silt loam,4,0
+Df,C,0.37,0.3000,,,,,Defiance,silty clay,3,0
+DgA,C,0.43,0.3000,,,,,Del Rey,silt loam,3,0
+DmA,C,0.32,0.3000,,,,,Digby,loam,4,0
+DmB,C,0.32,0.3000,,,,,Digby,loam,4,0
+DoA,C,0.37,0.3000,,,,,Digby Variant,silt loam,4,0
+Ee,B,0.32,0.3000,,,,,Eel,silt loam,3,0
+EkB,B,0.37,0.3000,,,,,Eldean,silt loam,4,0
+ElB,B,0.37,0.3000,,,,,Eldean,loam,4,0
+ElC2,B,0.37,0.3000,,,,,Eldean,loam,4,0
+EmB,B,0.37,0.3000,,,,,Eldean,loam,4,0
+EmC,B,0.37,0.3000,,,,,Eldean,loam,4,0
+EnA,B,0.37,0.3000,,,,,Eldean,silt loam,4,0
+EoB,C,0.28,0.1600,,,,,Elliott,silt loam,3,0
+GaB,B,0.2,0.3000,,,,,Gallman,sandy loam,5,0
+GbB,B,0.32,0.3000,,,,,Gallman,loam,2,0
+Gn,B,0.37,0.3000,,,,,Genesee,silt loam,5,0
+GwB,D,0.43,0.3000,,,,,Glynwood,silt loam,4,0
+GwB2,D,0.43,0.3700,,,,,Glynwood,silt loam,3,0
+GwC,D,0.43,0.3000,,46.0629,,,Glynwood,silt loam,3,0
+GwC2,D,0.43,0.3700,,,,,Glynwood,silt loam,3,0
+GxC2,D,0.43,0.3000,,33.8582,,,Glynwood,clay loam,3,0
+GxC3,D,0.43,0.3700,,,,,Glynwood,clay loam,3,0
+GxD3,D,0.43,0.3700,,,,,Glynwood,clay loam,3,0
+GyC2,D,0.43,0.3000,,35.0393,,,Glynwood,silty clay loam,4,0
+GzB,D,0.43,0.3000,,39.7637,,,Glynwood,silt loam,3,0
+HkA,C,0.37,0.3000,,,,,Haskins,loam,3,0
+HkB,C,0.37,0.3000,,,,,Haskins,loam,3,0
+HnA,C,0.37,0.3000,,,,,Haskins,loam,3,0
+HnB,C,0.37,0.3000,,,,,Haskins,loam,3,0
+HrB,C,0.24,0.3000,,49.9999,,,Houcktown,loam,4,0
+Kn,B,0.37,0.3000,,,,,Knoxdale,silt loam,3,0
+La,C,0.28,0.3000,,,,,Latty,silty clay,3,0
+McA,C,0.49,0.3000,,,,,McGary,silt loam,6,0
+McB,C,0.43,0.3700,,,,,McGary,silty clay loam,3,0
+MdA,C,0.43,0.3700,,,,,McGary,silty clay loam,3,0
+Me,C,0.28,0.2300,,,,,Milford,silty clay loam,3,0
+Mf,C,0.28,0.0900,,,,,Milford,silty clay,5,0
+Mg,B,0.28,0.2300,,,,,Millgrove,silty clay loam,3,0
+Mh,C,0.28,0.2300,,25.1968,,,Millsdale,silty clay loam,2,0
+Mk,B,0.24,0.0900,,,,,Millgrove,clay loam,3,0
+Mm,C,0.32,0.1600,,,,,Montgomery,silty clay loam,5,0
+Mn,C,0.28,0.1600,,,,,Montgomery,silty clay,3,0
+Mp,C,0.28,0.0900,,,,,Montgomery,silty clay,3,0
+Mq,C,0.37,0.1600,,,,,Montgomery,silty clay loam,4,0
+MrC2,D,0.32,0.3000,,,,,Morley,clay loam,4,0
+MrD2,D,0.32,0.3000,,,,,Morley,clay loam,5,0
+MrE2,D,0.37,0.3000,,,,,Morley,silt loam,3,0
+MsD3,D,0.32,0.3000,,,,,Morley,clay loam,3,0
+OcA,B,0.37,0.3000,,,,,Ockley,loam,4,0
+OcB,B,0.37,0.3000,,,,,Ockley,loam,4,0
+On,B,0.28,0.0900,,,,,Olentangy,mucky silt loam,1,0
+Pm,C,0.28,0.2300,,,,,Pewamo,silty clay loam,3,0
+Pn,C,0.28,0.2300,,,,,Pewamo,silty clay loam,3,0
+Po,C,0.28,0.2300,,,,,Pewamo,silty clay,5,0
+Pt,C,0.28,0.2300,,,,,Pewamo,silty clay loam,3,0
+Pw,C,0.28,0.2300,,,,,Pewamo,silty clay loam,3,0
+RmB,D,0.32,0.3000,,,,,Rawson,loam,3,0
+Sb,C,0.28,0.2300,,,,,Saranac,silty clay loam,3,0
+Sc,C,0.28,0.2300,,,,,Saranac,silty clay loam,3,0
+Sh,B,0.24,0.3000,,,,,Shoals,silt loam,6,0
+Sk,B,0.24,0.3000,,,,,Shoals,silt loam,5,0
+So,B,0.28,0.0900,,,,,Sloan,silty clay loam,5,0
+Sr,B,0.28,0.2300,,,,,Sloan,silty clay loam,4,0
+ThB,B,0.24,0.3000,,,,,Thackery,sandy loam,4,0
+TkA,B,0.37,0.3000,,,,,Thackery,loam,3,0
+Wa,B,0.37,0.1600,,,,,Wallkill,silty clay loam,2,0
+Wd,B,0.24,0.2300,,,,,Westland,clay loam,4,0
+Wg,C,0.32,0.0900,,,,,Wabasha,silty clay loam,3,0
+Wh,C,0.32,0.2300,,,,,Wabasha,silty clay,3,0
+Wu,B,0.28,0.2300,,51.9684,,,Westland,silty clay loam,4,0
