@@ -122,6 +122,9 @@ from . import visitas_pasos
 from .visita_guiada import VisitaGuiada
 from . import calendario_manejo
 from . import salidas_annagnps
+from . import ventanas
+from . import relieve_dem
+from . import escenarios
 from .ui.coordinate_dialog import Coordinate
 from .ui.coordinate_capture_dockwidget import CoordinateCaptureDockWidget
 
@@ -1616,6 +1619,8 @@ class qannagnps():
     def initGui(self):
         """Create the menu entries and toolbar icons inside the QGIS GUI."""
         '''Esto se ejecuta cuando se actualiza el complemento. Me imagino que también en más ocasiones'''
+        #Todos los diálogos del plugin con botón de minimizar (ventanas.py)
+        ventanas.instalar()
         #Crear variables para hacer referencia a los distintos dialogos
         self.dlg  = Dialog_Base()
         #Ocultar las pestañas de PESTANAS_OCULTAS (ver arriba)
@@ -1885,6 +1890,9 @@ class qannagnps():
             "Projects that were already run with this output enabled don't need this button - just "
             "check them above to plot them.")
         self.dlg_scenario_analysis.execute_scenario.clicked.connect(self.execute_scenario_analysis)
+
+        #Ventana de escenarios rehecha como panel (escenarios.py): reutiliza los widgets de arriba
+        self.panel_escenarios = escenarios.PanelEscenarios(self)
 
         #Ephemeral gully analysis: same wiring pattern as scenario analysis above, but for the
         #dedicated ephemeral-gully-only window
@@ -4315,7 +4323,7 @@ class qannagnps():
         if not capa.isValid():
             self.warning_message(f"The DEM was downloaded to {ruta}, but QGIS could not open it.", tipo="error")
             return
-        self.anadir_capa_ordenada(capa, "dem")
+        self.anadir_dem_con_relieve(capa, informe.get("z_min"), informe.get("z_max"))
         self.seleccionar_capa_combo(self.dlg.comboBox, capa.id())
         self.ofrecer_crs_del_dem(capa.crs())
         detalles = (f"Source: {informe['fuente']}\nSize: {informe['ncol']:,} x {informe['nfil']:,} cells of "
@@ -4330,6 +4338,26 @@ class qannagnps():
         self.warning_message("DEM downloaded and chosen as the DEM raster\n\n" + detalles + "\n\nNext: set the outlet "
                              "and press Execute. If the watershed reaches the edge of the DEM, the plugin will warn you.",
                              tipo="success")
+
+    def anadir_dem_con_relieve(self, capa, z_min=None, z_max=None):
+        """Adds the downloaded DEM with a relief style (relieve_dem.py): hypsometric colors and a hillshade on top, in a
+        group in the place of the DEM. With only the DEM, valleys, ridges and the possible watershed can be seen. If
+        the style fails, the DEM is added as before (gray)"""
+        try:
+            relieve_dem.colorear(capa, z_min, z_max)
+            sombra = relieve_dem.capa_sombreado(capa)
+        except Exception:
+            QgsMessageLog.logMessage("Relief style of the DEM:\n" + traceback.format_exc(), "QAnnAGNPS", Qgis.Warning)
+            sombra = None
+        if sombra is None:
+            self.anadir_capa_ordenada(capa, "dem")
+            return
+        grupo = orden_capas.insertar_grupo(f"{capa.name()} (relief)", "dem", self.tipo_capa_por_combo)
+        for c in (sombra, capa):
+            orden_capas.marcar(c, "dem")
+            QgsProject.instance().addMapLayer(c, False)
+            grupo.addLayer(c)
+        grupo.setExpanded(False)
 
     def ofrecer_crs_del_dem(self, crs_dem):
         """After downloading the DEM: if the QGIS project is in another CRS (e.g. Web Mercator, from an OpenStreetMap
@@ -5397,14 +5425,9 @@ class qannagnps():
 
     def select_projects_without_output_scenario(self):
         """Method to select the projects without output in scenario analysis"""
-        proyectos_seleccionados = [name for name, cb in getattr(self,"checkboxes_project_scenario",{}).items() if cb.isChecked()]
-        
-        proyectos_sin_output = []
-        for proyecto in proyectos_seleccionados:
-            if not os.path.exists(self.carpeta_guardar_proyectos+f"\\{proyecto}\\Processing_outputs\\AnnAGNPS_TBL_Gaging_Station_Data_Hyd.csv"):
-                proyectos_sin_output.append(proyecto)
-        
-        return proyectos_sin_output
+        #El fichero que hace falta depende de la variable elegida (tabla del outlet o resumen de cárcavas efímeras)
+        panel = self.panel_escenarios
+        return [p for p in panel.marcados_actuales() if not panel.tiene_resultados(p)]
     
     def modify_scenario_project_input(self,proyecto,name_master,column,new_columns,name_new_file):
         """Method to modify (or create, if missing) one AnnAGNPS control file of a saved project,
@@ -5481,9 +5504,12 @@ class qannagnps():
 
         errors_projects = []
         for proyecto in projects_without_output:
-            #Modify the master file
-            columns = ["CCHE1D", "CONCEPTS_XML", "Gaging_Station_Hyd", "REMM", "Gaging_Station_Evt"]
-            self.modify_scenario_project_input(proyecto,"Output Options - TBL","Gaging_Station_Hyd",columns,"out_tbl")
+            #Modify the master file: the output of the chosen variable (outlet table, or ephemeral gully summary)
+            if self.calibration_output_source(self.dlg_scenario_analysis) == "ephemeral_gully":
+                self.modify_scenario_project_input(proyecto,"Output Options - SIM","Gully",procesamiento_inputs.out_sim_col,"out_sim")
+            else:
+                columns = ["CCHE1D", "CONCEPTS_XML", "Gaging_Station_Hyd", "REMM", "Gaging_Station_Evt"]
+                self.modify_scenario_project_input(proyecto,"Output Options - TBL","Gaging_Station_Hyd",columns,"out_tbl")
 
             if self.run_annagnps_for_scenario_project(proyecto):
                 errors_projects.append(proyecto)
@@ -5551,31 +5577,8 @@ class qannagnps():
 
 
     def dlg_scenario_analysis_show(self):
-        """Method to show the scenario analysis with all the projects"""
-        lista = [
-            f for f in self.proyectos_guardados()
-        ]
-
-        # Si ya tienes layout en Qt Designer
-        layout = self.dlg_scenario_analysis.projects_container.layout()
-        if layout is None:
-            layout = QVBoxLayout(self.dlg_scenario_analysis.projects_container)
-
-        while layout.count():
-            item = layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.blockSignals(True)
-                widget.deleteLater()
-
-        #Update available projects
-        self.update_available_projects_scenario()
-        
-        #Update graph scenario analysis
-        self.update_scenario_analysis_graph()
-        
-        # Mostrar el diálogo
-        self.dlg_scenario_analysis.show()
+        """Method to show the scenario analysis with all the projects (panel of escenarios.py)"""
+        self.panel_escenarios.mostrar()
 
     def scenario_project_color(self,proyecto):
         """Method to obtain a stable color for one project's line in the scenario analysis graph.
@@ -5587,26 +5590,9 @@ class qannagnps():
 
 
     def update_available_projects_scenario(self):
-        """Method to update the available projects in scenario analysis"""
-        lista = [
-            f for f in self.proyectos_guardados()
-        ]
-        
-        layout = self.dlg_scenario_analysis.projects_container.layout()
-
-        # 2️Crear los checkboxes
-        self.checkboxes_project_scenario = {}
-
-        for name in lista:
-            checkbox = QCheckBox(name)
-            layout.addWidget(checkbox)
-            self.checkboxes_project_scenario[name] = checkbox
-            setattr(self.dlg_scenario_analysis, name, checkbox)
-            getattr(self.dlg_scenario_analysis, name).stateChanged.connect(lambda _: self.update_scenario_analysis_graph(False))
-
-        # 3️Añadir un vertical spacer para empujar todo hacia arriba
-        spacer = QSpacerItem(20, 40, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding)
-        layout.addItem(spacer)
+        """Method to update the available projects in scenario analysis (panel of escenarios.py)"""
+        self.panel_escenarios.recargar_proyectos()
+        self.panel_escenarios.actualizar()
     
     
     def scenario_analysis_time_step(self):
@@ -5954,29 +5940,17 @@ class qannagnps():
             dlg.start_date.setText(mdates.num2date(xmin).strftime("%Y-%m-%d"))
             dlg.end_date.setText(mdates.num2date(xmax).strftime("%Y-%m-%d"))
 
-        #Save figure
-        dlg.print_graph.clicked.connect(lambda _, b= [dlg,canvas]:self.figure_settings(b))
+        #Save figure (connected once: before, every redraw added another connection and Print Plot opened the
+        #settings once per redraw)
+        if not getattr(dlg, "_print_graph_conectado", False):
+            dlg.print_graph.clicked.connect(lambda _, b= [dlg,canvas]:self.figure_settings(b))
+            dlg._print_graph_conectado = True
 
 
     def update_scenario_analysis_graph(self,date_changed=False):
-        """Method to udpate the graph of scenario analysis"""
-        #Obtain data for all the checkboxes
-        proyectos_seleccionados = [name for name, cb in getattr(self,"checkboxes_project_scenario",{}).items() if cb.isChecked()]
-
-        dictionary_results = {}
-        output_label = None
-        for proyecto in proyectos_seleccionados:
-            df_simulated,output_label = self.obtain_data_scenario_analysis(proyecto,date_changed)
-            if type(df_simulated) != int:
-                #Save values
-                dictionary_results[proyecto] = [df_simulated.date,df_simulated['value'],df_simulated['value'].sum()]
-
-        #Optional observed/measured data, to compare visually against the simulated projects above
-        observed = self.obtain_observed_data_scenario_analysis(date_changed)
-        output_label = output_label or self.calibration_output_display_label(self.dlg_scenario_analysis)
-
-        self.render_project_comparison_graph(self.dlg_scenario_analysis,'canvas_scenario','ax_scenario_graph',
-            dictionary_results,observed,output_label,date_changed)
+        """Method to udpate the graph of scenario analysis (panel of escenarios.py). date_changed: the user typed the
+        dates, which are kept until 'Whole period'"""
+        self.panel_escenarios.actualizar(manual=date_changed)
 
 
     def dlg_ephemeral_gully_analysis_show(self):
@@ -10959,6 +10933,7 @@ class qannagnps():
 
     def unload(self):
         """Removes the plugin menu item and icon from QGIS GUI."""
+        ventanas.desinstalar()
         #Un cambio de Processing de hace menos de un momento (temporizador_guardar_ficheros) se guarda ya en el proyecto
         try:
             if self.temporizador_guardar_ficheros.isActive():
@@ -12162,7 +12137,13 @@ class qannagnps():
         ("nitrogen", "Nitrogen", "Output Options - EV", "EV_N_Yld_Mass", "AnnAGNPS_EV_Nitrogen_yield_(mass).csv"),
         ("phosphorus", "Phosphorus", "Output Options - EV", "EV_P_Yld_Mass", "AnnAGNPS_EV_Phosphorus_yield_(mass).csv"),
         ("carbon", "Organic carbon", "Output Options - EV", "EV_OC_Yld_Mass", "AnnAGNPS_EV_Organic_Carbon_yield_(mass).csv"),
+        #El que necesita el análisis de escenarios (select_projects_without_output_scenario): así un proyecto guardado
+        #ya se puede comparar sin tener que ejecutarlo otra vez desde esa ventana
+        ("scenario", "Scenario analysis", "Output Options - TBL", "Gaging_Station_Hyd", "AnnAGNPS_TBL_Gaging_Station_Data_Hyd.csv"),
     ]
+    #Las que había cuando se empezaron a guardar las casillas con el proyecto: las añadidas después se marcan al
+    #cargar un proyecto que no las tenía (ver restaurar_campos_procesamiento)
+    SALIDAS_VISOR_ORIGINALES = ("runoff", "sediment", "nitrogen", "phosphorus", "carbon")
 
     def crear_casillas_salidas_visor(self):
         """Row of the Simulation card of Processing with one check box per result of the Outputs window (all checked
@@ -12171,13 +12152,14 @@ class qannagnps():
         bloque = QVBoxLayout()
         bloque.setSpacing(2)
         #Texto en su propia línea y casillas en rejilla de 3 columnas: en una sola fila no cabían con la tarjeta estrecha
-        etiqueta = QLabel("Event results for the Outputs window (checked by default; without them AnnAGNPS only "
-                          "writes the average annual results):")
+        etiqueta = QLabel("Event results for the Outputs window and for the scenario analysis (checked by default; "
+                          "without them AnnAGNPS only writes the average annual results):")
         etiqueta.setObjectName("label_salidas_visor")
         etiqueta.setWordWrap(True)
         etiqueta.setStyleSheet("color: #55606b;")
-        etiqueta.setToolTip("Results that AnnAGNPS writes for each event so that they can be seen in the Outputs window. "
-                            "Other results are set with Edit... (Output options).")
+        etiqueta.setToolTip("Results that AnnAGNPS writes for each event so that they can be seen in the Outputs window, "
+                            "and the daily flow at the outlet that the scenario analysis compares between saved "
+                            "projects. Other results are set with Edit... (Output options).")
         bloque.addWidget(etiqueta)
         rejilla = QtWidgets.QGridLayout()
         rejilla.setHorizontalSpacing(14)
@@ -12226,8 +12208,10 @@ class qannagnps():
         except UnicodeDecodeError:
             master = pd.read_csv(maestro, encoding="ISO-8859-1", delimiter=",", dtype=str)
         columnas_nuevas = {"Output Options - SIM": procesamiento_inputs.out_sim_col,
-                           "Output Options - EV": procesamiento_inputs.out_ev_col}
-        nombres_nuevos = {"Output Options - SIM": "out_sim.csv", "Output Options - EV": "out_ev.csv"}
+                           "Output Options - EV": procesamiento_inputs.out_ev_col,
+                           "Output Options - TBL": procesamiento_inputs.out_tbl_col}
+        nombres_nuevos = {"Output Options - SIM": "out_sim.csv", "Output Options - EV": "out_ev.csv",
+                          "Output Options - TBL": "out_tbl.csv"}
         master_cambiado = False
         for seccion, valores in por_seccion.items():
             filas = master[master.iloc[:, 0].astype(str).str.strip() == seccion]
@@ -12604,7 +12588,7 @@ class qannagnps():
             resumenes["simulation"].append(("info", "The values of this card will be written to their files when you press Execute."))
         salidas = [e for e in ENTRADAS_PROCESAMIENTO if e.seccion.startswith("Output Options") and getattr(self.inputs, e.linea).text().strip()]
         self.dlg.lbl_proc_outputs.setText(f"{len(salidas)} files set" if salidas else "No files set (AnnAGNPS defaults)")
-        if hasattr(self, "casillas_salidas_visor") and not self.salidas_visor_marcadas():
+        if hasattr(self, "casillas_salidas_visor") and not [c for c in self.salidas_visor_marcadas() if c != "scenario"]:
             resumenes["simulation"].append(("warning", "No result is checked for the Outputs window: AnnAGNPS will only "
                 "write the average annual results, and Runoff, Sediment and the nutrients will be empty there."))
 
@@ -12904,6 +12888,8 @@ class qannagnps():
         #Casillas de los resultados de la ventana Outputs ("-": ninguna marcada)
         if hasattr(self, "casillas_salidas_visor"):
             datos["proc_salidas_visor"] = ";".join(self.salidas_visor_marcadas()) or "-"
+            #Las casillas que existían al guardar: una añadida en una versión posterior se marca al cargar
+            datos["proc_salidas_visor_conocidas"] = ";".join(self.casillas_salidas_visor)
         return datos
 
     def restaurar_campos_procesamiento(self, datos):
@@ -12932,7 +12918,12 @@ class qannagnps():
         if guardadas in ("", "nan"):
             self.poner_salidas_visor()
         else:
-            self.poner_salidas_visor([c for c in guardadas.split(";") if c and c != "-"])
+            #Las casillas que no existían cuando se guardó el proyecto (p. ej. Scenario analysis) van marcadas, como
+            #en un proyecto nuevo
+            conocidas = str(datos.get("proc_salidas_visor_conocidas", "") or "").strip()
+            conocidas = set(conocidas.split(";")) if conocidas not in ("", "nan") else set(self.SALIDAS_VISOR_ORIGINALES)
+            nuevas = [clave for clave, *_ in self.SALIDAS_VISOR if clave not in conocidas]
+            self.poner_salidas_visor([c for c in guardadas.split(";") if c and c != "-"] + nuevas)
         self.programar_actualizacion_tarjetas()
 
     def texto_problemas_inputs(self, problemas):
@@ -14664,26 +14655,24 @@ class qannagnps():
     def show_scenario_analysis_help(self):
         """Method to show the "How to use scenario analysis" help popup (button_info)"""
         text = (
-            "Scenario analysis lets you compare the results of several already-run projects "
-            "against each other, and optionally against real/measured (observed) data.\n\n"
-            "1. Available projects: check the projects you want to compare. Each one gets its "
-            "own fixed color in the graph, based on its name - it won't change if you check or "
-            "uncheck other projects.\n\n"
-            "2. Studied Output: choose which simulated output to compare (Streamflow, Erosion, "
-            "Nitrogen, Phosphorus, Organic Carbon or Pesticide) - the same list used in "
-            "calibration and identifiability analysis.\n\n"
-            "3. Observed data (optional): load a CSV file (date, value) with real/measured data "
-            "for the output selected above, to compare it against the simulated projects. It is "
-            "drawn as black dots, not a line, since observed data is punctual (one measurement "
-            "per date) while the simulated output is continuous.\n\n"
-            "4. Time step: choose whether to compare the data Daily, or aggregated Monthly or "
-            "Annually (summed).\n\n"
-            "5. Simulation period: the date range currently shown in the graph. It updates "
-            "automatically when you plot, but you can also type dates to zoom into a shorter "
-            "period.\n\n"
-            "6. Execute: only needed for a project that hasn't been run yet with the output "
-            "selected above enabled - it runs AnnAGNPS again for you. A project you already ran "
-            "with that output enabled doesn't need this; just check it above."
+            "Each saved project is a scenario: the same watershed with a different management, conservation "
+            "practice, crop or climate. This window shows the effect of each one on the diffuse pollution at the "
+            "outlet.\n\n"
+            "1. Scenarios: tick the projects to compare. Each one keeps its own color. A 'no results' mark means "
+            "that the project was run without the output of the chosen variable: tick it and press Run, and "
+            "AnnAGNPS is run again with it (new runs already write it by default).\n\n"
+            "2. Baseline: the reference scenario, usually the current management. The changes in % of the cards, "
+            "the bars and the table are relative to it.\n\n"
+            "3. Variable: streamflow, erosion, nitrogen, phosphorus, organic carbon or pesticide, as the total at "
+            "the outlet or per hectare of the watershed.\n\n"
+            "4. Period and time step: type dates to look at a shorter period ('Whole period' goes back), and "
+            "choose daily values or monthly/annual sums for the time series.\n\n"
+            "5. Views: time series (with the precipitation if you want), cumulative, annual average, by year, "
+            "seasonality (average of each month), exceedance (how the big events change), all variables (heat "
+            "map of the change of every output with respect to the baseline) and a table of key figures.\n\n"
+            "6. Observed data (optional): a CSV file (date dd/mm/yyyy, value) with measurements at the outlet, "
+            "drawn as dots in the time series.\n\n"
+            "Print Plot saves the graph as an image and Export CSV saves the data of the view."
         )
         QMessageBox.information(self.dlg_scenario_analysis,"Scenario Analysis - How to use it",text)
 
@@ -18397,7 +18386,9 @@ class qannagnps():
             self.sensitivity_dialog: ["frame","frame_4","frame_5","frame_6","frame_7"],
             self.dlg: ["frame_3","frame_9","frame_project_card","frame_10","frame_5","frame_8",
                        "frame_6","frame","frame_2","frame_7","frame_11","frame_12","frame_13","frame_14"],
-            self.dlg_scenario_analysis: ["frame","frame_2","frame_4","frame_3"],
+            #Panel de escenarios (escenarios.py)
+            self.dlg_scenario_analysis: ["tarjeta_esc_escenarios","tarjeta_esc_variable","tarjeta_esc_periodo",
+                                         "tarjeta_esc_observados","tarjeta_esc_grafico"],
             self.dlg_ephemeral_gully_analysis: ["frame","frame_2","frame_4","frame_3"],
             self.dlg_results_sensitivity: ["frame_63","frame_64"],
             self.oat_dialog: ["frame","frame_6"],

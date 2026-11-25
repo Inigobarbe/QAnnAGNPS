@@ -628,20 +628,32 @@ def pasos_fiteval(p):
 def pasos_scenario_dialog(p):
     d = p.dlg_scenario_analysis
     return [
-        paso("Scenario analysis", "Plots an output of several saved projects together."),
-        paso("Projects",
-             "Tick the saved projects (scenarios) to compare. The graph is drawn as you tick them, each project always "
-             "with the same color.", objetivo=elementos(d, "frame")),
-        paso("Output and observed data",
-             "The output to compare and, optionally, a CSV file with measured data to plot with it.",
-             objetivo=elementos(d, "frame_2")),
+        paso("Scenario analysis",
+             "Each saved project is a scenario: the same watershed with another management, conservation practice, "
+             "crop or climate. Here you compare their effect on runoff, erosion and nutrient losses."),
+        paso("Scenarios",
+             "Tick the saved projects to compare; each one keeps its color. <b>no results</b> marks a project run "
+             "without the output of the chosen variable: the <b>Run</b> button runs AnnAGNPS again for the ticked "
+             "ones. The <b>baseline</b> (usually the current management) is the reference of every change in %.",
+             objetivo=elementos(d, "tarjeta_esc_escenarios")),
+        paso("Variable",
+             "What to compare at the outlet: streamflow, erosion, nitrogen, phosphorus, organic carbon or pesticide, "
+             "as a total or <b>per hectare</b> (the usual way of reporting diffuse pollution).",
+             objetivo=elementos(d, "tarjeta_esc_variable")),
         paso("Period and time step",
-             "The dates shown (type them to zoom into a shorter period) and whether the values are daily, monthly or "
-             "annual (summed). <b>Execute</b> is only needed for a project that was not run with this output: it runs "
-             "AnnAGNPS again for it.",
-             objetivo=elementos(d, "frame_4")),
-        paso("Graph", "The graph, which can be saved as an image with <b>Print Plot</b>.",
-             objetivo=elementos(d, "frame_3")),
+             "The dates compared (type them to look at a shorter period; <b>Whole period</b> goes back) and whether the "
+             "time series is daily or monthly/annual sums.",
+             objetivo=elementos(d, "tarjeta_esc_periodo")),
+        paso("Observed data", "Optionally, a CSV file (date, value) with measurements at the outlet, drawn as dots in "
+             "the time series.", objetivo=elementos(d, "tarjeta_esc_observados")),
+        paso("Key figures",
+             "The average annual value of each ticked scenario and its change with respect to the baseline: green when "
+             "it goes down, red when it goes up.", objetivo=elementos(d, "area_kpi_escenarios")),
+        paso("Views",
+             "Time series, cumulative, annual average, by year, seasonality, exceedance (the big events), <b>all "
+             "variables</b> (a heat map of the change of every output) and a table. Each view says below what it "
+             "shows; <b>Print Plot</b> saves the image and <b>Export CSV</b> its data.",
+             objetivo=elementos(d, "barra_vistas_escenarios", "tarjeta_esc_grafico")),
         paso("Information and ephemeral gullies",
              "More information about this window, and the <b>ephemeral gully analysis</b>, which compares the projects "
              "using only the ephemeral gully erosion.",
@@ -720,8 +732,9 @@ SECCIONES_VENTANAS = {
                         "label_71": "Output"},
     "dlg_results_identifiability": {"label": "Results file", "label_indices_title": "Indices",
                                     "label_executions_title": "Runs"},
-    "dlg_scenario_analysis": {"label_projects_title": "Projects", "label_outputs_title": "Output and observed data",
-                              "label_dates_title": "Period and time step", "label_graph_title": "Graph"},
+    "dlg_scenario_analysis": {"titulo_tarjeta_esc_escenarios": "Scenarios", "titulo_tarjeta_esc_variable": "Variable",
+                              "titulo_tarjeta_esc_periodo": "Period and time step",
+                              "titulo_tarjeta_esc_observados": "Observed data"},
     "dlg_ephemeral_gully_analysis": {"label_projects_title": "Projects", "label_outputs_title": "Output",
                                      "label_observed_title": "Observed data",
                                      "label_dates_title": "Period and time step", "label_graph_title": "Graph"},
