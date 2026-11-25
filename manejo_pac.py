@@ -7,7 +7,9 @@ Entrada: una capa de parcelas por año (o la misma capa con una columna por año
 - Las parcelas de un año de referencia son los polígonos del mapa de manejo: UNA PARCELA = UN POLÍGONO = UN Field_ID
   de AnnAGNPS, aunque dos parcelas tengan la misma rotación (para poder cambiar después el manejo de una sí y de otra
   no). Para los demás años, el cultivo de cada parcela es el del polígono de ese año que más superficie suya cubre
-  (si cubre al menos la mitad; si no, el año queda sin dato y toma el cultivo del año con dato más cercano).
+  (si cubre al menos la mitad; si no, el año queda sin dato y toma el cultivo del año con dato más cercano). Si el
+  otro año tiene el mismo polígono exacto (el mismo recinto), se toma su cultivo sin calcular intersecciones; si ese
+  recinto tiene varias líneas de declaración con cultivos distintos, la del mismo cultivo que el año de referencia.
 - Los valores de cultivo de la PAC (texto o código) se traducen a los tipos de la biblioteca de cultivos
   (cultivos.py) o a usos no agrícolas (pastos, olivar, viñedo, frutales, forestal...). La ventana propone una
   traducción por palabras clave y el usuario la corrige.
@@ -22,7 +24,8 @@ Entrada: una capa de parcelas por año (o la misma capa con una columna por año
 - Lo que no son parcelas (caminos, pueblos, monte sin declarar...) se rellena con otra capa de manejo (p. ej. la
   cobertura de WorldCover de descarga_usos.py) o con una sola clase.
 
-Sin Qt: la ventana está en ventana_pac (al final); la parte de cálculo trabaja con geometrías de OGR.
+Sin Qt: la ventana está en ventana_pac (al final); la parte de cálculo trabaja con geometrías de OGR, y usa
+geometrías preparadas de QGIS (qgis.core) para las comprobaciones espaciales si está disponible.
 """
 
 import datetime
@@ -171,15 +174,88 @@ def _poligonal(g):
     return None
 
 
+#Geometrías preparadas de QGIS (GEOS): con OGR, cada Intersects pasa las dos geometrías a GEOS. Al comparar una
+#geometría con decenas de vecinas (un polígono grande de WorldCover con las ~130 parcelas que lo tocan), se pasaba
+#130 veces; preparada, se pasa una vez y la comprobación usa su índice interno. Sin QGIS (pruebas), OGR como antes
+try:
+    from qgis.core import QgsGeometry as _QgsGeometry
+except ImportError:   #pragma: no cover
+    _QgsGeometry = None
+
+
+def _a_qgis(g):
+    q = _QgsGeometry()
+    q.fromWkb(bytes(g.ExportToIsoWkb()))
+    return q
+
+
+class _Preparada:
+    """Geometría OGR g preparada para comprobar muchas otras contra ella (intersecta / contiene)"""
+
+    def __init__(self, g):
+        self.g = g
+        self.motor = None
+        if _QgsGeometry is not None:
+            self.q = _a_qgis(g)
+            if not self.q.isNull():
+                self.motor = _QgsGeometry.createGeometryEngine(self.q.constGet())
+                self.motor.prepareGeometry()
+
+    def intersecta(self, otra, otra_q):
+        if self.motor is not None and otra_q is not None:
+            return self.motor.intersects(otra_q.constGet())
+        return self.g.Intersects(otra)
+
+    def menos(self, otras_q):
+        """g menos la unión de otras_q (geometrías de QGIS), como geometría OGR, o None si no se puede con QGIS"""
+        if self.motor is None or any(q is None for q in otras_q):
+            return None
+        union = _QgsGeometry.unaryUnion(otras_q)
+        if union.isNull():
+            return None
+        resto = self.motor.difference(union.constGet())
+        if resto is None:
+            return None
+        return ogr.CreateGeometryFromWkb(bytes(_QgsGeometry(resto).asWkb()))
+
+    def dentro_con_superficie(self, otra, otra_q, minimo=1.0):
+        """¿Tiene otra al menos minimo m² dentro de g? (no basta con tocar el borde). Las que están enteras dentro
+        se resuelven con contains (preparado); solo las del borde calculan la intersección"""
+        if not self.intersecta(otra, otra_q):
+            return False
+        if self.contiene(otra, otra_q):
+            return True
+        if self.motor is not None and otra_q is not None:
+            inter = self.motor.intersection(otra_q.constGet())
+            return inter is not None and inter.area() >= minimo
+        inter = _poligonal(self.g.Intersection(otra))
+        return inter is not None and inter.GetArea() >= minimo
+
+    def contiene(self, otra, otra_q):
+        if self.motor is not None and otra_q is not None:
+            return self.motor.contains(otra_q.constGet())
+        return self.g.Contains(otra)
+
+
+def _solapan(a, b):
+    """¿Se solapan los rectángulos envolventes (xmin, xmax, ymin, ymax) a y b?"""
+    return a[0] <= b[1] and b[0] <= a[1] and a[2] <= b[3] and b[2] <= a[3]
+
+
 class _Indice:
-    """Índice espacial sencillo por rejilla (las capas de memoria de OGR no tienen índice)"""
+    """Índice espacial sencillo por rejilla (las capas de memoria de OGR no tienen índice). candidatos() devuelve
+    solo los elementos cuyo rectángulo envolvente se solapa con el de la geometría (antes, todos los de las casillas
+    de la rejilla, y cada uno pasaba por un Intersects de OGR)"""
 
     def __init__(self, elementos, tam):
         self.tam = tam
         self.celdas = {}
         self.elementos = elementos
-        for i, (g, _) in enumerate(elementos):
-            for clave in self._claves(g.GetEnvelope()):
+        self.envolventes = [g.GetEnvelope() for g, _ in elementos]
+        self.areas = {}
+        self.qgis = {}
+        for i, env in enumerate(self.envolventes):
+            for clave in self._claves(env):
                 self.celdas.setdefault(clave, []).append(i)
 
     def _claves(self, env):
@@ -188,13 +264,37 @@ class _Indice:
             for iy in range(int(math.floor(ymin / self.tam)), int(math.floor(ymax / self.tam)) + 1):
                 yield ix, iy
 
-    def candidatos(self, g):
+    def _indices(self, g):
+        env = g.GetEnvelope()
         vistos = set()
-        for clave in self._claves(g.GetEnvelope()):
+        for clave in self._claves(env):
             for i in self.celdas.get(clave, ()):
                 if i not in vistos:
                     vistos.add(i)
-                    yield self.elementos[i]
+                    if _solapan(env, self.envolventes[i]):
+                        yield i
+
+    def candidatos(self, g):
+        for i in self._indices(g):
+            yield self.elementos[i]
+
+    def iguales(self, g):
+        """Datos de los elementos con exactamente la misma geometría que g (mismo WKB)"""
+        if not hasattr(self, "por_wkb"):
+            self.por_wkb = {}
+            for i, (otra, _) in enumerate(self.elementos):
+                self.por_wkb.setdefault(bytes(otra.ExportToWkb()), []).append(i)
+        return [self.elementos[i][1] for i in self.por_wkb.get(bytes(g.ExportToWkb()), ())]
+
+    def candidatos_q(self, g):
+        """(geometría OGR, datos, geometría de QGIS o None, área) de los candidatos; la de QGIS y el área se calculan
+        una vez por elemento"""
+        for i in self._indices(g):
+            if i not in self.areas:
+                otra = self.elementos[i][0]
+                self.areas[i] = otra.GetArea()
+                self.qgis[i] = _a_qgis(otra) if _QgsGeometry is not None else None
+            yield self.elementos[i][0], self.elementos[i][1], self.qgis[i], self.areas[i]
 
 
 def _rectangulo(limites):
@@ -205,6 +305,141 @@ def _rectangulo(limites):
     rect = ogr.Geometry(ogr.wkbPolygon)
     rect.AddGeometry(anillo)
     return rect
+
+
+#CUENCA DELIMITADA POR TOPAGNPS
+
+def cuenca_topagnps(carpeta_salidas, wkt_dem):
+    """Cuenca de la última ejecución de TopAGNPS (BOUND.ASC de Preprocessing_outputs, celdas > 0) como polígono OGR en
+    el SRC del DEM (wkt_dem): {"geometria", "area_ha", "fecha" (del fichero), "ruta"}, o None si no hay. Sirve para
+    usar solo las parcelas de la cuenca: el área del DEM suele ser mucho mayor (y con una cuenca más pequeña sobre el
+    mismo DEM, entraban todas las parcelas del DEM)"""
+    from osgeo import gdal
+    import numpy as np
+    ruta = _ruta_bound(carpeta_salidas)
+    if ruta is None:
+        return None
+    ds = gdal.Open(ruta)
+    if ds is None:
+        return None
+    datos = ds.GetRasterBand(1).ReadAsArray()
+    if datos is None:
+        return None
+    mascara = (datos > 0).astype(np.uint8)
+    if not mascara.any():
+        return None
+    gt = ds.GetGeoTransform()
+    memoria = gdal.GetDriverByName("MEM").Create("", ds.RasterXSize, ds.RasterYSize, 1, gdal.GDT_Byte)
+    memoria.SetGeoTransform(gt)
+    banda = memoria.GetRasterBand(1)
+    banda.WriteArray(mascara)
+    capa_ds = ogr.GetDriverByName("MEM" if int(gdal.VersionInfo()) >= 3110000 else "Memory").CreateDataSource("")
+    capa = capa_ds.CreateLayer("cuenca", geom_type=ogr.wkbPolygon)
+    capa.CreateField(ogr.FieldDefn("v", ogr.OFTInteger))
+    gdal.Polygonize(banda, banda, capa, 0, [])
+    union = ogr.Geometry(ogr.wkbMultiPolygon)
+    for f in capa:
+        partes = _poligonal(f.GetGeometryRef().Clone()) if f.GetGeometryRef() is not None else None
+        if partes is not None:
+            for j in range(partes.GetGeometryCount()):
+                union.AddGeometry(partes.GetGeometryRef(j))
+    if union.GetGeometryCount() == 0:
+        return None
+    geometria = _valida(union.UnionCascaded() if union.GetGeometryCount() > 1 else union)
+    if geometria is None:
+        return None
+    #SRC: el de BOUND.ASC (su .prj) si lo tiene y es otro que el del DEM; si no tiene, el del DEM
+    proyeccion = ds.GetProjection()
+    if proyeccion and wkt_dem:
+        origen, destino = osr.SpatialReference(), osr.SpatialReference()
+        origen.ImportFromWkt(proyeccion)
+        destino.ImportFromWkt(wkt_dem)
+        if not origen.IsSame(destino):
+            origen.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+            destino.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+            geometria.Transform(osr.CoordinateTransformation(origen, destino))
+    area_celda = abs(gt[1] * gt[5])
+    return {"geometria": _poligonal(geometria), "area_ha": float(mascara.sum()) * area_celda / 10000.0,
+            "fecha": datetime.datetime.fromtimestamp(os.path.getmtime(ruta)), "ruta": ruta}
+
+
+def _ruta_bound(carpeta_salidas):
+    for nombre in ("BOUND.ASC", "bound.asc", "Bound.asc"):
+        ruta = os.path.join(carpeta_salidas or "", nombre)
+        if os.path.isfile(ruta):
+            return ruta
+    return None
+
+
+_CACHE_FIRMA = {}
+
+
+def firma_cuenca(carpeta_salidas):
+    """Huella (md5) de BOUND.ASC de Preprocessing_outputs, o None si no hay cuenca. TopAGNPS reescribe el fichero en
+    cada ejecución, así que la fecha no sirve: con los mismos parámetros el contenido (y la huella) es el mismo.
+    Se guarda por (ruta, fecha, tamaño): las tarjetas de Processing la piden a menudo"""
+    import hashlib
+    ruta = _ruta_bound(carpeta_salidas)
+    if ruta is None:
+        return None
+    try:
+        estado = os.stat(ruta)
+    except OSError:
+        return None
+    clave = (os.path.normcase(os.path.abspath(ruta)), estado.st_mtime_ns, estado.st_size)
+    if clave not in _CACHE_FIRMA:
+        md5 = hashlib.md5()
+        try:
+            with open(ruta, "rb") as f:
+                for trozo in iter(lambda: f.read(1 << 20), b""):
+                    md5.update(trozo)
+        except OSError:
+            return None
+        if len(_CACHE_FIRMA) > 8:
+            _CACHE_FIRMA.clear()
+        _CACHE_FIRMA[clave] = md5.hexdigest()
+    return _CACHE_FIRMA[clave]
+
+
+def _ruta_marca(ruta_manfield):
+    return os.path.splitext(ruta_manfield)[0] + "_watershed.json"
+
+
+def guardar_marca(ruta_manfield, informe, carpeta_salidas):
+    """Junto al manfield creado desde la PAC, para qué cuenca se hizo (huella de BOUND.ASC) o si es de toda el área
+    del DEM. La tarjeta Land management de Processing avisa si la cuenca ha cambiado desde entonces"""
+    import json
+    marca = {"watershed": bool(informe.get("cuenca")),
+             "bound_md5": firma_cuenca(carpeta_salidas) if informe.get("cuenca") else None,
+             "parcels": informe.get("parcelas"), "parcels_dem": informe.get("en_area_dem"),
+             "created": datetime.datetime.now().isoformat(timespec="seconds")}
+    try:
+        with open(_ruta_marca(ruta_manfield), "w", encoding="utf-8") as f:
+            json.dump(marca, f, indent=1)
+    except OSError:
+        pass
+
+
+def leer_marca(ruta_manfield):
+    """La marca de guardar_marca, o None si el manfield no la tiene (no viene de la PAC, o es anterior)"""
+    import json
+    ruta = _ruta_marca(ruta_manfield)
+    if not os.path.isfile(ruta):
+        return None
+    try:
+        with open(ruta, encoding="utf-8") as f:
+            marca = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return marca if isinstance(marca, dict) else None
+
+
+def limites_zona(zona, limites_dem, margen=0.0):
+    """Rectángulo (xmin, ymin, xmax, ymax) de la zona (con margen) dentro del del DEM, o None si no se solapan"""
+    xmin, xmax, ymin, ymax = zona.GetEnvelope()
+    salida = (max(limites_dem[0], xmin - margen), max(limites_dem[1], ymin - margen),
+              min(limites_dem[2], xmax + margen), min(limites_dem[3], ymax + margen))
+    return salida if salida[0] < salida[2] and salida[1] < salida[3] else None
 
 
 #CALENDARIO DE LA ROTACIÓN
@@ -312,9 +547,11 @@ def eventos_rotacion(secuencia, biblioteca=None):
 #CONSTRUCCIÓN DEL MAPA DE MANEJO
 
 def construir(anios, referencia, traduccion, limites, wkt, destino, relleno=None, clase_relleno="PAC_Other",
-              por_parcela=False, solape_minimo=0.5, progreso=None, cancelado=None):
+              por_parcela=False, solape_minimo=0.5, progreso=None, cancelado=None, zona=None):
     """anios: {año: [(geometría OGR en el SRC del DEM, valor de cultivo, referencia de la parcela)]}. referencia: año
     cuyas parcelas son los polígonos. traduccion: {str(valor): tipo}. limites: (xmin, ymin, xmax, ymax) de la zona.
+    zona: polígono OGR (p. ej. la cuenca de TopAGNPS, cuenca_topagnps) o None: solo se usan las parcelas que tienen
+    superficie dentro, y el relleno solo donde la toca (limites debería ser su rectángulo, limites_zona).
     relleno: [(geometría, Mgmt_ID, código WorldCover o None)] para lo que no son parcelas, o None para una sola clase
     (clase_relleno). por_parcela: un Management schedule para cada parcela (si no, las parcelas con la misma rotación
     comparten el suyo; cada parcela tiene su Field_ID igualmente). Escribe el GeoPackage destino y devuelve un
@@ -329,6 +566,11 @@ def construir(anios, referencia, traduccion, limites, wkt, destino, relleno=None
         raise ErrorPAC("The reference year has no parcels.")
     lista_anios = list(range(min(anios), max(anios) + 1))
     rect = _rectangulo(limites)
+    zona_preparada = _Preparada(zona) if zona is not None else None
+    #Relleno (lo que no son parcelas): con cuenca, solo en su rectángulo (con 100 m de margen), no en todo el DEM
+    limites_relleno = (limites_zona(zona, limites, 100.0) or limites) if zona is not None else limites
+    rect_relleno = _rectangulo(limites_relleno)
+    en_area_dem = 0
     #Geometrías de cada año: válidas, recortadas a la zona y con su tipo
     por_anio = {}
     for anio, elementos in anios.items():
@@ -339,15 +581,43 @@ def construir(anios, referencia, traduccion, limites, wkt, destino, relleno=None
             if tipo == IGNORAR:
                 continue
             g = _valida(g)
-            if g is None or not g.Intersects(rect):
+            if g is None:
                 continue
-            g = _poligonal(g.Intersection(rect))
+            #Solo se recortan las del borde de la zona (antes, todas: decenas de miles de intersecciones inútiles)
+            exmin, exmax, eymin, eymax = g.GetEnvelope()
+            if exmax < limites[0] or exmin > limites[2] or eymax < limites[1] or eymin > limites[3]:
+                continue
+            if exmin >= limites[0] and exmax <= limites[2] and eymin >= limites[1] and eymax <= limites[3]:
+                g = _poligonal(g)
+            elif g.Intersects(rect):
+                g = _poligonal(g.Intersection(rect))
+            else:
+                continue
             if g is None or g.GetArea() < 1:
                 continue
             lista.append((g, (tipo, ref)))
+        if zona_preparada is not None:
+            #Solo las parcelas que tocan la cuenca (con superficie en ella, no solo el borde)
+            en_zona = []
+            for k, (g, datos) in enumerate(lista):
+                if k % 500 == 0:
+                    comprobar()
+                    progreso(0.05 * k / max(1, len(lista)), f"Keeping the parcels of {anio} inside the watershed...")
+                q = _a_qgis(g) if _QgsGeometry is not None else None
+                if zona_preparada.dentro_con_superficie(g, q):
+                    en_zona.append((g, datos))
+            if anio == referencia:
+                en_area_dem = len(lista)
+            lista = en_zona
+        elif anio == referencia:
+            en_area_dem = len(lista)
         por_anio[anio] = lista
     parcelas = por_anio[referencia]
     if not parcelas:
+        if zona is not None:
+            raise ErrorPAC("No parcels of the reference year are inside the watershed delineated by TopAGNPS (or all "
+                           "their crops are set to \"Not a parcel\"). Check that the parcel layers cover the "
+                           "watershed, or untick \"Only the parcels inside the watershed\" to use the whole DEM.")
         raise ErrorPAC("No parcels of the reference year are inside the area of the DEM (or all their crops are "
                        "set to \"Not a parcel\"). Check that the layers cover the DEM.")
     tam = max(50.0, math.sqrt(sum(g.GetArea() for g, _ in parcelas) / len(parcelas)) * 2)
@@ -361,6 +631,7 @@ def construir(anios, referencia, traduccion, limites, wkt, destino, relleno=None
             progreso(0.05 + 0.5 * i / len(parcelas), "Reading the crop of each parcel every year...")
         area = g.GetArea()
         seq = []
+        preparada = None
         for anio in lista_anios:
             if anio == referencia:
                 seq.append(tipo_ref)
@@ -368,12 +639,38 @@ def construir(anios, referencia, traduccion, limites, wkt, destino, relleno=None
             if anio not in indices:
                 seq.append(None)
                 continue
+            #Atajo: el mismo recinto el otro año (geometría idéntica) con un solo cultivo cubre toda la parcela, así
+            #que es el suyo, sin calcular intersecciones con las vecinas (era lo más lento de este paso)
+            iguales = indices[anio].iguales(g)
+            tipos_iguales = {tipo for tipo, _ in iguales}
+            if len(tipos_iguales) == 1:
+                seq.append(tipos_iguales.pop())
+                continue
+            #Recinto declarado con varias líneas (mismo polígono, cultivos distintos, p. ej. AVENA y NOT DECLARED): todas
+            #cubren el 100 % y empatan. Gana el cultivo que la línea tiene el año de referencia si está entre ellas (las
+            #líneas cambian de número entre años: la _2 de un año es la _1 del otro); si no, la línea con la misma
+            #referencia. Antes decidía el redondeo de la intersección, que cambia con la versión de GEOS
+            if len(tipos_iguales) > 1:
+                if tipo_ref in tipos_iguales:
+                    seq.append(tipo_ref)
+                    continue
+                mismas = {tipo for tipo, otra_ref in iguales if otra_ref == ref} if ref not in (None, "") else set()
+                if len(mismas) == 1:
+                    seq.append(mismas.pop())
+                    continue
             areas = {}
-            for otra, (tipo, _) in indices[anio].candidatos(g):
-                if otra.Intersects(g):
-                    inter = _poligonal(otra.Intersection(g))   #si solo se tocan, una línea o un punto: nada
-                    if inter is not None:
-                        areas[tipo] = areas.get(tipo, 0) + inter.GetArea()
+            if preparada is None:
+                preparada = _Preparada(g)
+            for otra, (tipo, _), otra_q, area_otra in indices[anio].candidatos_q(g):
+                if not preparada.intersecta(otra, otra_q):
+                    continue
+                if preparada.contiene(otra, otra_q):
+                    #Dentro de la parcela (p. ej. el mismo recinto el otro año): su área, sin calcular la intersección
+                    areas[tipo] = areas.get(tipo, 0) + area_otra
+                    continue
+                inter = _poligonal(otra.Intersection(g))   #si solo se tocan, una línea o un punto: nada
+                if inter is not None:
+                    areas[tipo] = areas.get(tipo, 0) + inter.GetArea()
             mejor = max(areas.items(), key=lambda x: x[1]) if areas else (None, 0)
             seq.append(mejor[0] if mejor[1] >= solape_minimo * area else None)
         #Años sin dato: el cultivo del año con dato más cercano
@@ -459,7 +756,7 @@ def construir(anios, referencia, traduccion, limites, wkt, destino, relleno=None
         #Cada polígono de relleno se recorta solo con las parcelas que lo tocan (índice), no con la unión de todas:
         #con miles de parcelas y de polígonos de WorldCover, la unión entera hace cada resta lentísima
         indice_parcelas = _Indice(parcelas, tam)
-        xmin_r, ymin_r, xmax_r, ymax_r = limites
+        xmin_r, ymin_r, xmax_r, ymax_r = limites_relleno
         for k, (g, mgmt, codigo) in enumerate(relleno):
             if k % 100 == 0:
                 comprobar()
@@ -472,12 +769,22 @@ def construir(anios, referencia, traduccion, limites, wkt, destino, relleno=None
             if exmax < xmin_r or exmin > xmax_r or eymax < ymin_r or eymin > ymax_r:
                 continue
             if not (exmin >= xmin_r and exmax <= xmax_r and eymin >= ymin_r and eymax <= ymax_r):
-                g = _poligonal(g.Intersection(rect))
+                g = _poligonal(g.Intersection(rect_relleno))
                 if g is None:
                     continue
-            tocan = [p for p, _ in indice_parcelas.candidatos(g) if p.Intersects(g)]
+            #Con cuenca: solo el relleno que la toca
+            if zona_preparada is not None and not zona_preparada.intersecta(g, _a_qgis(g) if _QgsGeometry else None):
+                continue
+            candidatas = list(indice_parcelas.candidatos_q(g))
+            preparada = _Preparada(g) if len(candidatas) > 1 else None
+            #Sin quitar las que solo tocan el borde: touches contra un polígono grande de WorldCover no usa la
+            #preparación y era mucho más lento que unirlas
+            tocan = [(p, q) for p, _, q, _ in candidatas
+                     if (preparada.intersecta(p, q) if preparada is not None else p.Intersects(g))]
             if tocan:
-                g = _poligonal(g.Difference(unir(tocan)))
+                #Unión y resta con QGIS (GEOS moderno, sobre las geometrías ya convertidas); si no, con OGR
+                resto = preparada.menos([q for _, q in tocan]) if preparada is not None else None
+                g = _poligonal(resto if resto is not None else g.Difference(unir(p for p, _ in tocan)))
             if g is None or g.GetArea() < 1:
                 continue
             huecos.append((g, str(mgmt), codigo))
@@ -485,7 +792,7 @@ def construir(anios, referencia, traduccion, limites, wkt, destino, relleno=None
             if codigo is not None and codigo in descarga_usos.CLASE:
                 codigos_wc.add(codigo)
     else:
-        g = _poligonal(rect.Difference(unir(g for g, _ in parcelas)))
+        g = _poligonal(rect_relleno.Difference(unir(g for g, _ in parcelas)))
         if g is not None and g.GetArea() >= 1:
             huecos.append((g, clase_relleno, None))
             if clase_relleno not in no_cultivos_usados:
@@ -567,7 +874,8 @@ def construir(anios, referencia, traduccion, limites, wkt, destino, relleno=None
     return {"destino": destino, "parcelas": len(parcelas), "agricolas": agricolas, "anios": lista_anios,
             "referencia": referencia, "rotaciones": len(rotaciones) if not por_parcela else agricolas,
             "sin_dato": sin_dato, "huecos": len(huecos), "tipos_ref": tipos_ref, "filas": filas,
-            "ids_relleno_sin_filas": ids_sin_filas, "relleno_capa": bool(relleno), "clase_relleno": clase_relleno}
+            "ids_relleno_sin_filas": ids_sin_filas, "relleno_capa": bool(relleno), "clase_relleno": clase_relleno,
+            "cuenca": zona is not None, "en_area_dem": en_area_dem}
 
 
 _CLAVES = {"manfield": "Field_ID", "mansched": "Mgmt_Schd_ID", "non_crop": "Non-Crop_ID",
@@ -602,6 +910,11 @@ def texto_informe(informe):
              f"field each; {informe['agricolas']:,} with crops, with a rotation of {len(anios)} year"
              f"{'s' if len(anios) > 1 else ''} ({anios[0]}-{anios[-1]}) anchored to the real years "
              f"({informe['rotaciones']:,} different management schedule{'s' if informe['rotaciones'] != 1 else ''}).")
+    if informe.get("cuenca"):
+        texto += (f"\nOnly the parcels inside the watershed delineated by TopAGNPS: {informe['parcelas']:,} of the "
+                  f"{informe.get('en_area_dem', 0):,} in the area of the DEM.")
+    else:
+        texto += "\nAll the parcels in the area of the DEM (no watershed delineated by TopAGNPS was used)."
     if informe["sin_dato"]:
         texto += (f"\n{informe['sin_dato']:,} parcels lack the crop of some year (no polygon of that year covers half "
                   "of the parcel): they take the crop of the nearest year with data.")
@@ -670,12 +983,41 @@ def crear_ventana(padre, estilo, ruta_dem, nombre_dem, carpeta_destino, ficheros
                 xmin, ymin, xmax, ymax = self.malla["limites"]
                 m = self.malla["metros"]
                 etiqueta(f"Area: the DEM <b>{nombre_dem}</b> ({(xmax - xmin) * m / 1000:.1f} x "
-                         f"{(ymax - ymin) * m / 1000:.1f} km). Only the parcels in it are used.", "")
+                         f"{(ymax - ymin) * m / 1000:.1f} km).", "")
                 self.valido = True
             except descarga_usos.ErrorDescarga as e:
                 etiqueta(f"<span style='color:#a83232'>{e}</span>", "")
                 self.malla = None
                 self.valido = False
+            #Cuenca de la última ejecución de TopAGNPS: por defecto solo sus parcelas (el DEM suele ser mucho mayor, y
+            #con una cuenca más pequeña sobre el mismo DEM entraban todas las del DEM: miles de calendarios de más)
+            self.cuenca = None
+            if self.valido:
+                try:
+                    self.cuenca = cuenca_topagnps(os.path.join(os.path.dirname(os.path.normpath(carpeta_destino)),
+                                                               "Preprocessing_outputs"), self.malla["wkt"])
+                    if self.cuenca is not None and limites_zona(self.cuenca["geometria"], self.malla["limites"]) is None:
+                        self.cuenca = None
+                except Exception:
+                    self.cuenca = None
+            self.chk_cuenca = QtWidgets.QCheckBox()
+            if self.cuenca is not None:
+                area = self.cuenca["area_ha"]
+                texto_area = f"{area / 100:,.2f} km²" if area >= 100 else f"{area:,.1f} ha"
+                self.chk_cuenca.setText(f"Only the parcels inside the watershed delineated by TopAGNPS ({texto_area}, "
+                                        f"{self.cuenca['fecha']:%d/%m/%Y %H:%M})")
+                self.chk_cuenca.setChecked(True)
+                self.chk_cuenca.setToolTip("Uses the watershed of the last TopAGNPS run (BOUND.ASC in "
+                                           "Preprocessing_outputs): only the parcels with surface inside it get a "
+                                           "Management field and schedule, so the files are much smaller. Untick it "
+                                           "to use every parcel in the area of the DEM. If you change the outlet, run "
+                                           "TopAGNPS first and then create the management again.")
+                caja.addWidget(self.chk_cuenca)
+            else:
+                self.chk_cuenca.setChecked(False)
+                self.chk_cuenca.hide()
+                etiqueta("Every parcel in the area of the DEM is used. Run TopAGNPS first (Preprocessing) to use only "
+                         "the parcels inside the watershed: the management files are then much smaller.")
 
             titulo("1. CAP parcels")
             fila = QtWidgets.QHBoxLayout()
@@ -1216,7 +1558,9 @@ def crear_ventana(padre, estilo, ruta_dem, nombre_dem, carpeta_destino, ficheros
                     clase_relleno = datos[1]
                 informe = construir(anios, referencia, traduccion, self.malla["limites"], self.malla["wkt"], destino,
                                     relleno, clase_relleno, self.chk_por_parcela.isChecked(), progreso=self.progreso,
-                                    cancelado=lambda: self.cancelar)
+                                    cancelado=lambda: self.cancelar,
+                                    zona=self.cuenca["geometria"] if self.cuenca is not None and
+                                    self.chk_cuenca.isChecked() else None)
             except descarga_usos.Cancelado:
                 self.lbl_estado.setText("Cancelled.")
                 return

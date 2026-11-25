@@ -242,9 +242,39 @@ assert len(ENTRADAS) == 67 and sorted(ORDEN_MASTER) == sorted(ENTRADA_POR_SECCIO
 
 #LECTURA DE CSV (sin Qt)
 
+#Caché de lectura de CSV: {ruta: (firma, resultado)}. Las tarjetas de Processing leen el mismo fichero decenas de veces
+#cada vez que se actualizan (formato, IDs de cada columna...): con un fichero de manejo de decenas de miles de filas
+#(p. ej. un calendario por parcela de la PAC) eran varios segundos. La firma (fecha y tamaño) hace que un fichero
+#cambiado se lea otra vez
+_CACHE_CSV = {}
+_CACHE_IDS = {}
+_MAX_CACHE = 24
+
+
+def _firma(ruta):
+    try:
+        estado = os.stat(ruta)
+    except OSError:
+        return None
+    return estado.st_mtime_ns, estado.st_size
+
+
+def _guardar_cache(cache, clave, valor):
+    if len(cache) >= _MAX_CACHE:
+        cache.pop(next(iter(cache)))
+    cache[clave] = valor
+
+
 def leer_filas_csv(ruta):
     """Header and rows of a CSV as text, or None if it can't be read. Encoding: UTF-8 (with or without BOM) if
-    it is valid UTF-8, otherwise ISO-8859-1 (how the rest of the plugin reads the AnnAGNPS CSV files)."""
+    it is valid UTF-8, otherwise ISO-8859-1 (how the rest of the plugin reads the AnnAGNPS CSV files).
+    Cached while the file doesn't change; the caller gets its own copy of the rows (some callers change them)."""
+    clave = os.path.normcase(os.path.abspath(ruta))
+    firma = _firma(ruta)
+    guardado = _CACHE_CSV.get(clave)
+    if firma is not None and guardado is not None and guardado[0] == firma:
+        cabecera, filas = guardado[1]
+        return list(cabecera), [list(f) for f in filas]
     try:
         with open(ruta, "rb") as fichero:
             contenido = fichero.read()
@@ -255,9 +285,10 @@ def leer_filas_csv(ruta):
     except UnicodeDecodeError:
         texto = contenido.decode("ISO-8859-1")
     filas = [fila for fila in csv.reader(texto.splitlines()) if any(c.strip() for c in fila)]
-    if not filas:
-        return [], []
-    return [c.strip() for c in filas[0]], filas[1:]
+    resultado = ([c.strip() for c in filas[0]], filas[1:]) if filas else ([], [])
+    if firma is not None:
+        _guardar_cache(_CACHE_CSV, clave, (firma, resultado))
+    return list(resultado[0]), [list(f) for f in resultado[1]]
 
 
 def problema_formato_csv(ruta, columnas_esperadas=None):
@@ -308,7 +339,13 @@ def normalizar_id(valor):
 
 def ids_columnas(ruta, columnas):
     """Distinct, non-empty IDs of the given columns of a CSV (normalized with normalizar_id). None if the file
-    can't be read; columns that don't exist are ignored (the column names are compared ignoring case)."""
+    can't be read; columns that don't exist are ignored (the column names are compared ignoring case).
+    Cached while the file doesn't change."""
+    clave = (os.path.normcase(os.path.abspath(ruta)), tuple(c.lower() for c in columnas))
+    firma = _firma(ruta)
+    guardado = _CACHE_IDS.get(clave)
+    if firma is not None and guardado is not None and guardado[0] == firma:
+        return set(guardado[1])
     leido = leer_filas_csv(ruta)
     if leido is None:
         return None
@@ -316,12 +353,19 @@ def ids_columnas(ruta, columnas):
     cabecera = [c.lower() for c in cabecera]
     indices = [cabecera.index(c.lower()) for c in columnas if c.lower() in cabecera]
     ids = set()
+    #normalizar_id una sola vez por valor distinto: en un calendario por parcela se repiten mucho
+    vistos = {}
     for fila in filas:
         for i in indices:
             if i < len(fila):
-                valor = normalizar_id(fila[i])
+                texto = fila[i]
+                valor = vistos.get(texto)
+                if valor is None:
+                    valor = vistos[texto] = normalizar_id(texto)
                 if valor:
                     ids.add(valor)
+    if firma is not None:
+        _guardar_cache(_CACHE_IDS, clave, (firma, frozenset(ids)))
     return ids
 
 

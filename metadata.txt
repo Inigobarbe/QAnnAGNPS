@@ -6,12 +6,24 @@
 name=QAnnAGNPS
 qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
-description=This plugin integrates the AnnAGNPS model into QGIS
-version=1.0
+description=AnnAGNPS in QGIS: build, run, calibrate and compare watershed models of runoff, soil erosion and diffuse pollution (sediment, nutrients, pesticides)
+version=2.0.0
 author=Iñigo Barberena Ruiz
 email=inigo.barberena@unavarra.es
 
-about=This plugin facilitates the use of AnnAGNPS in the execution and in the visualization of the results.
+about=QAnnAGNPS brings the USDA AnnAGNPS model (Annualized Agricultural Non-Point Source pollution model) and its terrain processor TopAGNPS into QGIS, so the whole workflow of a watershed study can be done from one place, without editing the model input files by hand.
+  AnnAGNPS is a continuous, daily simulation model that estimates how much runoff, sediment, nitrogen, phosphorus, organic carbon and pesticides leave agricultural watersheds, where they come from and how they respond to management.
+  Main features:
+  - Preprocessing: watershed delineation, drainage network and cells with TopAGNPS from a DEM, and the soil and management maps of each cell.
+  - Automatic data download (no registration): DEM (IGN for Spain, USGS 3DEP for the USA, Copernicus GLO-30 worldwide), daily climate (NASA POWER, Open-Meteo), land cover (ESA WorldCover), soils (ISRIC SoilGrids) and, in Spain, the crops declared to the CAP (FEGA SIGPAC) to build crop rotations field by field.
+  - Processing: guided input editor for the AnnAGNPS data sections, with sensible defaults and checks before running the model.
+  - Results: maps and graphs of runoff, erosion and nutrient losses by cell and over time, and ephemeral gully erosion.
+  - Sensitivity and uncertainty analysis (Sobol and Morris methods) run in parallel on all CPU cores.
+  - Automatic calibration against observed data (Bayesian optimisation; NSE, KGE, RMSE or PBIAS).
+  - Scenario analysis: compare management practices, crops or climate against a baseline, with annual averages, percentage changes, seasonality, exceedance curves and a summary of every pollutant.
+  - Guided tours and contextual help in the main windows.
+  The AnnAGNPS and TopAGNPS executables (Windows) are included. Works with QGIS 3.28 or later and QGIS 4 (Qt6).
+  Developed at the Public University of Navarre (UPNA), Spain.
 
 tracker=https://github.com/Inigobarbe/QGIS-AnnAGNPS/issues
 repository=https://github.com/Inigobarbe/QGIS-AnnAGNPS
@@ -20,11 +32,18 @@ repository=https://github.com/Inigobarbe/QGIS-AnnAGNPS
 # Recommended items:
 
 hasProcessingProvider=no
-# Uncomment the following line and add your changelog:
-# changelog=
+# Changelog:
+changelog=2.0.0
+  - Automatic download of DEM, climate, land cover, soils and CAP declared crops (Spain).
+  - Management map and rotations from CAP parcels, with a rotation editor.
+  - Shaded relief for downloaded DEMs.
+  - New scenario analysis dashboard (baseline, percentage change, per-hectare values, eight views, CSV export).
+  - Redesigned Preprocessing and Processing windows, guided tours and QGIS 4 (Qt6) support.
+  1.0
+  - First version.
 
 # Tags are comma separated with spaces allowed
-tags=python, AnnAGNPS, modelation, soil erosion
+tags=AnnAGNPS, TopAGNPS, hydrology, watershed, soil erosion, sediment, nutrients, nitrogen, phosphorus, diffuse pollution, non-point source pollution, agriculture, runoff, calibration, sensitivity analysis, scenarios
 
 homepage=https://github.com/Inigobarbe/QGIS-AnnAGNPS
 category=Modulation

@@ -18,6 +18,9 @@ tiempo siguen existiendo (ocultos): calibration_selected_output y scenario_analy
 mantienen sincronizados con el desplegable y los botones segmentados.
 """
 
+import csv
+import filecmp
+import json
 import os
 import re
 
@@ -100,7 +103,60 @@ QPushButton[segPos="first"] { border-top-left-radius: 6px; border-bottom-left-ra
 QPushButton[segPos="last"] { border-top-right-radius: 6px; border-bottom-right-radius: 6px; }
 QFrame#fila_escenario { border-radius: 6px; }
 QFrame#fila_escenario:hover { background-color: #f2f6fa; }
+QLabel#rama_escenario { color: #9aa5b1; }
+QLabel#detalle_escenario { color: #6b7785; font-size: 8.5pt; }
 """
+
+#Escenario creado con "New scenario from this project…" (qannagnps.nuevo_escenario): de qué proyecto sale y qué cambia
+FICHERO_ESCENARIO = "qannagnps_scenario.json"
+
+
+def leer_info_escenario(carpeta):
+    """{"base_project", "description"} del escenario guardado en carpeta; {} si no es un escenario"""
+    try:
+        with open(os.path.join(carpeta, "Processing_inputs", FICHERO_ESCENARIO), encoding="utf-8") as f:
+            datos = json.load(f)
+        return datos if isinstance(datos, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def ficheros_master(carpeta):
+    """{sección: ruta} de los ficheros de annagnps_master.csv del proyecto guardado en carpeta ({} si no lo tiene)"""
+    entradas = os.path.join(carpeta, "Processing_inputs")
+    try:
+        with open(os.path.join(entradas, "annagnps_master.csv"), encoding="utf-8-sig", errors="replace") as f:
+            filas = list(csv.reader(f))
+    except OSError:
+        return {}
+    ficheros = {}
+    for fila in filas[1:]:
+        if len(fila) > 1 and fila[0].strip() and fila[1].strip():
+            relativa = fila[1].strip().replace("/", "\\").lstrip(".").lstrip("\\")
+            ficheros[fila[0].strip()] = os.path.join(entradas, relativa)
+    return ficheros
+
+
+def entradas_cambiadas(carpeta, carpeta_base):
+    """Secciones de AnnAGNPS cuyos ficheros difieren entre el escenario y su proyecto base (None si no se puede
+    saber). Las Output Options no cuentan: solo dicen qué resultados se escriben (y Scenario analysis las cambia)"""
+    actual, base = ficheros_master(carpeta), ficheros_master(carpeta_base)
+    if not actual or not base:
+        return None
+    cambios = []
+    for seccion in list(actual) + [s for s in base if s not in actual]:
+        if seccion.lower().startswith("output options"):
+            continue
+        ruta, ruta_base = actual.get(seccion), base.get(seccion)
+        if ruta is None:
+            cambios.append(seccion + " (removed)")
+        elif ruta_base is None:
+            cambios.append(seccion + " (added)")
+        else:
+            existe, existe_base = os.path.isfile(ruta), os.path.isfile(ruta_base)
+            if existe != existe_base or (existe and not filecmp.cmp(ruta, ruta_base, shallow=False)):
+                cambios.append(seccion)
+    return cambios
 
 
 def num(valor):
@@ -187,6 +243,8 @@ class PanelEscenarios:
         self.pendiente = False
         self.marcados = None
         self.filas = {}
+        self.base_de = {}
+        self.info_escenarios = {}
         self.datos_export = None
         self.construir()
 
@@ -301,7 +359,8 @@ class PanelEscenarios:
 
         #Escenarios
         marco, capa = self.tarjeta("tarjeta_esc_escenarios", "Scenarios", "analysis_scenario.svg")
-        capa.addWidget(self.ayuda("Each saved project is a scenario. Tick the ones to compare; each keeps its color."))
+        capa.addWidget(self.ayuda("Each saved project is a scenario. Tick the ones to compare; each keeps its color. "
+                                  "Those made with 'New scenario from this project…' appear under their base project."))
         self.lista = QtWidgets.QVBoxLayout()
         self.lista.setSpacing(1)
         capa.addLayout(self.lista)
@@ -562,25 +621,45 @@ class PanelEscenarios:
                 elemento.widget().blockSignals(True)
                 elemento.widget().deleteLater()
         nombres = self.p.proyectos_guardados()
+        self.leer_escenarios(nombres)
         if self.marcados is None:
+            #El proyecto abierto y, si es un escenario, su proyecto base
             abierto = self.p.dlg.name_of_project.text().strip().lower()
             self.marcados = {n for n in nombres if n.lower() == abierto and self.tiene_resultados(n)}
+            for n in list(self.marcados):
+                base = self.base_de.get(n)
+                if base and self.tiene_resultados(base):
+                    self.marcados.add(base)
         self.p.checkboxes_project_scenario = {}
         self.filas = {}
-        for nombre in nombres:
+        for nombre, nivel in self.orden_arbol(nombres):
             fila = QtWidgets.QFrame()
             fila.setObjectName("fila_escenario")
-            capa = QtWidgets.QHBoxLayout(fila)
-            capa.setContentsMargins(4, 2, 4, 2)
+            vertical = QtWidgets.QVBoxLayout(fila)
+            vertical.setContentsMargins(4 + 16 * max(nivel - 1, 0), 2, 4, 2)
+            vertical.setSpacing(0)
+            capa = QtWidgets.QHBoxLayout()
             capa.setSpacing(6)
+            if nivel:
+                rama = QtWidgets.QLabel("└")
+                rama.setObjectName("rama_escenario")
+                capa.addWidget(rama)
             casilla = QtWidgets.QCheckBox(nombre)
             casilla.setIcon(icono_color(self.p.scenario_project_color(nombre)))
             casilla.setChecked(nombre in self.marcados)
-            casilla.toggled.connect(lambda _: self.actualizar())
+            casilla.toggled.connect(lambda marcado, n=nombre: self.al_marcar(n, marcado))
             estado = QtWidgets.QLabel("no results")
             estado.setProperty("badge", "falta")
             capa.addWidget(casilla, 1)
             capa.addWidget(estado)
+            vertical.addLayout(capa)
+            detalle = self.detalle_escenario(nombre)
+            if detalle:
+                etiqueta = QtWidgets.QLabel(detalle)
+                etiqueta.setObjectName("detalle_escenario")
+                etiqueta.setWordWrap(True)
+                etiqueta.setContentsMargins(22 + (14 if nivel else 0), 0, 0, 2)
+                vertical.addWidget(etiqueta)
             self.lista.addWidget(fila)
             self.p.checkboxes_project_scenario[nombre] = casilla
             self.filas[nombre] = (casilla, estado)
@@ -588,6 +667,84 @@ class PanelEscenarios:
             self.lista.addWidget(self.ayuda("There are no saved projects yet. Run AnnAGNPS in a project and save it: "
                                             "each saved project is a scenario."))
         self.actualizar_estado_proyectos()
+
+    def leer_escenarios(self, nombres):
+        """De cada proyecto guardado: su proyecto base si es un escenario (self.base_de, solo si el base también está
+        guardado), su descripción y las entradas que cambian respecto al base (self.info_escenarios)"""
+        por_minusculas = {n.lower(): n for n in nombres}
+        self.base_de, self.info_escenarios = {}, {}
+        for nombre in nombres:
+            info = leer_info_escenario(self.carpeta(nombre))
+            base_escrito = str(info.get("base_project") or "").strip()
+            base = por_minusculas.get(base_escrito.lower())
+            cambios = None
+            if base and base != nombre:
+                self.base_de[nombre] = base
+                cambios = entradas_cambiadas(self.carpeta(nombre), self.carpeta(base))
+            self.info_escenarios[nombre] = {"base": base_escrito, "base_guardado": bool(base) and base != nombre,
+                                            "descripcion": str(info.get("description") or "").strip(),
+                                            "cambios": cambios}
+        #Un ciclo (p. ej. carpetas copiadas a mano) dejaría proyectos sin raíz: se corta
+        for nombre in list(self.base_de):
+            visto, actual = {nombre}, self.base_de.get(nombre)
+            while actual is not None:
+                if actual in visto:
+                    self.base_de.pop(nombre, None)
+                    break
+                visto.add(actual)
+                actual = self.base_de.get(actual)
+
+    def orden_arbol(self, nombres):
+        """[(nombre, nivel)]: cada proyecto seguido de sus escenarios (nivel 1, 2... si son escenarios de escenarios)"""
+        hijos = {}
+        for nombre in nombres:
+            hijos.setdefault(self.base_de.get(nombre), []).append(nombre)
+        orden = []
+        def anadir(nombre, nivel):
+            orden.append((nombre, nivel))
+            for hijo in sorted(hijos.get(nombre, []), key=str.lower):
+                anadir(hijo, nivel + 1)
+        for raiz in hijos.get(None, []):
+            anadir(raiz, 0)
+        return orden
+
+    def detalle_escenario(self, nombre):
+        """Línea bajo el nombre de un escenario: su descripción y las entradas que cambian respecto a su base"""
+        info = self.info_escenarios.get(nombre) or {}
+        if not info.get("base"):
+            return ""
+        partes = []
+        if info["descripcion"]:
+            partes.append(info["descripcion"])
+        if not info["base_guardado"]:
+            partes.append(f"from {info['base']} (not saved)")
+        elif info["cambios"] == []:
+            partes.append("same inputs as " + info["base"])
+        elif info["cambios"]:
+            partes.append("changes: " + ", ".join(c.replace(" Data", "") for c in info["cambios"]))
+        return " · ".join(partes)
+
+    def al_marcar(self, nombre, marcado):
+        """Al marcar un escenario se marca también su proyecto base (si tiene resultados), que es con el que se suele
+        comparar; se puede desmarcar después"""
+        base = self.base_de.get(nombre)
+        if marcado and base in self.filas and self.tiene_resultados(base):
+            casilla_base = self.filas[base][0]
+            if not casilla_base.isChecked():
+                casilla_base.blockSignals(True)
+                casilla_base.setChecked(True)
+                casilla_base.blockSignals(False)
+        self.actualizar()
+
+    def base_por_defecto(self, con_resultados):
+        """Referencia si el usuario no ha elegido otra: el proyecto marcado del que salen otros escenarios marcados
+        (el más alto del árbol); si no hay ninguno, el primero"""
+        marcados = set(con_resultados)
+        candidatos = [n for n in con_resultados if any(self.base_de.get(m) == n for m in marcados)]
+        for candidato in candidatos:
+            if self.base_de.get(candidato) not in marcados:
+                return candidato
+        return candidatos[0] if candidatos else (con_resultados[0] if con_resultados else None)
 
     def actualizar_estado_proyectos(self):
         """Marca de los escenarios sin los resultados de la variable elegida, botón de ejecutar y referencia"""
@@ -598,8 +755,14 @@ class PanelEscenarios:
             estado.setVisible(not tiene)
             estado.setToolTip("" if tiene else f"{fichero} is missing: tick it and press the Run button below to run "
                                                "AnnAGNPS with this output")
-            casilla.setToolTip(self.carpeta(nombre) + (f"\nResults of {pd.Timestamp(os.path.getmtime(ruta), unit='s'):%d/%m/%Y %H:%M}"
-                                                       if tiene else "\nWithout the results of this variable"))
+            info = getattr(self, "info_escenarios", {}).get(nombre) or {}
+            origen = ""
+            if info.get("base"):
+                origen = f"\nScenario of {info['base']}" + (f": {info['descripcion']}" if info["descripcion"] else "")
+                if info.get("cambios"):
+                    origen += "\nInputs that differ from it: " + ", ".join(info["cambios"])
+            casilla.setToolTip(self.carpeta(nombre) + origen + (f"\nResults of {pd.Timestamp(os.path.getmtime(ruta), unit='s'):%d/%m/%Y %H:%M}"
+                                                                if tiene else "\nWithout the results of this variable"))
         faltan = [n for n in self.marcados_actuales() if not self.tiene_resultados(n)]
         boton = self.d.execute_scenario
         if faltan:
@@ -621,7 +784,7 @@ class PanelEscenarios:
             self.combo_base.addItem(icono_color(self.p.scenario_project_color(nombre)), nombre, nombre)
         indice = self.combo_base.findData(actual) if actual else -1
         if indice < 0 and con_resultados:
-            indice = 1
+            indice = self.combo_base.findData(self.base_por_defecto(con_resultados))
         self.combo_base.setCurrentIndex(max(indice, 0))
         self.combo_base.blockSignals(False)
 

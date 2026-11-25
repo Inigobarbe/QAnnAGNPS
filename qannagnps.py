@@ -46,6 +46,7 @@ from pathlib import Path
 import subprocess
 import os
 import zlib
+import hashlib
 import numpy as np
 import pandas as pd
 import math
@@ -1285,7 +1286,7 @@ def centroide_celdas(ruta):
         return None
     return x0 + (columnas.mean() + 0.5) * dx, y0 + (filas.mean() + 0.5) * dy
 
-def vectorizar_raster(entrada, salida=None, lineas=False):
+def vectorizar_raster(entrada, salida=None, lineas=False, feedback=None):
     """Turns a raster of IDs into a vector layer with its value in the field "value": polygons (cells,
     watershed) or, with lineas=True, lines (reaches, longest flow path). Writes it to salida (temporary
     output if None) and returns the output. Uses GRASS r.to.vect (as before), but if GRASS isn't available
@@ -1304,7 +1305,7 @@ def vectorizar_raster(entrada, salida=None, lineas=False):
                 'output':salida,'GRASS_REGION_PARAMETER':None,
                 'GRASS_REGION_CELLSIZE_PARAMETER':0,'GRASS_OUTPUT_TYPE_PARAMETER':0,
                 'GRASS_VECTOR_DSCO':'','GRASS_VECTOR_LCO':'',
-                'GRASS_VECTOR_EXPORT_NOCAT':False})["output"]
+                'GRASS_VECTOR_EXPORT_NOCAT':False}, feedback=feedback)["output"]
             #Si GRASS no llega a ejecutarse (p. ej. mal instalado) a veces no da error pero no escribe nada
             if salida == QgsProcessing.TEMPORARY_OUTPUT or os.path.exists(salida):
                 return resultado
@@ -1320,7 +1321,7 @@ def vectorizar_raster(entrada, salida=None, lineas=False):
     if lineas:
         return lineas_desde_raster(entrada, salida)
     return processing.run("gdal:polygonize", {'INPUT':entrada,'BAND':1,'FIELD':'value',
-        'EIGHT_CONNECTEDNESS':False,'EXTRA':'','OUTPUT':salida})["OUTPUT"]
+        'EIGHT_CONNECTEDNESS':False,'EXTRA':'','OUTPUT':salida}, feedback=feedback)["OUTPUT"]
 
 def lineas_desde_raster(entrada, salida):
     """Alternative to GRASS r.to.vect type line: joins the centres of neighbouring cells with the same value
@@ -2104,7 +2105,9 @@ class qannagnps():
         #time it's ever referenced, so nothing has created it yet
         Path(self.carpeta_guardar_proyectos).mkdir(parents=True, exist_ok=True)
         self.dlg.pb_save.clicked.connect(lambda _,b=False: self.save_project(b))
-        
+        #Botón para crear un escenario: copia del proyecto actual con otro nombre (ver nuevo_escenario)
+        self.dlg.pb_new_scenario.clicked.connect(lambda _: self.nuevo_escenario())
+
         #Boton sobreescribir proyecto
         self.dlg_overwrite_project.yes.clicked.connect(lambda _,b=True: self.save_project(b))
         self.dlg_overwrite_project.yes.clicked.connect(self.dlg_overwrite_project.close)
@@ -2402,7 +2405,13 @@ class qannagnps():
         
         #Add project folder if text was changed
         self.dlg.project.textChanged.connect(self.add_project_folder_text_changed)
-        self.dlg.name_of_project.textChanged.connect(self.add_project_folder_text_changed)
+        #El nombre escrito a mano no cambia de proyecto con cada letra: se decide al terminar de escribirlo (Enter o al
+        #salir del campo), y si así se dejaría un proyecto con datos por una carpeta vacía se pregunta qué hacer
+        #(nombre_proyecto_escrito). Los cambios desde el código (cargar un proyecto, el autocompletado...) son inmediatos
+        self.nombre_escrito_pendiente = False
+        self.dlg.name_of_project.textEdited.connect(lambda _: setattr(self, "nombre_escrito_pendiente", True))
+        self.dlg.name_of_project.textChanged.connect(self.nombre_proyecto_cambiado)
+        self.dlg.name_of_project.editingFinished.connect(self.nombre_proyecto_escrito)
 
         #Autocompletar el nombre del proyecto con las carpetas que hay en el working directory
         self.completer_proyecto = QCompleter(self.dlg)
@@ -3740,20 +3749,57 @@ class qannagnps():
     def anadir_capas_principales_topagnps(self):
         """Outlet, reaches, boundary and cells in one group "TopAGNPS watershed", in that order (from top to bottom),
         styled to be read over a background map, and the map zoomed to the watershed. Pressing it again replaces the
-        group. Before, the three layers were added loose, with QGIS default random colours and without the outlet"""
+        group. Before, the three layers were added loose, with QGIS default random colours and without the outlet.
+        A progress window says which layer is being made (turning the rasters into polygons can take a while) and a
+        message says what was added when it ends"""
         carpeta = self.output.lineEdit_2.text()
         proyecto = QgsProject.instance()
         raiz = proyecto.layerTreeRoot()
+        #Pasos (tipo, texto, % al empezar, % al acabar): las celdas son las que más tardan
+        pasos = [("Boundary_vectorial", "Watershed boundary", "turning BOUND.ASC into a polygon", 0, 20),
+                 ("Cell_vectorial", "Cells", "turning AnnAGNPS_Cell_IDs.asc into polygons and colouring each cell", 20, 70),
+                 ("Reaches_vectorial", "Reaches", "turning AnnAGNPS_Reach_IDs.asc into lines and styling them by "
+                                                  "drainage area", 70, 90)]
+        ventana = QProgressDialog("", None, 0, 100, self.output)
+        ventana.setWindowTitle("Adding the main TopAGNPS layers")
+        ventana.setMinimumDuration(0)
+        ventana.setMinimumWidth(480)
+        ventana.setAutoClose(False)
+        ventana.setAutoReset(False)
+
+        def avance(valor, titulo=None, detalle=None):
+            if titulo is not None:
+                ventana.setLabelText(f"<p style='font-size:11pt'><b>{titulo}</b></p>"
+                                     f"<p style='color:#555'>{detalle or ''}</p>")
+            ventana.setValue(int(max(0, min(100, valor))))
+            QApplication.processEvents()
+
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        anadidas = []
         try:
+            avance(0, f"Step 1 of {len(pasos) + 1}: {pasos[0][1]}", pasos[0][2])
+            ventana.show()
+            QApplication.processEvents()
             capas = {}
-            for tipo in SALIDAS_TOPAGNPS_PRINCIPALES:
+            for numero, (tipo, nombre, detalle, inicio, fin) in enumerate(pasos, 1):
+                avance(inicio, f"Step {numero} of {len(pasos) + 1}: {nombre}", detalle + "...")
+                #La barra avanza dentro del paso mientras corre la vectorización (GRASS o GDAL)
+                feedback = QgsProcessingFeedback()
+                feedback.progressChanged.connect(lambda p, a=inicio, b=fin: avance(a + (b - a) * 0.8 * p / 100))
+                self.feedback_topagnps = feedback
                 self.ultima_capa_topagnps = None
-                self.output_topagnps(tipo)
+                try:
+                    self.output_topagnps(tipo)
+                finally:
+                    self.feedback_topagnps = None
                 if self.ultima_capa_topagnps is not None:
                     capas[tipo] = self.ultima_capa_topagnps
+                    anadidas.append(nombre.lower())
+                avance(fin)
             if not capas:
                 return
+            avance(90, f"Step {len(pasos) + 1} of {len(pasos) + 1}: Outlet, group and zoom",
+                   "Adding the outlet, grouping the layers and zooming the map to the watershed...")
             outlet = self.capa_outlet_topagnps(carpeta, self.crs_salidas_topagnps(carpeta))
             #Grupo anterior (otra pulsación): se quitan sus capas
             previo = raiz.findGroup(self.GRUPO_CAPAS_PRINCIPALES)
@@ -3767,6 +3813,7 @@ class qannagnps():
             if outlet is not None:
                 proyecto.addMapLayer(outlet, False)
                 grupo.addLayer(outlet)
+                anadidas.insert(0, "outlet")
             for tipo in ("Reaches_vectorial", "Boundary_vectorial", "Cell_vectorial"):
                 capa = capas.get(tipo)
                 if capa is None:
@@ -3786,8 +3833,21 @@ class qannagnps():
                 extension = lienzo.mapSettings().layerExtentToOutputExtent(referencia, referencia.extent())
                 lienzo.setExtent(extension.buffered(max(extension.width(), extension.height()) * 0.06))
                 lienzo.refresh()
+            avance(100)
         finally:
+            ventana.close()
+            ventana.deleteLater()
             QApplication.restoreOverrideCursor()
+        #Mensaje al terminar: en la ventana de salidas (que suele tapar el mapa) y en la barra de mensajes de QGIS
+        lista = ", ".join(anadidas[:-1]) + " and " + anadidas[-1] if len(anadidas) > 1 else anadidas[0]
+        faltan = [nombre.lower() for tipo, nombre, *_ in pasos if tipo not in capas]
+        texto = f"Main layers added to the map in the group \"{self.GRUPO_CAPAS_PRINCIPALES}\": {lista}."
+        if faltan:
+            texto += f" Not added: {', '.join(faltan)}."
+        self.estado_salidas_topagnps.setText(("✔ " if not faltan else "⚠ ") + texto)
+        self.estado_salidas_topagnps.setStyleSheet(f"color: {'#1e7d34' if not faltan else '#a86a00'}; font-weight: bold;")
+        self.iface.messageBar().pushMessage("QAnnAGNPS", texto, level=Qgis.MessageLevel.Success if not faltan
+                                            else Qgis.MessageLevel.Warning, duration=8)
 
     @staticmethod
     def _simbolo(clase, capas_simbolo):
@@ -4226,6 +4286,9 @@ class qannagnps():
                 self.warning_message(texto + f"\n\nThe management files could not be written in {carpeta}: {e}",
                                      tipo="error")
                 return
+            #Para qué cuenca se hizo: la tarjeta Land management avisa si TopAGNPS delimita después otra
+            if "manfield" in rutas:
+                manejo_pac.guardar_marca(rutas["manfield"], informe, os.path.join(self.direccion, "Preprocessing_outputs"))
             for clave, linea in lineas.items():
                 if clave in rutas:
                     self.poner_fichero_procesamiento(linea, rutas[clave])
@@ -7203,6 +7266,63 @@ class qannagnps():
                 self.epsg_manag = "No defined"
     
     
+    def nombre_proyecto_cambiado(self):
+        #Cambio del nombre del proyecto: desde el código se abre ya; escrito a mano, al terminar (nombre_proyecto_escrito)
+        if self.nombre_escrito_pendiente:
+            return
+        self.add_project_folder_text_changed()
+
+    def nombre_proyecto_escrito(self):
+        """When the user finishes typing the name of the project (Enter or leaving the field). Before, every letter
+        opened the folder <working directory>/<name>: writing another name to save the project with it opened an empty
+        project (the TopAGNPS files of 'Use the files created by TopAGNPS' were missing and saving took the results of
+        another folder). Now, if the project open has data and the new name has no folder with data, the user chooses:
+        a scenario (a copy of the project, nuevo_escenario), an empty project with that name, or keep the project"""
+        if not self.nombre_escrito_pendiente or getattr(self, "preguntando_nombre", False):
+            return
+        self.nombre_escrito_pendiente = False
+        nuevo = self.dlg.name_of_project.text().strip()
+        carpeta_trabajo = self.dlg.project.text().strip()
+        actual = getattr(self, "direccion", "")
+        nombre_actual = os.path.basename(os.path.normpath(actual)) if actual else ""
+        destino = os.path.join(carpeta_trabajo, nuevo) if carpeta_trabajo and nuevo else ""
+        mismo = actual and destino and os.path.normcase(os.path.normpath(actual)) == os.path.normcase(os.path.normpath(destino))
+        if mismo:
+            #Se ha vuelto a dejar el nombre del proyecto abierto (p. ej. un espacio de más): no se cambia nada
+            return
+        if not (nuevo and nombre_actual and self.information_in_folder(Path(actual))
+                and not self.information_in_folder(Path(destino))):
+            self.add_project_folder_text_changed()
+            return
+        caja = QMessageBox(self.dlg)
+        caja.setIcon(QMessageBox.Icon.Question)
+        caja.setWindowTitle("Name of the project")
+        caja.setText(f"There is no project '{nuevo}' in the working directory yet.")
+        caja.setInformativeText(
+            f"Do you want a scenario of '{nombre_actual}' (a copy of it, with its inputs and TopAGNPS results, in which to "
+            f"change some inputs and compare it in Scenario analysis), or a new empty project '{nuevo}'?\n\n"
+            f"The project '{nombre_actual}' is not changed in any case.")
+        b_escenario = caja.addButton(f"Scenario of {nombre_actual}", QMessageBox.ButtonRole.AcceptRole)
+        b_vacio = caja.addButton("New empty project", QMessageBox.ButtonRole.DestructiveRole)
+        b_cancelar = caja.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        caja.setDefaultButton(b_escenario)
+        caja.setEscapeButton(b_cancelar)
+        self.preguntando_nombre = True
+        try:
+            caja.exec()
+        finally:
+            self.preguntando_nombre = False
+        pulsado = caja.clickedButton()
+        if pulsado is b_vacio:
+            self.add_project_folder_text_changed()
+            return
+        #Escenario o cancelar: el nombre vuelve a ser el del proyecto abierto (que no se ha llegado a cambiar)
+        self.dlg.name_of_project.blockSignals(True)
+        self.dlg.name_of_project.setText(nombre_actual)
+        self.dlg.name_of_project.blockSignals(False)
+        if pulsado is b_escenario:
+            self.nuevo_escenario(nombre_propuesto=nuevo)
+
     def add_project_folder_text_changed(self):
         #Metod to add project folder if text was changed
         #Un cambio de Processing aún sin guardar es del proyecto anterior: se guarda en él antes de cambiar de carpeta
@@ -12492,6 +12612,10 @@ class qannagnps():
                 anotar("management","warning", f"{len(faltan)} of the {len(campos_usados)} management fields used by {quien_campos} are not in the management field file: {lista(faltan)}.")
             else:
                 anotar("management","ok", (f"The {len(campos_usados)} management fields used by {quien_campos} are in the management field file." if len(campos_usados) != 1 else f"The management field used by {quien_campos} is in the management field file."))
+        #Manejo hecho desde la PAC para otra cuenca: se compara la cuenca de TopAGNPS de ahora (BOUND.ASC) con la que se
+        #usó al crearlo (marca junto al manfield). No se recorta solo: cambiaría con cada delimitación y borraría cambios
+        if existe["Management Field Data"]:
+            self.aviso_manejo_otra_cuenca(rutas["Management Field Data"], campos, campos_usados, anotar)
         calendarios_usados = ids("Management Field Data",["Mgmt_Schd_ID"])
         calendarios = ids("Management Schedule Data",["Mgmt_Schd_ID"])
         if calendarios_usados is not None and calendarios is not None:
@@ -12595,6 +12719,35 @@ class qannagnps():
         for tarjeta in self.TARJETAS_PROCESAMIENTO:
             tarjetas[tarjeta] = (nivel_tarjeta[tarjeta], resumenes[tarjeta])
         return filas, tarjetas, problemas, rutas, existe
+
+    def aviso_manejo_otra_cuenca(self, ruta_manfield, campos, campos_usados, anotar):
+        """Land management card: warns when the management fields were made from the CAP parcels for another watershed
+        (TopAGNPS delineated a different one afterwards) or for the whole area of the DEM. The files are not pruned on
+        their own: they would have to change with every delineation, and the user's edits would be lost"""
+        if not hasattr(self, "direccion"):
+            return
+        firma = manejo_pac.firma_cuenca(os.path.join(self.direccion, "Preprocessing_outputs"))
+        marca = manejo_pac.leer_marca(ruta_manfield)
+        rehacer = "Create it again with \"Management from CAP parcels...\" (Preprocessing tab)"
+        usados = (f" ({len(campos_usados & campos):,} of its {len(campos):,} fields are used by the cells)"
+                  if campos is not None and campos_usados is not None else "")
+        if marca is not None:
+            if firma is None:
+                return
+            if marca.get("watershed") and marca.get("bound_md5") and marca["bound_md5"] != firma:
+                anotar("management", "warning", "The watershed delineated by TopAGNPS has changed since the management "
+                       f"was made from the CAP parcels ({str(marca.get('created', ''))[:10]}){usados}. {rehacer} so it "
+                       "has the parcels of the new watershed.")
+            elif not marca.get("watershed"):
+                anotar("management", "info", "The management was made from all the CAP parcels in the area of the DEM"
+                       f"{usados}, not only those of the watershed. {rehacer} to keep only the parcels of the "
+                       "watershed: the files are much smaller.")
+        elif campos is not None and campos_usados is not None and len(campos) >= 1000 \
+                and len(campos_usados & campos) < 0.05 * len(campos):
+            #Ficheros sin marca (otros, o de antes): solo si sobran muchísimos
+            anotar("management", "info", f"Only {len(campos_usados & campos):,} of the {len(campos):,} management "
+                   "fields are used by the cells: was the management made for a larger area? If it comes from the CAP "
+                   f"parcels, {rehacer[0].lower() + rehacer[1:]} to keep only the parcels of the watershed.")
 
     def icono_estado(self, etiqueta, nivel, ayuda=""):
         if nivel is None:
@@ -13312,6 +13465,9 @@ class qannagnps():
                 self.activar_salidas_visor(self.direccion+"\\Processing_inputs")
             except Exception as e:
                 QgsMessageLog.logMessage(f"The Output Options for the Outputs window could not be set: {e}", "QAnnAGNPS", Qgis.Warning)
+            #Huella de las entradas con las que se ejecuta: al guardar se compara con la de ese momento para avisar si los
+            #resultados ya no corresponden a las entradas (comprobar_resultados_antes_de_guardar)
+            huella_ejecucion = self.huella_entradas_procesamiento(self.direccion+"\\Processing_inputs")
 
             #Clear any leftover Processing_outputs from a previous execution first, so a file that
             #isn't regenerated this time doesn't keep looking like a valid, current result
@@ -13356,7 +13512,8 @@ class qannagnps():
 
             #Los outputs de AnnAGNPS se guardan en Processing_outputs
             self.save_files_processing_in_folder()
-            
+            self.escribir_huella_ejecucion(self.direccion+"\\Processing_outputs", huella_ejecucion)
+
             #Warning message
             self.warning_message("Processing executed successfully!\n\nThe maps and graphs of the results are in the Outputs "
                 "window (also the Outputs button of the QGIS toolbar). The files are in the Processing_outputs folder of the "
@@ -15988,7 +16145,7 @@ class qannagnps():
                 return
             direccion = save_vectorials("cell")
             change_coordinates("AnnAGNPS_Cell_IDs.asc","cell_1.asc")
-            vectorizar_raster(fichero("cell_1.asc"), direccion)
+            vectorizar_raster(fichero("cell_1.asc"), direccion, feedback=getattr(self, "feedback_topagnps", None))
             layer = QgsVectorLayer(direccion,"Cells_vec")
             #Borrar columnas que no son las que queremos
             columnas_borrar = [x.name() for x in layer.fields() if x.name()!="fid" and x.name()!="value" and x.name()!="Cell_ID"]
@@ -16025,7 +16182,7 @@ class qannagnps():
                 return
             direccion = save_vectorials("bound")
             change_coordinates("BOUND.ASC","BOUND_EPSG.ASC")
-            vectorizar_raster(fichero("BOUND_EPSG.ASC"), direccion)
+            vectorizar_raster(fichero("BOUND_EPSG.ASC"), direccion, feedback=getattr(self, "feedback_topagnps", None))
             layer = QgsVectorLayer(direccion,"Watershed_boundary_vec")
             self.estilo_limite_topagnps(layer)
             self.anadir_capa_ordenada(layer, "topagnps")
@@ -16047,7 +16204,8 @@ class qannagnps():
                 return
             change_coordinates("AnnAGNPS_Reach_IDs.asc","AnnAGNPS_Reach_IDs_EPSG.asc")
             direccion = save_vectorials("reaches")
-            vectorizar_raster(fichero("AnnAGNPS_Reach_IDs_EPSG.asc"), direccion, lineas=True)
+            vectorizar_raster(fichero("AnnAGNPS_Reach_IDs_EPSG.asc"), direccion, lineas=True,
+                              feedback=getattr(self, "feedback_topagnps", None))
             layer = QgsVectorLayer(direccion,"Reaches_vec")
             #Borrar columnas que no son las que queremos
             columnas_borrar = [x.name() for x in layer.fields() if x.name()!="fid" and x.name()!="value" and x.name()!="Reach_ID"]
@@ -16326,12 +16484,296 @@ class qannagnps():
             return actual
         return self.carpeta_inicio(f"Processing_inputs/{seccion}", "Processing_inputs")
 
+    #Huella de las entradas de la última ejecución de AnnAGNPS (en Processing_outputs) y datos de un escenario (en
+    #Processing_inputs, para que se guarden y se carguen con el proyecto)
+    FICHERO_HUELLA_EJECUCION = "qannagnps_run_inputs.json"
+    FICHERO_ESCENARIO = "qannagnps_scenario.json"
+    #Carpetas que no se copian a un escenario: son análisis del proyecto base, no del escenario (y ocupan mucho)
+    CARPETAS_NO_COPIAR_ESCENARIO = {"sensitivity_analysis", "calibration"}
+
+    def huella_entradas_procesamiento(self, carpeta_processing):
+        """Hash of what AnnAGNPS reads in carpeta_processing (Processing_inputs): annagnps_master.csv and the content of
+        every file it lists. None if there is no master file. The paths inside the project are relative, so a copy of
+        the project (a scenario) with the same inputs gives the same hash"""
+        maestro = os.path.join(carpeta_processing, "annagnps_master.csv")
+        if not os.path.isfile(maestro):
+            return None
+        huella = hashlib.sha1()
+        try:
+            with open(maestro, "rb") as f:
+                contenido = f.read()
+            huella.update(contenido)
+            filas = list(csv.reader(contenido.decode("utf-8-sig", errors="replace").splitlines()))
+            for fila in filas[1:]:
+                if len(fila) < 2 or not fila[1].strip():
+                    continue
+                relativa = fila[1].strip().replace("/", "\\").lstrip(".").lstrip("\\")
+                ruta = os.path.join(carpeta_processing, relativa)
+                huella.update(b"\0" + relativa.lower().encode("utf-8") + b"\0")
+                if not os.path.isfile(ruta):
+                    huella.update(b"<missing>")
+                    continue
+                with open(ruta, "rb") as f:
+                    for bloque in iter(lambda: f.read(1 << 20), b""):
+                        huella.update(bloque)
+        except OSError as e:
+            QgsMessageLog.logMessage(f"The inputs of {carpeta_processing} could not be read: {e}", "QAnnAGNPS", Qgis.Warning)
+            return None
+        return huella.hexdigest()
+
+    def escribir_huella_ejecucion(self, carpeta_outputs, huella):
+        #Tras una ejecución correcta de AnnAGNPS: con qué entradas se han obtenido los resultados de carpeta_outputs
+        if huella is None:
+            return
+        try:
+            with open(os.path.join(carpeta_outputs, self.FICHERO_HUELLA_EJECUCION), "w", encoding="utf-8") as f:
+                json.dump({"version": 1, "inputs": huella, "date": datetime.now().isoformat(timespec="seconds")}, f, indent=1)
+        except OSError as e:
+            QgsMessageLog.logMessage(f"The inputs of the execution could not be recorded: {e}", "QAnnAGNPS", Qgis.Warning)
+
+    def comprobar_resultados_antes_de_guardar(self, carpeta_proyecto):
+        """Before saving: if the AnnAGNPS results of the project don't correspond to its current inputs (changes not
+        executed yet, inputs changed after the execution, no results, last execution failed), asks whether to save
+        anyway. Returns True to go on saving. Saved projects are what Scenario analysis compares, so a project saved
+        with results of other inputs (or without results) gives a wrong comparison without any notice"""
+        motivos = []
+        if any(linea.isModified() for linea, *_ in self.campos_preprocesamiento()):
+            motivos.append("Some Preprocessing values have been changed and not executed yet.")
+        if getattr(self, "campos_proc_editados", None):
+            motivos.append("Some Simulation values of the Processing tab have been changed and not executed yet.")
+        carpeta_outputs = os.path.join(carpeta_proyecto, "Processing_outputs")
+        ficheros_outputs = [f for f in os.listdir(carpeta_outputs)] if os.path.isdir(carpeta_outputs) else []
+        ruta_error = os.path.join(carpeta_outputs, "AnnAGNPS_LOG_Error.csv")
+        if not ficheros_outputs:
+            motivos.append("The project has no AnnAGNPS results (its Processing_outputs folder is empty): Processing has not "
+                           "been executed for it.")
+        elif os.path.isfile(ruta_error) and os.path.getsize(ruta_error) > 0:
+            motivos.append("The last execution of AnnAGNPS ended with an error.")
+        else:
+            ruta_huella = os.path.join(carpeta_outputs, self.FICHERO_HUELLA_EJECUCION)
+            if os.path.isfile(ruta_huella):
+                try:
+                    with open(ruta_huella, encoding="utf-8") as f:
+                        huella_ejecucion = json.load(f).get("inputs")
+                except (OSError, ValueError, AttributeError):
+                    huella_ejecucion = None
+                huella_actual = self.huella_entradas_procesamiento(os.path.join(carpeta_proyecto, "Processing_inputs"))
+                if huella_ejecucion and huella_actual and huella_ejecucion != huella_actual:
+                    motivos.append("The Processing inputs have changed since the last execution of AnnAGNPS.")
+        if not motivos:
+            return True
+        respuesta = QMessageBox.question(self.dlg, "Save project",
+            "The results that would be saved don't correspond to the current inputs of the project:\n\n• "
+            + "\n• ".join(motivos) +
+            "\n\nScenario analysis compares the results of the saved projects. Run Processing first to save the results "
+            "of these inputs.\n\nSave the project anyway?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        return respuesta == QMessageBox.StandardButton.Yes
+
+    def pedir_datos_escenario(self, base, nombre_inicial=""):
+        """Small dialog for the name (nombre_inicial written already, e.g. the one typed in Name of the project) and
+        description of a new scenario of the project base. (name, description) or None"""
+        dialogo = QtWidgets.QDialog(self.dlg)
+        dialogo.setWindowTitle("New scenario")
+        dialogo.setMinimumWidth(460)
+        disposicion = QVBoxLayout(dialogo)
+        explicacion = QLabel(f"A copy of the project <b>{html.escape(base)}</b> (its inputs and the TopAGNPS results) is "
+                             "created with a new name and opened. Then change the inputs you want to compare (e.g. the "
+                             "fertilizer applied), run Processing and save it. In Scenario analysis it is compared with "
+                             f"<b>{html.escape(base)}</b>.", dialogo)
+        explicacion.setWordWrap(True)
+        disposicion.addWidget(explicacion)
+        formulario = QtWidgets.QFormLayout()
+        nombre = QLineEdit(dialogo)
+        nombre.setPlaceholderText("e.g. " + base + "_fertilizer_plus_20")
+        nombre.setText(nombre_inicial)
+        descripcion = QLineEdit(dialogo)
+        descripcion.setPlaceholderText("Optional, e.g. Fertilizer +20 %")
+        formulario.addRow("Name of the scenario", nombre)
+        formulario.addRow("What changes", descripcion)
+        disposicion.addLayout(formulario)
+        aviso = QLabel("", dialogo)
+        aviso.setStyleSheet("color: #c0392b;")
+        aviso.setWordWrap(True)
+        aviso.hide()
+        disposicion.addWidget(aviso)
+        botones = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Ok |
+                                             QtWidgets.QDialogButtonBox.StandardButton.Cancel, dialogo)
+        botones.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).setText("Create scenario")
+        disposicion.addWidget(botones)
+        carpeta_trabajo = self.dlg.project.text().strip()
+        guardados = {p.lower() for p in self.proyectos_guardados()}
+
+        def aceptar():
+            texto = nombre.text().strip()
+            problema = problema_nombre_carpeta(texto) if texto else "Write the name of the scenario"
+            if not problema and texto.lower() == base.lower():
+                problema = "The scenario needs a name different from the project it starts from"
+            elif not problema and os.path.exists(os.path.join(carpeta_trabajo, texto)):
+                problema = f"There is already a project folder '{texto}' in the working directory. Choose another name"
+            elif not problema and texto.lower() in guardados:
+                problema = f"There is already a saved project '{texto}'. Choose another name"
+            if problema:
+                aviso.setText(problema)
+                aviso.show()
+                return
+            dialogo.accept()
+        botones.accepted.connect(aceptar)
+        botones.rejected.connect(dialogo.reject)
+        nombre.setFocus()
+        if dialogo.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return None
+        return nombre.text().strip(), descripcion.text().strip()
+
+    def copiar_proyecto_escenario(self, origen, destino):
+        """Copies the project folder origen to destino for a scenario: everything except the analyses of the base
+        project (CARPETAS_NO_COPIAR_ESCENARIO) and its AnnAGNPS results (Processing_outputs is left empty, so that the
+        results of the base can't be saved as if they were the scenario's). With a progress window"""
+        def copiar(relativa):
+            partes = Path(relativa).parts
+            return not partes or partes[0].lower() not in self.CARPETAS_NO_COPIAR_ESCENARIO | {"processing_outputs"}
+        ficheros = []
+        for raiz, carpetas, nombres in os.walk(origen):
+            relativa = os.path.relpath(raiz, origen)
+            relativa = "" if relativa == "." else relativa
+            carpetas[:] = [c for c in carpetas if copiar(os.path.join(relativa, c))]
+            ficheros += [os.path.join(relativa, n) for n in nombres]
+        progreso = QProgressDialog("Copying the project...", None, 0, max(len(ficheros), 1), self.dlg)
+        progreso.setWindowModality(Qt.WindowModality.WindowModal)
+        progreso.setWindowTitle("New scenario")
+        progreso.setMinimumDuration(0)
+        progreso.show()
+        QCoreApplication.processEvents()
+        try:
+            for carpeta in ("Preprocessing_inputs", "Preprocessing_outputs", "Processing_inputs", "Processing_outputs"):
+                os.makedirs(os.path.join(destino, carpeta), exist_ok=True)
+            for indice, relativa in enumerate(ficheros):
+                if indice % 20 == 0:
+                    progreso.setValue(indice)
+                    progreso.setLabelText(f"Copying the project ({indice+1}/{len(ficheros)}):\n{relativa}")
+                    QCoreApplication.processEvents()
+                ruta_destino = os.path.join(destino, relativa)
+                os.makedirs(os.path.dirname(ruta_destino), exist_ok=True)
+                shutil.copy2(os.path.join(origen, relativa), ruta_destino)
+        except OSError as e:
+            progreso.close()
+            shutil.rmtree(destino, ignore_errors=True)
+            raise AvisoUsuario(f"The project could not be copied to {destino}:\n{e}\n\nCheck that there is enough free disk "
+                               "space and that no file of the project is open in another program (e.g. Excel).")
+        progreso.close()
+
+    def apuntar_ficheros_a_escenario(self, destino):
+        """In the opened scenario, the Processing files chosen outside the project (e.g. a fertilizer file in another
+        folder) are set to their copies in its Processing_inputs: otherwise editing them in the scenario would also
+        change the base project the next time it is executed"""
+        carpeta_inputs = os.path.join(destino, "Processing_inputs")
+        def absoluta(texto, carpeta):
+            return texto if os.path.isabs(texto) else os.path.join(carpeta, texto)
+        originales = []
+        for e in ENTRADAS_PROCESAMIENTO:
+            if e.topagnps and getattr(self.inputs, e.topagnps).isChecked():
+                continue
+            linea = getattr(self.inputs, e.linea)
+            texto = linea.text().strip()
+            if texto:
+                originales.append((e, linea, absoluta(texto, getattr(self.inputs, CARPETAS_SECCION[e.carpeta]).text().strip())))
+        for carpeta, nombre_objeto in CARPETAS_SECCION.items():
+            if os.path.isdir(os.path.join(carpeta_inputs, carpeta)):
+                getattr(self.inputs, nombre_objeto).setText(os.path.normpath(os.path.join(carpeta_inputs, carpeta)))
+        for e, linea, original in originales:
+            copia = os.path.join(carpeta_inputs, e.carpeta, os.path.basename(original))
+            self.poner_fichero_procesamiento(linea, copia if os.path.isfile(copia) else original)
+
+    def nuevo_escenario(self, nombre_propuesto=None):
+        """'New scenario from this project…': copies the opened project (working directory + name) to a new project of the
+        working directory and opens it, to change some inputs, run it and save it, and compare it with the base project
+        in Scenario analysis. Before, the way was to change the name of the project, but that opens an empty project
+        folder: the TopAGNPS files of 'Use the files created by TopAGNPS' were not found, and saving took the results
+        of whatever folder had been modified last"""
+        self.comprobar_ningun_analisis_en_marcha("creating a scenario")
+        base = self.dlg.name_of_project.text().strip()
+        carpeta_trabajo = self.dlg.project.text().strip()
+        if not base or not carpeta_trabajo:
+            raise AvisoUsuario("Select the working directory and the name of the project that the scenario starts from "
+                               "(Current Project, in this tab).")
+        origen = os.path.join(carpeta_trabajo, base)
+        if not self.information_in_folder(Path(origen)):
+            raise AvisoUsuario(f"The project '{base}' has no data yet in\n{origen}\n\nRun it (or load it) first: a scenario "
+                               "is a copy of it in which some inputs are changed.")
+        #Lo pendiente de guardar de Processing es del proyecto base
+        if self.temporizador_guardar_ficheros.isActive():
+            self.temporizador_guardar_ficheros.stop()
+            self.guardar_ficheros_procesamiento()
+        datos = self.pedir_datos_escenario(base, nombre_propuesto or "")
+        if datos is None:
+            return
+        nombre, descripcion = datos
+        destino = os.path.join(carpeta_trabajo, nombre)
+
+        #Scenario analysis compara proyectos guardados: si el base no lo está, se ofrece guardarlo ahora
+        if base.lower() not in {p.lower() for p in self.proyectos_guardados()}:
+            respuesta = QMessageBox.question(self.dlg, "New scenario",
+                f"The project '{base}' hasn't been saved yet. Scenario analysis compares saved projects, so it will be "
+                f"needed to compare it with the scenario.\n\nSave '{base}' now, before creating the scenario?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes)
+            if respuesta == QMessageBox.StandardButton.Yes:
+                self.save_project()
+                self.direccion = origen
+
+        #Los ficheros elegidos en Processing se copian a Processing_inputs del base (como al guardar), para que el
+        #escenario tenga su propia copia de todos
+        campos, _ = self.campos_ficheros_procesamiento()
+        if any(campo.text().strip() for campo in campos.values()):
+            self.end_execution = 0
+            self.direccion = origen
+            self.create_folder_processing_and_move_files()
+            if self.end_execution:
+                return
+
+        #Cambios escritos y aún no ejecutados: al abrir el escenario se leen sus control files, así que se vuelven a poner
+        pendientes_pre = {linea.objectName(): linea.text() for linea, *_ in self.campos_preprocesamiento() if linea.isModified()}
+        pendientes_proc = self.campos_procesamiento_para_guardar()
+
+        self.copiar_proyecto_escenario(origen, destino)
+        try:
+            with open(os.path.join(destino, "Processing_inputs", self.FICHERO_ESCENARIO), "w", encoding="utf-8") as f:
+                json.dump({"version": 1, "base_project": base, "description": descripcion,
+                           "created": datetime.now().isoformat(timespec="seconds")}, f, ensure_ascii=False, indent=1)
+        except OSError as e:
+            QgsMessageLog.logMessage(f"The scenario data could not be written: {e}", "QAnnAGNPS", Qgis.Warning)
+
+        #Se abre el escenario (add_project_folder_text_changed: carpeta, control files) y sus ficheros de Processing ya,
+        #sin esperar al temporizador, para poder cambiarlos a las copias del escenario
+        self.dlg.name_of_project.setText(nombre)
+        self.temporizador_restaurar_ficheros.stop()
+        self.restaurar_ficheros_procesamiento()
+        self.apuntar_ficheros_a_escenario(destino)
+        for nombre_objeto, texto in pendientes_pre.items():
+            linea = getattr(self.dlg, nombre_objeto)
+            linea.setText(texto)
+            linea.setModified(True)
+        self.restaurar_campos_procesamiento(pendientes_proc)
+        #La cuenca es la misma: solo hace falta ejecutar AnnAGNPS
+        self.dlg.cbTop.setChecked(False)
+        self.dlg.cbAnn.setChecked(True)
+        self.dlg.checkBox_2.setChecked(False)
+        self.temporizador_guardar_ficheros.stop()
+        self.guardar_ficheros_procesamiento()
+        self.programar_actualizacion_tarjetas()
+
+        nota_base = "" if base.lower() in {p.lower() for p in self.proyectos_guardados()} else (
+            f"\n\nThe project '{base}' hasn't been saved: to compare both in Scenario analysis, write '{base}' again in "
+            "Name of the project and save it too.")
+        self.warning_message(f"Scenario '{nombre}' created from '{base}' and opened.\n\nNow change the inputs you want to "
+                             "compare, run Processing (only AnnAGNPS is needed: the watershed is the same) and save the "
+                             f"project.{nota_base}", tipo="success")
+
     def information_in_folder(self,carpeta):
         """Method to check if a folder has information about a QAnnAGNPS project"""
         carpetas_control = {
-            "Preprocessing_inputs", 
-            "Preprocessing_output", 
-            "Processing_inputs", 
+            "Preprocessing_inputs",
+            "Preprocessing_outputs",
+            "Processing_inputs",
             "Processing_outputs"
         }
         if not carpeta.exists():
@@ -16451,12 +16893,17 @@ class qannagnps():
             return
         
         
-        #Si el usuario hace una ejecucion con un nombre de proyecto y luego escoge otro nombre porque quiere que se guarde con otro nombre, entonces el nuevo nombre no tendrá una carpeta. Habrá que coger la información de la última carpeta que se ha modificado
-        #Check if the name was selected has information
-        if not self.information_in_folder(Path(self.direccion)):
-            name_of_folder = self.obtain_last_modified_folder()
-        else:
-            name_of_folder = name_of_project
+        #Se guarda siempre la carpeta del proyecto abierto (working directory + nombre). Antes, si esa carpeta no tenía
+        #datos (p. ej. se cambió el nombre para guardar con otro), se adivinaba "la última carpeta modificada": a veces
+        #era otra y se guardaba un proyecto sin resultados. Para guardar una variante con otro nombre: "New scenario"
+        name_of_folder = name_of_project
+        carpeta_proyecto = os.path.join(self.dlg.project.text(), name_of_project)
+        if not self.information_in_folder(Path(carpeta_proyecto)):
+            raise AvisoUsuario(f"There is nothing to save for the project '{name_of_project}': its folder\n{carpeta_proyecto}\n"
+                               "doesn't exist or has no project data yet. Run Preprocessing/Processing first.\n\n"
+                               "If you changed the name to save the current project under another name, put the previous "
+                               "name back and use 'New scenario from this project…' instead: it copies the whole project "
+                               "(inputs and TopAGNPS results) to the new name.")
         
         #Create folder where the data of the proyect is going to be saved
         Path(self.carpeta_guardar_proyectos).mkdir(parents=True, exist_ok=True)
@@ -16470,6 +16917,27 @@ class qannagnps():
             self.dlg_overwrite_project.show()
             self.dlg_overwrite_project.raise_()
             self.dlg_overwrite_project.activateWindow()
+            return
+
+        #First move the files selected in the interface to the working folder's Processing_inputs (and
+        #write annagnps_master.csv there). Done BEFORE clearing the saved project below, not in the
+        #Processing inputs stage: if copying an input fails (or the ephemeral gully control file is
+        #missing), that method shows the warning and returns without writing annagnps_master.csv, and
+        #stopping here leaves the previously saved project untouched instead of half-overwritten
+        if os.path.exists(carpeta_proyecto+"\\Processing_inputs"):
+            self.end_execution = 0
+            self.direccion = carpeta_proyecto
+            self.create_folder_processing_and_move_files()
+            if self.end_execution:
+                return
+            #Como antes de ejecutar AnnAGNPS, para que la huella de las entradas sea comparable con la de la ejecución
+            try:
+                self.activar_salidas_visor(carpeta_proyecto+"\\Processing_inputs")
+            except Exception as e:
+                QgsMessageLog.logMessage(f"The Output Options for the Outputs window could not be set: {e}", "QAnnAGNPS", Qgis.Warning)
+
+        #Resultados que no corresponden a las entradas (cambios sin ejecutar, sin resultados...): se pregunta antes de guardar
+        if not self.comprobar_resultados_antes_de_guardar(carpeta_proyecto):
             return
 
         #Ask the user whether to save the per-core (Core_1, Core_2, ...) execution folders of
@@ -16642,19 +17110,7 @@ class qannagnps():
                     pass
                     
         
-        #First move the files selected in the interface to the working folder's Processing_inputs (and
-        #write annagnps_master.csv there). Done BEFORE clearing the saved project below, not in the
-        #Processing inputs stage: if copying an input fails (or the ephemeral gully control file is
-        #missing), that method shows the warning and returns without writing annagnps_master.csv, and
-        #stopping here leaves the previously saved project untouched instead of half-overwritten
-        if os.path.exists(self.dlg.project.text()+f"\\{name_of_folder}"+"\\Processing_inputs"):
-            self.end_execution = 0
-            self.direccion = self.dlg.project.text()+f"\\{name_of_folder}"
-            self.create_folder_processing_and_move_files()
-            self.direccion = self.dlg.project.text()+f"\\{name_of_project}"
-            if self.end_execution:
-                save_progress_dlg.close()
-                return
+        #(los ficheros de Processing ya se copiaron a Processing_inputs al principio, antes de la comprobación de resultados)
 
         #Se elimina todo lo que había dentro de la carpeta
         report_save_stage(0)
