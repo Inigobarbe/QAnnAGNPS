@@ -1,0 +1,60 @@
+# Publica una versión de QAnnAGNPS: al subir una etiqueta vX.Y.Z (igual que version= de metadata.txt) se crea la
+# Release de GitHub con qannagnps.zip, listo para "Install from ZIP" en QGIS. El aviso de nueva versión del
+# complemento (actualizaciones.py) lee la última Release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that the tag matches metadata.txt
+        run: |
+          version=$(grep -m1 '^version=' metadata.txt | cut -d= -f2 | tr -d '\r ')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version=$version in metadata.txt"
+            exit 1
+          fi
+
+      - name: Build qannagnps.zip
+        run: git archive --format=zip --prefix=qannagnps/ -o qannagnps.zip "$GITHUB_REF_NAME"
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          # Cambios de esta versión: el bloque del changelog de metadata.txt que empieza por ella
+          tr -d '\r' < metadata.txt | awk -v v="$version" '
+            /^changelog=/ { inlog = 1; line = substr($0, 11) }
+            !/^changelog=/ { if (inlog && $0 !~ /^[ \t]/) inlog = 0; line = $0 }
+            inlog { sub(/^[ \t]+/, "", line)
+                    if (line ~ /^[0-9]+(\.[0-9]+)*$/) { started = (line == v); next }
+                    if (started && line != "") print line }
+          ' > changes.md
+          {
+            echo "## Install"
+            echo
+            echo "1. Download **qannagnps.zip** below (do not unzip it)."
+            echo "2. In QGIS: **Plugins > Manage and Install Plugins > Install from ZIP**, choose the file and press **Install Plugin**."
+            echo "3. Open QAnnAGNPS from its toolbar button."
+            echo
+            echo "Updating from an older version: do the same; the new version replaces the old one."
+            if [ -s changes.md ]; then
+              echo
+              echo "## What's new"
+              echo
+              cat changes.md
+            fi
+          } > notes.md
+          # Si la etiqueta se movió y ya había una Release con ella, se rehace (la etiqueta no se toca)
+          gh release delete "$GITHUB_REF_NAME" --yes 2>/dev/null || true
+          gh release create "$GITHUB_REF_NAME" qannagnps.zip --title "QAnnAGNPS $version" --notes-file notes.md

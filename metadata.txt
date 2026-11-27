@@ -25,8 +25,8 @@ about=QAnnAGNPS brings the USDA AnnAGNPS model (Annualized Agricultural Non-Poin
   The AnnAGNPS and TopAGNPS executables (Windows) are included. Works with QGIS 3.28 or later and QGIS 4 (Qt6).
   Developed at the Public University of Navarre (UPNA), Spain.
 
-tracker=https://github.com/Inigobarbe/QGIS-AnnAGNPS/issues
-repository=https://github.com/Inigobarbe/QGIS-AnnAGNPS
+tracker=https://github.com/Inigobarbe/QAnnAGNPS/issues
+repository=https://github.com/Inigobarbe/QAnnAGNPS
 # End of mandatory metadata
 
 # Recommended items:
@@ -45,7 +45,7 @@ changelog=2.0.0
 # Tags are comma separated with spaces allowed
 tags=AnnAGNPS, TopAGNPS, hydrology, watershed, soil erosion, sediment, nutrients, nitrogen, phosphorus, diffuse pollution, non-point source pollution, agriculture, runoff, calibration, sensitivity analysis, scenarios
 
-homepage=https://github.com/Inigobarbe/QGIS-AnnAGNPS
+homepage=https://github.com/Inigobarbe/QAnnAGNPS
 category=Modulation
 icon=images/logo.svg
 # experimental flag

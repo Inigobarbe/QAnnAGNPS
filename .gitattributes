@@ -1,0 +1,17 @@
+# Archivos que no van en qannagnps.zip (el zip de instalación que genera .github/workflows/release.yml con git archive)
+.github export-ignore
+.gitignore export-ignore
+.gitattributes export-ignore
+README.md export-ignore
+CLAUDE.md export-ignore
+ANALISIS_ENTRADA_PROCESAMIENTO.md export-ignore
+INVESTIGACION_ROTACIONES.md export-ignore
+*.docx export-ignore
+ArchivosDialogos export-ignore
+test export-ignore
+scripts export-ignore
+help export-ignore
+Makefile export-ignore
+pb_tool.cfg export-ignore
+pylintrc export-ignore
+plugin_upload.py export-ignore

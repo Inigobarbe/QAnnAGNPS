@@ -798,7 +798,16 @@ def crear_ventana(iface, padre, estilo, carpeta_destino, al_terminar, ventanas_o
             except Exception:
                 self.lbl_estado.setText("The area could not be converted to longitude/latitude.")
                 return
+            #Una vista que se sale de la zona válida del CRS (p. ej. el mapa muy alejado en UTM) da NaN o infinito, y con
+            #NaN las comparaciones de abajo no lo paraban: fallaba con "cannot convert float NaN to integer"
+            if not all(math.isfinite(v) for v in (r.xMinimum(), r.yMinimum(), r.xMaximum(), r.yMaximum())):
+                self.lbl_estado.setText("The area could not be converted to longitude/latitude (it goes beyond the valid "
+                                        "area of the map CRS): zoom in to the watershed and choose it again.")
+                return
             r = (max(r.xMinimum(), -180), max(r.yMinimum(), -85), min(r.xMaximum(), 180), min(r.yMaximum(), 85))
+            if r[2] <= r[0] or r[3] <= r[1]:
+                self.lbl_estado.setText("The area is empty: choose it again.")
+                return
             if r[2] - r[0] > 5 or r[3] - r[1] > 5:
                 self.lbl_estado.setText("The area is too large (more than 5 degrees): choose a smaller one.")
                 return

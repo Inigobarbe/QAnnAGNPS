@@ -636,7 +636,11 @@ def escribir_valores_fila(ruta, columnas_nuevas, valores):
     leido = leer_filas_csv(ruta) if os.path.exists(ruta) else None
     codificacion = "utf-8"
     if leido is None:
-        cabecera, filas = list(columnas_nuevas), []
+        #Sin espacios sobrantes, como queda al volver a escribirlo (leer_filas_csv los quita): out_sim_col tiene
+        #"Insitu_Soil_Moist_Daily ", así que un out_sim.csv nuevo salía con esa columna repetida al final (la de
+        #valores, sin espacio) y cambiaba al reescribirlo en la siguiente ejecución o al guardar el proyecto, que
+        #entonces avisaba de que "The Processing inputs have changed since the last execution of AnnAGNPS"
+        cabecera, filas = [c.strip() for c in columnas_nuevas], []
     else:
         cabecera, filas = leido
         #Se reescribe con la misma codificación que tenía (con BOM si lo tenía)

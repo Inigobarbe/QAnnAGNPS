@@ -1,1 +1,105 @@
-This QGIS plugin allows to run the AnnAGNPS model (ANNualized AGricultural NonPoint Source model) in a simple way. In addition, it also facilitates the visualization of the final results. The extra functionality of a sensitivity analysis is added. 
+<p align="center">
+  <img src="images/logo.png" alt="QAnnAGNPS" width="420">
+</p>
+
+<p align="center">
+  <b>The AnnAGNPS watershed model inside QGIS</b><br>
+  Build, run, calibrate and compare models of runoff, soil erosion and diffuse pollution.
+</p>
+
+<p align="center">
+  <a href="https://github.com/Inigobarbe/QAnnAGNPS/releases/latest/download/qannagnps.zip"><img src="https://img.shields.io/badge/Download-qannagnps.zip-2b6cb0?style=for-the-badge&logo=qgis&logoColor=white" alt="Download qannagnps.zip"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Inigobarbe/QAnnAGNPS/releases/latest"><img src="https://img.shields.io/github/v/release/Inigobarbe/QAnnAGNPS?label=latest%20version" alt="Latest version"></a>
+  <img src="https://img.shields.io/badge/QGIS-3.28%2B%20%7C%204.x-589632?logo=qgis&logoColor=white" alt="QGIS 3.28+ and 4">
+  <img src="https://img.shields.io/badge/platform-Windows-0078d6" alt="Windows">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-CC%20BY--ND%204.0-lightgrey" alt="License CC BY-ND 4.0"></a>
+</p>
+
+---
+
+QAnnAGNPS brings the USDA **AnnAGNPS** model (Annualized Agricultural Non-Point Source pollution model) and its terrain
+processor **TopAGNPS** into QGIS, so the whole workflow of a watershed study is done from one place, without editing
+the model input files by hand. AnnAGNPS is a continuous, daily simulation model that estimates how much runoff,
+sediment, nitrogen, phosphorus, organic carbon and pesticides leave agricultural watersheds, where they come from and
+how they respond to management.
+
+<p align="center">
+  <img src=".github/images/about.png" alt="QAnnAGNPS main window" width="760">
+</p>
+
+## Installation
+
+You need **Windows** and **QGIS 3.28 or later** (QGIS 4 also works). The AnnAGNPS and TopAGNPS programs are
+included in the plugin, so there is nothing else to install.
+
+1. **Download [qannagnps.zip](https://github.com/Inigobarbe/QAnnAGNPS/releases/latest/download/qannagnps.zip)**.
+   Do not unzip it.
+2. In QGIS, open **Plugins › Manage and Install Plugins… › Install from ZIP**, choose `qannagnps.zip` and press
+   **Install Plugin**. QGIS may warn you that the plugin comes from outside its official repository: press **Yes**.
+3. Open QAnnAGNPS with its button in the toolbar, or from the **Vector › QAnnAGNPS** menu.
+
+> **Don't use the green "Code › Download ZIP" button of this page.** That zip is the source code with a folder called
+> `QAnnAGNPS-master`, and QGIS can't load a plugin with that name. Always use `qannagnps.zip` from
+> [Releases](https://github.com/Inigobarbe/QAnnAGNPS/releases/latest).
+
+### Updating
+
+When a new version is published, QAnnAGNPS tells you with a small message at the top of the map a few seconds after
+QGIS starts. You can ignore it, or press **Don't remind me for this version**. To update, download the new
+`qannagnps.zip` and install it with **Install from ZIP** as above: it replaces the old version, and your projects
+are kept.
+
+The plugin checks for new versions at most once a day. It only asks GitHub which is the latest version and sends no
+information about you or your projects.
+
+## Getting started
+
+In the **About** tab:
+
+- **Getting Started** explains the workflow in a few steps.
+- **Guided tour** walks you through every window of the plugin. Each window also has its own **Tour** button.
+- **Start from example** fills a project with an example watershed that is ready to run, so you can see the whole
+  workflow before using your own data.
+
+## What it does
+
+- **Preprocessing:** watershed delineation, drainage network and cells with TopAGNPS from a DEM, and the soil and
+  management maps of each cell.
+- **Automatic data download, with no registration:**
+  - DEM: IGN for Spain, USGS 3DEP for the USA, and Copernicus GLO-30 worldwide.
+  - Daily climate: NASA POWER and Open-Meteo.
+  - Land cover: ESA WorldCover.
+  - Soils: ISRIC SoilGrids.
+  - In Spain, the crops declared to the CAP (FEGA SIGPAC), to build crop rotations field by field.
+- **Processing:** a guided editor for the AnnAGNPS input data, with sensible defaults and checks before running the
+  model.
+- **Results:** maps and graphs of runoff, erosion and nutrient losses by cell and over time, and ephemeral gully
+  erosion.
+- **Sensitivity and uncertainty analysis:** Sobol and Morris methods, run in parallel on all CPU cores.
+- **Automatic calibration** against observed data, using Bayesian optimisation with NSE, KGE, RMSE or PBIAS.
+- **Scenario analysis:** compare management practices, crops or climate against a baseline, with annual averages,
+  percentage changes, seasonality, exceedance curves and a summary of every pollutant.
+
+## Problems and suggestions
+
+If something doesn't work or you have an idea, please
+[open an issue](https://github.com/Inigobarbe/QAnnAGNPS/issues). Include the QGIS version, what you were doing,
+and the message that appeared, if there was one.
+
+## Citation
+
+If you use QAnnAGNPS in your work, please cite the
+[article that describes it](https://www.sciencedirect.com/science/article/pii/S136481522400029X).
+
+## Authors and license
+
+© 2026 Iñigo Barberena Ruiz, [Public University of Navarre (UPNA)](https://www.unavarra.es), Spain.
+
+QAnnAGNPS is licensed under [Creative Commons Attribution-NoDerivatives 4.0 International (CC BY-ND 4.0)](LICENSE).
+You can use it and share it as it is, also for commercial purposes, as long as you credit the author. You can't
+distribute modified versions.
+
+AnnAGNPS and TopAGNPS are developed by the USDA Agricultural Research Service.

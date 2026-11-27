@@ -86,7 +86,9 @@ def leer_fichero_estacion(ruta):
                      keep_default_na=False, engine="python")
     df.columns = [str(c).strip() for c in df.columns]
     #Coma decimal: con ";" o tabulador, si hay números como "12,5"
-    decimal_coma = separador != "," and bool(re.search(r"(^|[;\t])\s*-?\d+,\d+\s*($|[;\t])", muestra))
+    #re.M: ^ y $ en cada línea. Sin él, un número con coma en la última columna (p. ej. "fecha;precip" con "12,5") no se
+    #detectaba salvo en la última línea de la muestra, y esa lluvia se leía como vacía y se ponía a 0 mm
+    decimal_coma = separador != "," and bool(re.search(r"(^|[;\t])\s*-?\d+,\d+\s*($|[;\t])", muestra, re.M))
     nombre_sep = {";": "semicolons", ",": "commas", "\t": "tabs"}[separador]
     descripcion = (f"{len(df)} rows and {len(df.columns)} columns, separated by {nombre_sep}"
                    + (", decimal comma" if decimal_coma else ""))
@@ -262,7 +264,7 @@ def convertir(df, asignacion, unidad_viento="m/s", unidad_solar="W/m² (daily me
             salida[columna] = 1
         else:
             salida[columna] = ""
-    informe.insert(0, ("info", f"{len(salida)} days, from {datos.index.min():%d/%m/%Y} to {datos.index.max():%d/%m/%Y} "
+    informe.insert(0, ("info", f"{_n(len(salida), 'day')}, from {datos.index.min():%d/%m/%Y} to {datos.index.max():%d/%m/%Y} "
                                f"(dates read as {formato})."))
     return salida, informe
 

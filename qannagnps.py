@@ -126,6 +126,7 @@ from . import salidas_annagnps
 from . import ventanas
 from . import relieve_dem
 from . import escenarios
+from . import actualizaciones
 from .ui.coordinate_dialog import Coordinate
 from .ui.coordinate_capture_dockwidget import CoordinateCaptureDockWidget
 
@@ -2491,6 +2492,10 @@ class qannagnps():
         if self.dlg.project.text().strip() == "":
             self.dlg.project.setText(carpeta_trabajo_por_defecto())
 
+        #Aviso discreto si hay una versión más nueva en GitHub (actualizaciones.py; como mucho una vez al día)
+        self.comprobador_version = actualizaciones.ComprobadorVersion(self.iface, self.plugin_directory)
+        self.comprobador_version.iniciar()
+
     #Ventanas con visita guiada: atributo del plugin -> (función de visitas_pasos con los pasos, nombre en el globo,
     #elemento junto al que va el botón Tour y si va delante (True) o detrás de él). La ventana principal y la de
     #resultados (con pestañas) lo llevan en la esquina de sus pestañas
@@ -2615,6 +2620,7 @@ class qannagnps():
                 if d.frame_3.layout().itemAt(i).spacerItem() is not None:
                     d.frame_3.layout().itemAt(i).spacerItem().changeSize(0, 0)
         contenido.addStretch(1)
+        self.anadir_licencia_about(pie)
         contenido.addLayout(pie)
         #Ancho cómodo y centrado
         centro = QHBoxLayout()
@@ -2627,6 +2633,54 @@ class qannagnps():
         centro.addWidget(marco, 20)
         centro.addStretch(1)
         rejilla.addLayout(centro, 0, 0)
+
+    def anadir_licencia_about(self, pie):
+        """License of the plugin (CC BY-ND 4.0, the same as the VFSMOD GUI) in the footer of the About tab, before
+        the version, under the copyright: the text and the three Creative Commons icons open
+        Documentation/license.txt when clicked"""
+        bloque = QVBoxLayout()
+        bloque.setSpacing(0)
+        autoria = QLabel("© 2026 Iñigo Barberena Ruiz, Public University of Navarre")
+        autoria.setObjectName("label_copyright")
+        autoria.setStyleSheet("color: #6b7680;")
+        bloque.addWidget(autoria)
+        fila = QHBoxLayout()
+        fila.setSpacing(3)
+        bloque.addLayout(fila)
+        texto = QLabel('Licensed under <a href="license" style="color:#1f5f99;"><b>CC BY-ND 4.0</b></a>')
+        texto.setObjectName("label_license")
+        texto.setStyleSheet("color: #6b7680;")
+        texto.setTextFormat(Qt.TextFormat.RichText)
+        texto.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        texto.setOpenExternalLinks(False)
+        texto.linkActivated.connect(lambda _enlace: self.abrir_licencia())
+        texto.setToolTip("Open the license of QAnnAGNPS")
+        fila.addWidget(texto)
+        #Iconos CC, BY, ND (como QLabel aparte: los svg no traen tamaño válido y no se pintan dentro del texto)
+        for nombre in ("cc", "by", "nd"):
+            icono = QLabel()
+            icono.setPixmap(QIcon(os.path.join(self.plugin_directory, "images", f"license_{nombre}.svg")).pixmap(16, 16))
+            icono.setCursor(Qt.CursorShape.PointingHandCursor)
+            icono.setToolTip("Open the license of QAnnAGNPS")
+            icono.mousePressEvent = lambda _evento: self.abrir_licencia()
+            fila.addWidget(icono)
+        fila.addStretch(1)
+        indice = pie.indexOf(self.dlg.label_6)
+        pie.insertLayout(indice if indice >= 0 else pie.count(), bloque)
+        pie.insertSpacing((indice if indice >= 0 else pie.count() - 1) + 1, 8)
+
+    def abrir_licencia(self):
+        """Opens the license text (Documentation/license.txt) with the default program of the system"""
+        ruta = os.path.join(self.plugin_directory, "Documentation", "license.txt")
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(ruta)
+            else:
+                from qgis.PyQt.QtGui import QDesktopServices
+                from qgis.PyQt.QtCore import QUrl
+                QDesktopServices.openUrl(QUrl.fromLocalFile(ruta))
+        except Exception as e:
+            self.warning_message(f"The license could not be opened ({ruta}): {e}")
 
     def mejorar_ventana_outputs(self):
         """Outputs window: a size where the folder paths can be read; in the TopAGNPS tab, the help panel on the right
@@ -6929,6 +6983,10 @@ class qannagnps():
         currently has the output selection that should label the y-axis; remembered across calls
         that don't pass one (e.g. the Daily/Monthly/Annual toggle) so it keeps showing the output
         that was last actually selected, not always calibration's."""
+        #Conectado a lineEdit.textChanged, Qt pasa aquí el texto (la ruta) como dlg: al escribir o pegar la ruta a mano
+        #se guardaba el texto como diálogo y fallaba con "'str' object has no attribute 'output_radios'"
+        if dlg is not None and not isinstance(dlg, QtWidgets.QWidget):
+            dlg = None
         if dlg is not None:
             self.last_observed_output_dlg = dlg
         dlg = getattr(self,'last_observed_output_dlg',None) or self.dlg_calibration
@@ -7284,6 +7342,10 @@ class qannagnps():
         nuevo = self.dlg.name_of_project.text().strip()
         carpeta_trabajo = self.dlg.project.text().strip()
         actual = getattr(self, "direccion", "")
+        #Sin proyecto abierto (nombre vacío: self.direccion es "<working directory>\\") no hay de qué hacer un escenario:
+        #antes se tomaba el working directory por un proyecto ("un escenario de Ejecuciones")
+        if not self.es_carpeta_de_proyecto(actual):
+            actual = ""
         nombre_actual = os.path.basename(os.path.normpath(actual)) if actual else ""
         destino = os.path.join(carpeta_trabajo, nuevo) if carpeta_trabajo and nuevo else ""
         mismo = actual and destino and os.path.normcase(os.path.normpath(actual)) == os.path.normcase(os.path.normpath(destino))
@@ -10409,7 +10471,7 @@ class qannagnps():
     def url_github(self,event):
         #Método para abrir el repositorio de github
         try:
-            webbrowser.open("https://github.com/Inigobarbe/QGIS-AnnAGNPS")
+            webbrowser.open(actualizaciones.URL_REPOSITORIO)
         except:
             pass
             
@@ -11054,6 +11116,8 @@ class qannagnps():
     def unload(self):
         """Removes the plugin menu item and icon from QGIS GUI."""
         ventanas.desinstalar()
+        if getattr(self, "comprobador_version", None) is not None:
+            self.comprobador_version.detener()
         #Un cambio de Processing de hace menos de un momento (temporizador_guardar_ficheros) se guarda ya en el proyecto
         try:
             if self.temporizador_guardar_ficheros.isActive():
@@ -11487,7 +11551,7 @@ class qannagnps():
         """Converts the CSV of a weather station into the daily climate file of AnnAGNPS (importar_clima.py) and sets it
         in the Climate card"""
         carpeta = ""
-        if getattr(self, "direccion", "") and os.path.isdir(os.path.join(self.direccion, "Processing_inputs")):
+        if self.carpeta_proyecto_abierto() and os.path.isdir(os.path.join(self.direccion, "Processing_inputs")):
             carpeta = os.path.join(self.direccion, "Processing_inputs", "climate")
             os.makedirs(carpeta, exist_ok=True)
         inicio = carpeta or self.carpeta_inicio()
@@ -11589,11 +11653,25 @@ class qannagnps():
         return campos, casillas
 
     def carpeta_proyecto_abierto(self):
-        """Carpeta del proyecto (working directory + nombre) si existe; None si no hay nombre o aún no se ha creado"""
+        """Carpeta del proyecto (working directory + nombre) si existe; None si no hay nombre o aún no se ha creado.
+        Nunca es el propio working directory: con el nombre vacío self.direccion es "<working directory>\\" (y sigue
+        así mientras se escribe un nombre, hasta terminar de escribirlo), y antes se tomaba como un proyecto: se
+        escribían en él Processing_inputs/... y luego se ofrecía hacer "un escenario de <working directory>" """
         if not self.dlg.name_of_project.text().strip() or not self.dlg.project.text().strip():
             return None
         direccion = getattr(self, "direccion", "")
-        return direccion if direccion and os.path.isdir(direccion) else None
+        if not self.es_carpeta_de_proyecto(direccion):
+            return None
+        return direccion if os.path.isdir(direccion) else None
+
+    def es_carpeta_de_proyecto(self, direccion):
+        """True if direccion can be a project folder: not empty, with a name (not ending in a separator, which is
+        what "<working directory>\\" + an empty name gives) and not the working directory itself"""
+        if not direccion or not os.path.basename(direccion):
+            return False
+        trabajo = self.dlg.project.text().strip()
+        normal = os.path.normcase(os.path.normpath(direccion))
+        return not (trabajo and normal == os.path.normcase(os.path.normpath(trabajo)))
 
     def guardar_ficheros_procesamiento(self):
         """Guarda los ficheros, carpetas y casillas de TopAGNPS de Processing en el proyecto abierto. Las rutas dentro
@@ -12966,8 +13044,9 @@ class qannagnps():
         name is already in Processing_inputs it is set in its row and read (its values win over the automatic
         ones); errors only go to the log. Returns True if anything was written or set (the cards are updated
         again then)"""
-        direccion = getattr(self, "direccion", "")
-        if not direccion or not os.path.isdir(direccion):
+        #Sin proyecto abierto (nombre vacío o a medio escribir: self.direccion es el working directory) no se escribe
+        direccion = self.carpeta_proyecto_abierto()
+        if direccion is None:
             return False
         #Recién cambiado de proyecto: primero se ponen los ficheros que tenía (temporizador_restaurar_ficheros), que
         #al terminar vuelven a actualizar las tarjetas; si no, se crearían ficheros nuevos antes de ponerse los suyos
@@ -15180,6 +15259,9 @@ class qannagnps():
         self.update(point)
         
     def setCrs(self):
+        #QgsProjectionSelectionDialog está en qgis.gui, que aquí solo importaba QgsMapToolEmitPoint y QgsMessageBar:
+        #el botón del CRS del panel de coordenadas fallaba con NameError
+        from qgis.gui import QgsProjectionSelectionDialog
         selector = QgsProjectionSelectionDialog(self.iface.mainWindow())
         selector.setCrs(self.crs)
         if selector.exec():
