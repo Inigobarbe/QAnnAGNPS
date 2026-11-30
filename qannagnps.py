@@ -2620,6 +2620,10 @@ class qannagnps():
                 if d.frame_3.layout().itemAt(i).spacerItem() is not None:
                     d.frame_3.layout().itemAt(i).spacerItem().changeSize(0, 0)
         contenido.addStretch(1)
+        #La versión del pie, de metadata.txt (antes escrita a mano en el .ui y había que acordarse de cambiarla)
+        version = actualizaciones.version_instalada(self.plugin_directory)
+        if version:
+            d.label_6.setText(f"Version {version}")
         self.anadir_licencia_about(pie)
         contenido.addLayout(pie)
         #Ancho cómodo y centrado

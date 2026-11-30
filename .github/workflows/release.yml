@@ -1,5 +1,7 @@
 # Publica una versión de QAnnAGNPS: al subir una etiqueta vX.Y.Z (igual que version= de metadata.txt) se crea la
-# Release de GitHub con qannagnps.zip, listo para "Install from ZIP" en QGIS. El aviso de nueva versión del
+# Release de GitHub con qannagnps.zip, listo para "Install from ZIP" en QGIS, y plugins.xml (generado desde
+# metadata.txt por .github/scripts/plugins_xml.py), el repositorio de complementos que QGIS lee en
+# https://github.com/Inigobarbe/QAnnAGNPS/releases/latest/download/plugins.xml. El aviso de nueva versión del
 # complemento (actualizaciones.py) lee la última Release.
 name: Release
 
@@ -26,6 +28,9 @@ jobs:
 
       - name: Build qannagnps.zip
         run: git archive --format=zip --prefix=qannagnps/ -o qannagnps.zip "$GITHUB_REF_NAME"
+
+      - name: Build plugins.xml (QGIS plugin repository)
+        run: python3 .github/scripts/plugins_xml.py "$GITHUB_REF_NAME" plugins.xml
 
       - name: Create the release
         env:
@@ -57,4 +62,4 @@ jobs:
           } > notes.md
           # Si la etiqueta se movió y ya había una Release con ella, se rehace (la etiqueta no se toca)
           gh release delete "$GITHUB_REF_NAME" --yes 2>/dev/null || true
-          gh release create "$GITHUB_REF_NAME" qannagnps.zip --title "QAnnAGNPS $version" --notes-file notes.md
+          gh release create "$GITHUB_REF_NAME" qannagnps.zip plugins.xml --title "QAnnAGNPS $version" --notes-file notes.md

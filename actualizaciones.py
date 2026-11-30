@@ -111,8 +111,9 @@ class ComprobadorVersion:
         mensaje = barra.createMessage("QAnnAGNPS",
                                       f"Version {publicada} is available (you have {instalada}).")
         descargar = QPushButton("Download")
-        descargar.setToolTip("Open the page of the new version: download qannagnps.zip and install it with "
-                             "Plugins > Manage and Install Plugins > Install from ZIP")
+        descargar.setToolTip("Open the page of the new version. If you added the QAnnAGNPS repository, update it "
+                             "instead from Plugins > Manage and Install Plugins > Upgradeable. Otherwise, download "
+                             "qannagnps.zip and install it with Plugins > Manage and Install Plugins > Install from ZIP")
         descargar.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(url_version)))
         ignorar = QPushButton("Don't remind me for this version")
         ignorar.clicked.connect(lambda: self.ignorar_version(publicada))

@@ -7,7 +7,7 @@ name=QAnnAGNPS
 qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 description=AnnAGNPS in QGIS: build, run, calibrate and compare watershed models of runoff, soil erosion and diffuse pollution (sediment, nutrients, pesticides)
-version=2.0.0
+version=2.1.0
 author=Iñigo Barberena Ruiz
 email=inigo.barberena@unavarra.es
 
@@ -33,7 +33,11 @@ repository=https://github.com/Inigobarbe/QAnnAGNPS
 
 hasProcessingProvider=no
 # Changelog:
-changelog=2.0.0
+changelog=2.1.0
+  - Install and update QAnnAGNPS from the QGIS Plugin Manager by adding its plugin repository (see README).
+  - No longer marked as experimental.
+  - The main window shows the installed version.
+  2.0.0
   - Automatic download of DEM, climate, land cover, soils and CAP declared crops (Spain).
   - Management map and rotations from CAP parcels, with a rotation editor.
   - Shaded relief for downloaded DEMs.
@@ -49,7 +53,7 @@ homepage=https://github.com/Inigobarbe/QAnnAGNPS
 category=Modulation
 icon=images/logo.svg
 # experimental flag
-experimental=True
+experimental=False
 
 # deprecated flag (applies to the whole plugin, not just a single version)
 deprecated=False

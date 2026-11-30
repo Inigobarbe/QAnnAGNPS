@@ -35,25 +35,71 @@ how they respond to management.
 You need **Windows** and **QGIS 3.28 or later** (QGIS 4 also works). The AnnAGNPS and TopAGNPS programs are
 included in the plugin, so there is nothing else to install.
 
+The easiest way is to add the QAnnAGNPS repository to QGIS once. QGIS then installs the plugin and tells you about
+every new version, which you can install with one click.
+
+1. In QGIS, open **Plugins › Manage and Install Plugins…** and go to **Settings**.
+2. Under **Plugin repositories**, press **Add…** and fill in:
+   - **Name:** `QAnnAGNPS`
+   - **URL:** `https://github.com/Inigobarbe/QAnnAGNPS/releases/latest/download/plugins.xml`
+
+   Press **OK**. The repository appears in the list as connected.
+3. Go to the **All** tab, search for **QAnnAGNPS** and press **Install Plugin**.
+4. Open QAnnAGNPS with its button in the toolbar, or from the **Vector › QAnnAGNPS** menu.
+
+**Updating:** when a new version is published, QGIS shows it in the **Upgradeable** tab of the same window (and
+QAnnAGNPS also shows a small message at the top of the map). Press **Upgrade Plugin**. Your projects are kept.
+
+<details>
+<summary>Without the repository: install from ZIP</summary>
+
 1. **Download [qannagnps.zip](https://github.com/Inigobarbe/QAnnAGNPS/releases/latest/download/qannagnps.zip)**.
    Do not unzip it.
 2. In QGIS, open **Plugins › Manage and Install Plugins… › Install from ZIP**, choose `qannagnps.zip` and press
    **Install Plugin**. QGIS may warn you that the plugin comes from outside its official repository: press **Yes**.
-3. Open QAnnAGNPS with its button in the toolbar, or from the **Vector › QAnnAGNPS** menu.
+3. To update, do the same with the new `qannagnps.zip`: it replaces the old version.
 
-> **Don't use the green "Code › Download ZIP" button of this page.** That zip is the source code with a folder called
-> `QAnnAGNPS-master`, and QGIS can't load a plugin with that name. Always use `qannagnps.zip` from
-> [Releases](https://github.com/Inigobarbe/QAnnAGNPS/releases/latest).
-
-### Updating
-
-When a new version is published, QAnnAGNPS tells you with a small message at the top of the map a few seconds after
-QGIS starts. You can ignore it, or press **Don't remind me for this version**. To update, download the new
-`qannagnps.zip` and install it with **Install from ZIP** as above: it replaces the old version, and your projects
-are kept.
+Don't use the green **Code › Download ZIP** button of this page: that zip is the source code with a folder called
+`QAnnAGNPS-master`, and QGIS can't load a plugin with that name.
+</details>
 
 The plugin checks for new versions at most once a day. It only asks GitHub which is the latest version and sends no
 information about you or your projects.
+
+## Instalación
+
+Necesitas **Windows** y **QGIS 3.28 o posterior** (también funciona con QGIS 4). Los programas AnnAGNPS y TopAGNPS
+vienen dentro del complemento, así que no hay que instalar nada más.
+
+Lo más cómodo es añadir una vez el repositorio de QAnnAGNPS a QGIS. Así QGIS instala el complemento y te avisa de
+cada versión nueva, que se instala con un clic.
+
+1. En QGIS, abre **Complementos › Administrar e instalar complementos…** y ve a **Configuración**.
+2. En **Repositorios de complementos**, pulsa **Añadir…** y rellena:
+   - **Nombre:** `QAnnAGNPS`
+   - **URL:** `https://github.com/Inigobarbe/QAnnAGNPS/releases/latest/download/plugins.xml`
+
+   Pulsa **Aceptar**. El repositorio aparece en la lista como conectado.
+3. Ve a la pestaña **Todos**, busca **QAnnAGNPS** y pulsa **Instalar complemento**.
+4. Abre QAnnAGNPS con su botón de la barra de herramientas o desde el menú **Vectorial › QAnnAGNPS**.
+
+**Actualizar:** cuando sale una versión nueva, QGIS la muestra en la pestaña **Actualizables** de la misma ventana (y
+QAnnAGNPS también muestra un pequeño aviso encima del mapa). Pulsa **Actualizar complemento**. Tus proyectos se
+conservan.
+
+<details>
+<summary>Sin el repositorio: instalar desde ZIP</summary>
+
+1. **Descarga [qannagnps.zip](https://github.com/Inigobarbe/QAnnAGNPS/releases/latest/download/qannagnps.zip)**.
+   No lo descomprimas.
+2. En QGIS, abre **Complementos › Administrar e instalar complementos… › Instalar a partir de ZIP**, elige
+   `qannagnps.zip` y pulsa **Instalar complemento**. Si QGIS avisa de que el complemento no viene del repositorio
+   oficial, pulsa **Sí**.
+3. Para actualizar, haz lo mismo con el `qannagnps.zip` nuevo: sustituye a la versión anterior.
+
+No uses el botón verde **Code › Download ZIP** de esta página: ese zip es el código fuente, con una carpeta llamada
+`QAnnAGNPS-master`, y QGIS no puede cargar un complemento con ese nombre.
+</details>
 
 ## Getting started
 
