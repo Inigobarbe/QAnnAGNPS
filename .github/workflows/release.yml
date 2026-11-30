@@ -45,20 +45,45 @@ jobs:
                     if (line ~ /^[0-9]+(\.[0-9]+)*$/) { started = (line == v); next }
                     if (started && line != "") print line }
           ' > changes.md
+          # Notas de la versión: novedades y las dos formas de instalar (repositorio con actualizaciones o ZIP)
           {
-            echo "## Install"
-            echo
-            echo "1. Download **qannagnps.zip** below (do not unzip it)."
-            echo "2. In QGIS: **Plugins > Manage and Install Plugins > Install from ZIP**, choose the file and press **Install Plugin**."
-            echo "3. Open QAnnAGNPS from its toolbar button."
-            echo
-            echo "Updating from an older version: do the same; the new version replaces the old one."
             if [ -s changes.md ]; then
-              echo
               echo "## What's new"
               echo
               cat changes.md
+              echo
             fi
+            cat <<'EOF'
+          ## Install
+
+          There are two ways to install QAnnAGNPS. **Option 1 is recommended**: you set it up once and QGIS tells you
+          about every new version, so you don't need to download the zip again.
+
+          > Already connected to the QAnnAGNPS repository? This version is waiting for you in QGIS:
+          > **Plugins › Manage and Install Plugins… › Upgradeable › Upgrade Plugin**.
+
+          ### Option 1: connect QGIS to the QAnnAGNPS repository (automatic update notices)
+
+          1. In QGIS, open **Plugins › Manage and Install Plugins…** and go to **Settings**.
+          2. Under **Plugin repositories**, press **Add…** and fill in:
+             - **Name:** `QAnnAGNPS`
+             - **URL:** `https://github.com/Inigobarbe/QAnnAGNPS/releases/latest/download/plugins.xml`
+
+             Press **OK**.
+          3. Go to the **All** tab, search for **QAnnAGNPS** and press **Install Plugin**.
+
+          From then on, new versions appear in the **Upgradeable** tab: press **Upgrade Plugin**. Your projects are kept.
+
+          ### Option 2: install from ZIP
+
+          1. Download **qannagnps.zip** below (do not unzip it).
+          2. In QGIS, open **Plugins › Manage and Install Plugins… › Install from ZIP**, choose the file and press
+             **Install Plugin**.
+          3. For each new version, download the new zip and do the same: it replaces the old version.
+
+          Open QAnnAGNPS from its toolbar button or from **Vector › QAnnAGNPS**. Step-by-step guide, also in Spanish:
+          [README](https://github.com/Inigobarbe/QAnnAGNPS#installation).
+          EOF
           } > notes.md
           # Si la etiqueta se movió y ya había una Release con ella, se rehace (la etiqueta no se toca)
           gh release delete "$GITHUB_REF_NAME" --yes 2>/dev/null || true

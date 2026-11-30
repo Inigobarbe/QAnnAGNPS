@@ -8,8 +8,17 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Inigobarbe/QAnnAGNPS/releases/latest/download/qannagnps.zip"><img src="https://img.shields.io/badge/Download-qannagnps.zip-2b6cb0?style=for-the-badge&logo=qgis&logoColor=white" alt="Download qannagnps.zip"></a>
+  <a href="#installation"><img src="https://img.shields.io/badge/Install_in_QGIS-automatic_updates-589632?style=for-the-badge&logo=qgis&logoColor=white" alt="Install in QGIS with automatic updates"></a>
+  &nbsp;
+  <a href="https://github.com/Inigobarbe/QAnnAGNPS/releases/latest"><img src="https://img.shields.io/badge/Releases-download_qannagnps.zip-2b6cb0?style=for-the-badge&logo=github&logoColor=white" alt="Releases: download qannagnps.zip"></a>
 </p>
+
+> [!TIP]
+> **Two ways to install.** Recommended: connect QGIS once to the QAnnAGNPS repository
+> (`https://github.com/Inigobarbe/QAnnAGNPS/releases/latest/download/plugins.xml`) and every new version appears in
+> **Plugins › Manage and Install Plugins › Upgradeable**. Or download `qannagnps.zip` from
+> **[Releases](https://github.com/Inigobarbe/QAnnAGNPS/releases/latest)** each time.
+> [Step by step](#installation) · [Pasos en español](#instalación)
 
 <p align="center">
   <a href="https://github.com/Inigobarbe/QAnnAGNPS/releases/latest"><img src="https://img.shields.io/github/v/release/Inigobarbe/QAnnAGNPS?label=latest%20version" alt="Latest version"></a>

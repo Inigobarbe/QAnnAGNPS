@@ -7,7 +7,7 @@ name=QAnnAGNPS
 qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 description=AnnAGNPS in QGIS: build, run, calibrate and compare watershed models of runoff, soil erosion and diffuse pollution (sediment, nutrients, pesticides)
-version=2.1.0
+version=2.1.1
 author=Iñigo Barberena Ruiz
 email=inigo.barberena@unavarra.es
 
@@ -33,7 +33,9 @@ repository=https://github.com/Inigobarbe/QAnnAGNPS
 
 hasProcessingProvider=no
 # Changelog:
-changelog=2.1.0
+changelog=2.1.1
+  - Clearer installation instructions on GitHub: connect QGIS to the QAnnAGNPS repository once to get every new version in Plugins › Manage and Install Plugins › Upgradeable.
+  2.1.0
   - Install and update QAnnAGNPS from the QGIS Plugin Manager by adding its plugin repository (see README).
   - No longer marked as experimental.
   - The main window shows the installed version.
