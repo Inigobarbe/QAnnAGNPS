@@ -123,6 +123,7 @@ from . import visitas_pasos
 from .visita_guiada import VisitaGuiada
 from . import calendario_manejo
 from . import salidas_annagnps
+from . import salida_cuenca
 from . import ventanas
 from . import relieve_dem
 from . import escenarios
@@ -3031,7 +3032,21 @@ class qannagnps():
         o.spatial_run.setToolTip("Adds to the QGIS map a layer of the cells with this result for the chosen period: total, "
                                  "by month, by year and by season")
         o.spatial_run.setProperty("flatIcon", False)
-        cabecera.addWidget(o.spatial_run, 0, Qt.AlignmentFlag.AlignTop)
+        #Excel con lo que sale por el outlet de la cuenca (no por celdas), del resultado elegido y el periodo de los filtros
+        self.boton_excel_outlet = QtWidgets.QPushButton(QIcon(os.path.join(self.plugin_directory, "images", "table.svg")),
+                                                        " Watershed outlet (Excel)")
+        self.boton_excel_outlet.setObjectName("boton_excel_outlet")
+        self.boton_excel_outlet.setToolTip("Open an Excel file with what leaves the watershed through its outlet (not the "
+                                           "cells), for this result and the chosen dates: key figures, totals by year "
+                                           "and month with graphs, and every day")
+        self.boton_excel_outlet.setProperty("flatIcon", False)
+        self.boton_excel_outlet.clicked.connect(lambda _=False: self.excel_salida_cuenca())
+        botones_cabecera = QHBoxLayout()
+        botones_cabecera.setSpacing(6)
+        botones_cabecera.addWidget(self.boton_excel_outlet)
+        botones_cabecera.addWidget(o.spatial_run)
+        cabecera.addLayout(botones_cabecera)
+        cabecera.setAlignment(botones_cabecera, Qt.AlignmentFlag.AlignTop)
         v.addLayout(cabecera)
 
         #Filtros
@@ -3446,6 +3461,62 @@ class qannagnps():
             os.startfile(ruta)
         else:
             self.warning_message(f"{nombre} is not in the results folder:\n{self.output.lineEdit.text()}")
+
+    def excel_salida_cuenca(self):
+        """'Watershed outlet (Excel)' of the page of a result: Excel file with what leaves the watershed through its
+        outlet (AnnAGNPS_TBL_Gaging_Station_Data_Hyd.csv, reach OUTLET) for the chosen result (self.data_type) and the
+        dates of the filters, saved in <project>/Outlet_Excel and opened (salida_cuenca.py)"""
+        carpeta = self.output.lineEdit.text().strip()
+        if not carpeta or not os.path.isdir(carpeta):
+            raise AvisoUsuario("Choose the Processing_outputs folder of the project first (Results folder, at the top).")
+        ruta = os.path.join(carpeta, salida_cuenca.FICHERO_OUTLET)
+        if not os.path.isfile(ruta):
+            raise AvisoUsuario(
+                f"{salida_cuenca.FICHERO_OUTLET} is not in the results folder: AnnAGNPS writes the results at the "
+                "watershed outlet there only when asked.\n\nIn the Processing tab, tick \"Scenario analysis\" in the "
+                "event results of the Simulation card (it sets Gaging_Station_Hyd = T in Output Options - TBL) and "
+                "execute AnnAGNPS again.")
+        def fecha(texto):
+            try:
+                return datetime.strptime(texto.strip(), "%d/%m/%Y")
+            except ValueError:
+                return None
+        inicio, fin = fecha(self.output.lineEdit_4.text()), fecha(self.output.lineEdit_5.text())
+        if inicio and fin and inicio > fin:
+            raise AvisoUsuario("The start date is after the end date: swap them, or click on \"Whole period\".")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            try:
+                df, area = salida_cuenca.leer_tabla_outlet(ruta)
+                tabla, columnas = salida_cuenca.preparar(df, area, self.data_type, inicio, fin)
+            except salida_cuenca.ErrorSalidaCuenca as e:
+                raise AvisoUsuario(str(e))
+            #Junto a Processing_outputs, para que no se mezcle con las salidas de AnnAGNPS (se rehacen en cada ejecución)
+            destino = os.path.join(os.path.dirname(os.path.normpath(carpeta)), "Outlet_Excel")
+            os.makedirs(destino, exist_ok=True)
+            base = salida_cuenca.nombre_fichero(self.data_type, tabla["Date"].min(), tabla["Date"].max())
+            nombre, extension = os.path.splitext(base)
+            proyecto = os.path.basename(os.path.dirname(os.path.normpath(carpeta)))
+            #Si ya está abierto en Excel no se puede reescribir: se guarda con otro nombre
+            for n in range(1, 50):
+                fichero = os.path.join(destino, base if n == 1 else f"{nombre}_{n}{extension}")
+                try:
+                    salida_cuenca.escribir_excel(fichero, tabla, columnas, self.data_type, area, proyecto,
+                                                 salida_cuenca.FICHERO_OUTLET)
+                    break
+                except PermissionError:
+                    continue
+            else:
+                raise AvisoUsuario(f"The Excel file could not be written in {destino}: close the Outlet files open in Excel.")
+        finally:
+            QApplication.restoreOverrideCursor()
+        try:
+            os.startfile(fichero)
+        except OSError:
+            self.warning_message(f"The Excel file was saved but could not be opened (is Excel or LibreOffice installed?):\n"
+                                 f"{fichero}", tipo="info")
+            return
+        self.iface.messageBar().pushMessage("QAnnAGNPS", f"Outlet results saved in {fichero}", level=Qgis.Success, duration=6)
 
     def resumen_aa_salidas(self):
         #Resumen medio anual de la carpeta elegida (leído de nuevo solo si el fichero cambia)
@@ -9533,6 +9604,38 @@ class qannagnps():
                     return
         return df
     
+    def nota_grafico_agregado(self, fechas, periodo, conteo=None):
+        """Texto bajo el eje X de los gráficos por mes/año/estación de Data Visualization, para que no se malinterpreten:
+        qué es cada barra (suma de todos los años, no la media), el periodo, de dónde salen los datos y que no es lo que
+        sale por el outlet. fechas: índice diario de los datos; periodo: "month", "year" o "season"; conteo: nº de
+        veces que aparece cada mes/estación en el periodo (para decir entre cuántos dividir para la media)"""
+        inicio, fin = pd.Timestamp(min(fechas)), pd.Timestamp(max(fechas))
+        rango = f"{inicio:%d/%m/%Y}–{fin:%d/%m/%Y}"
+        if periodo == "year":
+            que = f"Each bar = total of that calendar year ({rango})."
+            if inicio.month != 1 or inicio.day != 1 or fin.month != 12 or fin.day != 31:
+                que += " The first/last year only includes the days inside the period."
+        else:
+            nombre = "month" if periodo == "month" else "season"
+            veces = sorted(set(int(x) for x in conteo)) if conteo is not None and len(conteo) else []
+            if len(veces) == 1:
+                que = (f"Each bar = SUM of that {nombre} over the {veces[0]} years of {rango}, not the average: "
+                       f"divide by {veces[0]} for a typical {nombre}.")
+            else:
+                que = (f"Each bar = SUM of that {nombre} over all the years of {rango} (each {nombre} appears "
+                       f"{veces[0] if veces else 0}–{veces[-1] if veces else 0} times), not the average.")
+            if periodo == "season":
+                que += " Spring 21/3–20/6, Summer 21/6–20/9, Autumn 21/9–20/12, Winter 21/12–20/3."
+        donde = "the selected cell" if self.cell != "All cells" else "all the cells"
+        if self.data_type == "Runoff":
+            fuente = (f"Runoff = runoff depth produced by {donde} (area-weighted, AnnAGNPS_SIM_Insitu_Soil_Moisture_Daily_"
+                      "Cell_Data.csv). It is not the streamflow at the watershed outlet (baseflow, reach losses): "
+                      "see Outlet Excel.")
+        else:
+            fuente = (f"Yield of {donde} (event yield files, mass). It is not what reaches the watershed outlet "
+                      "(part is deposited on the way): see Outlet Excel.")
+        return textwrap.fill(que, 95) + "\n" + textwrap.fill(fuente, 95)
+
     def output_month(self):
         #Método para que aparezca por mes de lo que se esté pidiendo (escorrentía, erosión o nutrientes)
         #Si no se ha elegido la carpeta correcta entonces que pare el código
@@ -9553,12 +9656,14 @@ class qannagnps():
             result['RSS'] = result['RSS_Ponderado'] / result['Drainage']
             df_graph = result[['Fecha', 'Runoff', 'RSS']]
             df_graph.set_index('Fecha', inplace=True)
-            df_graph = df_graph.resample(FREQ_MES).sum()
-            df_graph = df_graph.groupby(df_graph.index.month).sum()
         else:
             df_graph = df.groupby(df.index).sum(numeric_only=True)
-            df_graph = df_graph.resample(FREQ_MES).sum()
-            df_graph = df_graph.groupby(df_graph.index.month).sum()
+        #Total de cada mes de cada año y luego SUMA de todos los años (no la media): se explica bajo el eje X
+        fechas = df_graph.index
+        df_graph = df_graph.resample(FREQ_MES).sum()
+        conteo = df_graph.groupby(df_graph.index.month).size()
+        df_graph = df_graph.groupby(df_graph.index.month).sum()
+        nota = self.nota_grafico_agregado(fechas, "month", conteo)
         #Nombre de cada mes que haya en el periodo (antes se ponían siempre los 12 y fallaba con periodos más cortos)
         nombres_mes = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
         df_graph.index = [nombres_mes[int(m) - 1] for m in df_graph.index]
@@ -9572,16 +9677,16 @@ class qannagnps():
             bar0 = ax0.bar(df_graph.index, df_graph['Runoff'] ,color='tab:blue', alpha=1, label='Runoff')
             bar1=ax1.bar(df_graph.index, df_graph['RSS'] ,color='tab:red', alpha=0.8, label='Rainfall + Snowfall + Snowmelt + Irrigation')
             #Labels de los ejes
-            ax0.set_xlabel("Month",size = 15,family="arial",weight = "bold",color = "black")
-            ax0.set_ylabel("Runoff (mm)",size = 15,family="arial",weight = "bold",color = "black")
-            ax1.set_ylabel("Rainfall + Snowfall + Snowmelt + Irrigation (mm)",size = 15,family="arial",weight = "bold",color = "black")
+            ax0.set_xlabel("Month\n\n" + nota,size = 15,family="arial",weight = "bold",color = "black")
+            ax0.set_ylabel("Runoff (mm, sum of all years)",size = 15,family="arial",weight = "bold",color = "black")
+            ax1.set_ylabel("Rainfall + Snowfall + Snowmelt + Irrigation (mm, sum of all years)",size = 15,family="arial",weight = "bold",color = "black")
             #Cambiar límites de los ejes
             ax0.set_ylim(ax0.get_ylim()[0],ax0.get_ylim()[1]*1.98)
             ax1.set_ylim(ax1.get_ylim()[0],ax1.get_ylim()[1]*1.98)
             #Fuente del eje
             ax0.tick_params(axis = "both",colors = "black",labelsize = 11)
             ax1.tick_params(axis = "both",colors = "black",labelsize = 11)
-            #Separador de miles de eje y 
+            #Separador de miles de eje y
             def format_with_commas(x, pos):
                 return f'{x:,.0f}'
             ax0.yaxis.set_major_formatter(FuncFormatter(format_with_commas))
@@ -9616,13 +9721,13 @@ class qannagnps():
             #Se crean los dibujos
             bar0 = ax0.bar(df_graph.index, df_graph ,color='tab:blue', alpha=1, label=f'{self.data_type} yield ')
             #Labels de los ejes
-            ax0.set_xlabel("Month",size = 15,family="arial",weight = "bold",color = "black")
+            ax0.set_xlabel("Month\n\n" + nota,size = 15,family="arial",weight = "bold",color = "black")
             if self.data_type == "Gully" or self.data_type == "Pond" or self.data_type == "Sheet & Rill":
-                ax0.set_ylabel(f"{self.data_type} yield (Mg)",size = 15,family="arial",weight = "bold",color = "black")
+                ax0.set_ylabel(f"{self.data_type} yield (Mg, sum of all years)",size = 15,family="arial",weight = "bold",color = "black")
             elif self.data_type == "Subtotal":
-                ax0.set_ylabel(f"Total yield (Mg)",size = 15,family="arial",weight = "bold",color = "black")
+                ax0.set_ylabel(f"Total yield (Mg, sum of all years)",size = 15,family="arial",weight = "bold",color = "black")
             else:
-                ax0.set_ylabel(f"{self.data_type} yield (kg)",size = 15,family="arial",weight = "bold",color = "black")
+                ax0.set_ylabel(f"{self.data_type} yield (kg, sum of all years)",size = 15,family="arial",weight = "bold",color = "black")
             #Fuente del eje
             ax0.tick_params(axis = "both",colors = "black",labelsize = 11)
             #Separador de miles de eje y 
@@ -9648,12 +9753,15 @@ class qannagnps():
             titulo = f"Cell {self.cell}"
         else:
             titulo = "all cells"
-        if self.data_type == "Gully" or self.data_type == "Pond" or self.data_type == "Sheet & Rill":
-            plt.title(f"{self.data_type} erosion yield per month in {titulo}", y=1.05, fontsize=16)
+        #Antes, en Runoff salía "Runoff yield per month": ahora dice qué es y que es la suma de todos los años
+        if self.data_type == "Runoff":
+            plt.title(f"Runoff and water inputs per month in {titulo} (sum of all years)", y=1.05, fontsize=16)
+        elif self.data_type == "Gully" or self.data_type == "Pond" or self.data_type == "Sheet & Rill":
+            plt.title(f"{self.data_type} erosion yield per month in {titulo} (sum of all years)", y=1.05, fontsize=16)
         elif self.data_type == "Subtotal":
-            plt.title(f"Total erosion yield per month in {titulo}", y=1.05, fontsize=16)
+            plt.title(f"Total erosion yield per month in {titulo} (sum of all years)", y=1.05, fontsize=16)
         else:
-            plt.title(f"{self.data_type} yield per month in {titulo}", y=1.05, fontsize=16)
+            plt.title(f"{self.data_type} yield per month in {titulo} (sum of all years)", y=1.05, fontsize=16)
         #Se enseña en una ventana del plugin (antes se guardaba como PNG en la carpeta de outputs y se abría
         #con el visor de imágenes de Windows); se guarda solo si el usuario quiere, con Print Plot
         self.mostrar_grafico_output(plt.gcf(), f"Month_{self.data_type}")
@@ -9678,12 +9786,11 @@ class qannagnps():
             result['RSS'] = result['RSS_Ponderado'] / result['Drainage']
             df_graph = result[['Fecha', 'Runoff', 'RSS']]
             df_graph.set_index('Fecha', inplace=True)
-            df_graph = df_graph.resample(FREQ_ANIO).sum()
-            df_graph = df_graph.groupby(df_graph.index.year).sum()
         else:
             df_graph = df.groupby(df.index).sum(numeric_only=True)
-            df_graph = df_graph.resample(FREQ_ANIO).sum()
-            df_graph = df_graph.groupby(df_graph.index.year).sum()
+        nota = self.nota_grafico_agregado(df_graph.index, "year")
+        df_graph = df_graph.resample(FREQ_ANIO).sum()
+        df_graph = df_graph.groupby(df_graph.index.year).sum()
         df_graph.index = [str(x) for x in df_graph.index]
         #Se crea el gráfico
         if self.data_type == "Runoff":
@@ -9695,7 +9802,7 @@ class qannagnps():
             bar0 = ax0.bar(df_graph.index, df_graph['Runoff'] ,color='tab:blue', alpha=1, label='Runoff')
             bar1=ax1.bar(df_graph.index, df_graph['RSS'] ,color='tab:red', alpha=0.8, label='Rainfall + Snowfall + Snowmelt + Irrigation')
             #Labels de los ejes
-            ax0.set_xlabel("Year",size = 15,family="arial",weight = "bold",color = "black")
+            ax0.set_xlabel("Year\n\n" + nota,size = 15,family="arial",weight = "bold",color = "black")
             ax0.set_ylabel("Runoff (mm)",size = 15,family="arial",weight = "bold",color = "black")
             ax1.set_ylabel("Rainfall + Snowfall + Snowmelt + Irrigation (mm)",size = 15,family="arial",weight = "bold",color = "black")
             #Cambiar límites de los ejes
@@ -9745,7 +9852,7 @@ class qannagnps():
             #Se crean los dibujos
             bar0 = ax0.bar(df_graph.index, df_graph ,color='tab:blue', alpha=1, label=f'{self.data_type} yield ')
             #Labels de los ejes
-            ax0.set_xlabel("Year",size = 15,family="arial",weight = "bold",color = "black")
+            ax0.set_xlabel("Year\n\n" + nota,size = 15,family="arial",weight = "bold",color = "black")
             if self.data_type == "Gully" or self.data_type == "Pond" or self.data_type == "Sheet & Rill":
                 ax0.set_ylabel(f"{self.data_type} yield (Mg)",size = 15,family="arial",weight = "bold",color = "black")
             elif self.data_type == "Subtotal":
@@ -9820,12 +9927,20 @@ class qannagnps():
                 if inicio<= fecha < fin:
                     return estacion
             return "4"
-        
+        #Cuántas veces aparece cada estación en el periodo (el invierno de diciembre a marzo cuenta como uno solo)
+        fechas = pd.DatetimeIndex(df_graph.index)
+        claves = pd.DataFrame({"e": [estacion(x) for x in fechas],
+                               "a": [x.year - 1 if (estacion(x) == "4" and x.month <= 3) else x.year for x in fechas]})
+        conteo = claves.drop_duplicates().groupby("e").size()
+        nota = self.nota_grafico_agregado(fechas, "season", conteo)
+        #Nombre de cada estación que haya (antes se ponían siempre las 4 y fallaba si faltaba alguna)
+        nombres_estacion = {"1": "Spring", "2": "Summer", "3": "Autumn", "4": "Winter"}
+
         #Se crea el gráfico
         if self.data_type == "Runoff":
             df_graph["Estacion"] = [estacion(x) for x in df_graph.index]
             df_graph = df_graph.groupby(df_graph.Estacion).sum()
-            df_graph.index = ["Spring","Summer","Autumn","Winter"]
+            df_graph.index = [nombres_estacion[e] for e in df_graph.index]
             plt.rcParams["figure.figsize"] = [10, 8]
             fig = plt.figure()
             ax0 = plt.subplot()
@@ -9834,9 +9949,9 @@ class qannagnps():
             bar0 = ax0.bar(df_graph.index, df_graph['Runoff'] ,color='tab:blue', alpha=1, label='Runoff')
             bar1=ax1.bar(df_graph.index, df_graph['RSS'] ,color='tab:red', alpha=0.8, label='Rainfall + Snowfall + Snowmelt + Irrigation')
             #Labels de los ejes
-            ax0.set_xlabel("Season",size = 15,family="arial",weight = "bold",color = "black")
-            ax0.set_ylabel("Runoff (mm)",size = 15,family="arial",weight = "bold",color = "black")
-            ax1.set_ylabel("Rainfall + Snowfall + Snowmelt + Irrigation (mm)",size = 15,family="arial",weight = "bold",color = "black")
+            ax0.set_xlabel("Season\n\n" + nota,size = 15,family="arial",weight = "bold",color = "black")
+            ax0.set_ylabel("Runoff (mm, sum of all years)",size = 15,family="arial",weight = "bold",color = "black")
+            ax1.set_ylabel("Rainfall + Snowfall + Snowmelt + Irrigation (mm, sum of all years)",size = 15,family="arial",weight = "bold",color = "black")
             #Cambiar límites de los ejes
             ax0.set_ylim(ax0.get_ylim()[0],ax0.get_ylim()[1]*1.98)
             ax1.set_ylim(ax1.get_ylim()[0],ax1.get_ylim()[1]*1.98)
@@ -9873,7 +9988,7 @@ class qannagnps():
                 titulo = f"Cell {self.cell}"
             else:
                 titulo = "all cells"
-            plt.title(f"Runoff and water inputs per season in {titulo}", y=1.05, fontsize=16)
+            plt.title(f"Runoff and water inputs per season in {titulo} (sum of all years)", y=1.05, fontsize=16)
             #Se enseña en una ventana del plugin (antes se guardaba como PNG en la carpeta de outputs y se abría
             #con el visor de imágenes de Windows); se guarda solo si el usuario quiere, con Print Plot
             self.mostrar_grafico_output(plt.gcf(), f"Season_{self.data_type}")
@@ -9882,20 +9997,20 @@ class qannagnps():
             numeric_columns = df_graph.select_dtypes(include='number')
             df_graph["Estacion"] = [estacion(x) for x in df_graph.Fecha]
             df_graph = df_graph.groupby('Estacion')[numeric_columns.columns].sum()
-            df_graph.index = ["Spring","Summer","Autumn","Winter"]
+            df_graph.index = [nombres_estacion[e] for e in df_graph.index]
             plt.rcParams["figure.figsize"] = [10, 8]
             fig = plt.figure()
             ax0 = plt.subplot()
             #Se crean los dibujos
             bar0 = ax0.bar(df_graph.index, df_graph["Yield"] ,color='tab:blue', alpha=1, label=f'{self.data_type} yield ')
             #Labels de los ejes
-            ax0.set_xlabel("Season",size = 15,family="arial",weight = "bold",color = "black")
+            ax0.set_xlabel("Season\n\n" + nota,size = 15,family="arial",weight = "bold",color = "black")
             if self.data_type == "Gully" or self.data_type == "Pond" or self.data_type == "Sheet & Rill":
-                ax0.set_ylabel(f"{self.data_type} yield (Mg)",size = 15,family="arial",weight = "bold",color = "black")
+                ax0.set_ylabel(f"{self.data_type} yield (Mg, sum of all years)",size = 15,family="arial",weight = "bold",color = "black")
             elif self.data_type == "Subtotal":
-                ax0.set_ylabel(f"Total yield (Mg)",size = 15,family="arial",weight = "bold",color = "black")
+                ax0.set_ylabel(f"Total yield (Mg, sum of all years)",size = 15,family="arial",weight = "bold",color = "black")
             else:
-                ax0.set_ylabel(f"{self.data_type} yield (kg)",size = 15,family="arial",weight = "bold",color = "black")
+                ax0.set_ylabel(f"{self.data_type} yield (kg, sum of all years)",size = 15,family="arial",weight = "bold",color = "black")
             #Fuente del eje
             ax0.tick_params(axis = "both",colors = "black",labelsize = 11)
             #Separador de miles de eje y 
@@ -9922,11 +10037,11 @@ class qannagnps():
             else:
                 titulo = "all cells"
             if self.data_type == "Gully" or self.data_type == "Pond" or self.data_type == "Sheet & Rill":
-                plt.title(f"{self.data_type} erosion yield per season in {titulo}", y=1.05, fontsize=16)
+                plt.title(f"{self.data_type} erosion yield per season in {titulo} (sum of all years)", y=1.05, fontsize=16)
             elif self.data_type == "Subtotal":
-                plt.title(f"Total erosion yield per season in {titulo}", y=1.05, fontsize=16)
+                plt.title(f"Total erosion yield per season in {titulo} (sum of all years)", y=1.05, fontsize=16)
             else:
-                plt.title(f"{self.data_type} yield per season in {titulo}", y=1.05, fontsize=16)
+                plt.title(f"{self.data_type} yield per season in {titulo} (sum of all years)", y=1.05, fontsize=16)
             #Se enseña en una ventana del plugin (antes se guardaba como PNG en la carpeta de outputs y se abría
             #con el visor de imágenes de Windows); se guarda solo si el usuario quiere, con Print Plot
             self.mostrar_grafico_output(plt.gcf(), f"Season_{self.data_type}")
@@ -11299,21 +11414,17 @@ class qannagnps():
 
         #Empezar desde el ejemplo de AnnAGNPS: rellena los ficheros que faltan con los de la cuenca de ejemplo
         self.boton_ejemplo = QtWidgets.QPushButton(" Start from example...")
-        self.boton_ejemplo.setIcon(QIcon(os.path.join(self.plugin_directory, "images", "documentation.svg")))
+        #El mismo icono que el botón del ejemplo de About y de Preprocessing
+        self.boton_ejemplo.setIcon(QIcon(os.path.join(self.plugin_directory, "images", "watershed.svg")))
         self.boton_ejemplo.setIconSize(QSize(16,16))
         self.boton_ejemplo.setToolTip("Fill the files that are not set yet with the ones of the AnnAGNPS example watershed "
                                       "(Ohio, USA): soils, management, crops, climate, simulation... Then change them with "
                                       "the table button so they fit your watershed.")
-        dlg.hl_proc_otros.insertWidget(0, self.boton_ejemplo)
-        #"All AnnAGNPS input files (advanced)" en su propia fila debajo: los tres botones en una fila no cabían en
-        #una ventana estrecha (la tarjeta baja a 430 px) y Qt encogía este, cortando su texto
-        dlg.hl_proc_otros.removeWidget(dlg.pb_ann)
-        fila_avanzado = QHBoxLayout()
-        fila_avanzado.setSpacing(4)
-        fila_avanzado.addWidget(dlg.pb_ann)
-        fila_avanzado.addStretch(1)
-        padre = dlg.hl_proc_otros.parent()
-        padre.insertLayout(padre.indexOf(dlg.hl_proc_otros) + 1, fila_avanzado)
+        #Arriba del todo de la pestaña, como en Preprocessing (antes estaba abajo, en "Other files")
+        fila_ejemplo = QHBoxLayout()
+        fila_ejemplo.addWidget(self.boton_ejemplo)
+        fila_ejemplo.addStretch(1)
+        dlg.verticalLayout_14.insertLayout(0, fila_ejemplo)
         for boton in (self.boton_ejemplo, dlg.pb_ann, dlg.pb_import_master):
             boton.setMinimumWidth(boton.sizeHint().width())
         self.apply_flat_icon_style([self.boton_ejemplo])
@@ -11767,12 +11878,11 @@ class qannagnps():
     def empezar_desde_ejemplo(self, sin_preguntar=False):
         """'Start from example': copies the input files of the AnnAGNPS example watershed (example_data, Ohio, USA)
         to Processing_inputs of the project and sets the ones that are not set yet. The files already set are not
-        changed, and the watershed files (cells, reaches...) only if the user asks for them. sin_preguntar: called
+        changed. The empty watershed files (cells, reaches...) come from the TopAGNPS results of Preprocessing if the
+        project has them; otherwise they are the example ones (box ticked by default in the question). sin_preguntar: called
         from the example of the About tab (already confirmed there), which keeps the TopAGNPS watershed files"""
+        #Basta con el directorio y el nombre: las carpetas del proyecto se crean al copiar (como en Preprocessing)
         self.comprobar_proyecto_elegido()
-        if not os.path.isdir(self.direccion):
-            raise AvisoUsuario("Create or load the project first (About tab): the example files are copied to its "
-                               "Processing_inputs folder.")
         origen = os.path.join(self.plugin_directory, "example_data", "OH_AGNPS_Example_Watershed")
         maestro = os.path.join(origen, "annagnps_master.csv")
         if not os.path.isfile(maestro):
@@ -11788,9 +11898,22 @@ class qannagnps():
         otras = [e for e in ENTRADAS_PROCESAMIENTO if e.seccion in ficheros and not e.topagnps]
         tarjetas = {e.tarjeta or "simulation" for e in otras if e.obligatorio and vacia(e)}
         resto = [e for e in otras if vacia(e) and (e.tarjeta or "simulation") in tarjetas]
-        #Cuenca del ejemplo (solo si el usuario la pide): sustituye las vacías y las de TopAGNPS, no ficheros propios
+        #Cuenca del ejemplo: sustituye las vacías y las de TopAGNPS, no ficheros propios
         de_cuenca = [e for e in ENTRADAS_PROCESAMIENTO if e.seccion in ficheros and e.topagnps
                      and (vacia(e) or getattr(self.inputs, e.topagnps).isChecked())]
+        #Celdas, tramos... vacíos: salen de Preprocessing (las salidas de TopAGNPS del proyecto) si ya las hay; si no,
+        #por defecto se usan las del ejemplo (sin ellas no se puede ejecutar AnnAGNPS)
+        cuenca_vacia = [e for e in de_cuenca if vacia(e)]
+        hay_topagnps = os.path.isfile(os.path.join(self.direccion, "Preprocessing_outputs", "AnnAGNPS_Cell_Data_Section.csv"))
+        #Las que TopAGNPS ha creado (los mismos nombres que file_input con TEXTO_TOPAGNPS)
+        try:
+            nombres_top = {"Cell Data": "AnnAGNPS_Cell_Data_Section.csv", "Reach Data": "AnnAGNPS_Reach_Data_Section.csv",
+                           "Ephemeral Gully Data": self.ephemeral_gully_file(),
+                           "Wetland Data": "AnnAGNPS_Wetland_Data_Section.csv", "Riparian Buffer Data": self.riparian_file()}
+        except Exception:
+            nombres_top = {"Cell Data": "AnnAGNPS_Cell_Data_Section.csv", "Reach Data": "AnnAGNPS_Reach_Data_Section.csv"}
+        de_topagnps = [e for e in cuenca_vacia if hay_topagnps and nombres_top.get(e.seccion)
+                       and os.path.isfile(os.path.join(self.direccion, "Preprocessing_outputs", nombres_top[e.seccion]))]
         if not resto and not de_cuenca:
             if not sin_preguntar:
                 self.warning_message("All the required files are already set, so the example files are not needed: "
@@ -11806,10 +11929,18 @@ class qannagnps():
             "alfalfa rotations, its soils, daily climate of 1980-2010 and a simulation of 2006-2010.\n\n"
             f"{len(resto)} files would be set" + (": " + ", ".join(e.etiqueta for e in resto) if resto else "")
             + ". They are copied to the Processing_inputs folder of the project; the files already set are not changed.\n\n"
-            "Then change them with the table button so they fit your watershed: the cards tell you, for example, "
+            + (("The watershed files (" + ", ".join(e.etiqueta.lower() for e in de_topagnps) + ") will be the ones "
+                "TopAGNPS created in Preprocessing for this project.\n\n") if de_topagnps else "")
+            + (("The watershed files (" + ", ".join(e.etiqueta.lower() for e in cuenca_vacia) + ") will be the ones of "
+                "the example: this project has no TopAGNPS results yet (Preprocessing). Untick the box below to leave "
+                "them empty and create them later with TopAGNPS.\n\n") if cuenca_vacia and not hay_topagnps else "")
+            + "Then change them with the table button so they fit your watershed: the cards tell you, for example, "
             "which soils or management fields used by your cells are missing.")
-        casilla = QCheckBox("Also use the example cells, reaches and gullies instead of the TopAGNPS ones "
-                            "(to run the whole example as it is)")
+        casilla = QCheckBox("Use the watershed files of the example" + (" instead of the TopAGNPS ones" if hay_topagnps else ""))
+        casilla.setToolTip("Cells, reaches, ephemeral gullies, wetlands and riparian buffers of the example watershed"
+                           + (", to run the whole example as it is." if hay_topagnps else "."))
+        #Sin resultados de TopAGNPS, por defecto los del ejemplo (desde About no: allí la cuenca la crea TopAGNPS)
+        casilla.setChecked(not hay_topagnps and bool(cuenca_vacia) and not sin_preguntar)
         if de_cuenca:
             caja.setCheckBox(casilla)
         caja.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
@@ -11818,10 +11949,22 @@ class qannagnps():
         if not sin_preguntar and caja.exec() != QMessageBox.StandardButton.Ok:
             return
         entradas = list(resto)
+        if casilla.isChecked() or sin_preguntar:
+            de_topagnps = []
         if casilla.isChecked():
             for e in de_cuenca:
                 getattr(self.inputs, e.topagnps).setChecked(False)
             entradas += de_cuenca
+        elif de_topagnps:
+            #Las salidas de Preprocessing: casilla TopAGNPS de cada fichero vacío que TopAGNPS haya creado
+            for e in de_topagnps:
+                getattr(self.inputs, e.topagnps).setChecked(True)
+            self.sincronizar_casilla_topagnps()
+        if not entradas and de_topagnps:
+            self.actualizar_tarjetas_procesamiento()
+            self.warning_message("Watershed files set from the TopAGNPS results of Preprocessing: "
+                                 + ", ".join(e.etiqueta for e in de_topagnps) + ".", tipo="success")
+            return []
         if not entradas:
             if not sin_preguntar:
                 self.warning_message("Nothing was changed: the required files are already set. Tick the box to use the "
@@ -11849,6 +11992,8 @@ class qannagnps():
         self.campos_proc_editados.clear()
         self.actualizar_tarjetas_procesamiento()
         texto = (f"{len(copiados)} example files set in Processing_inputs: " + ", ".join(e.etiqueta for e in copiados) + ".")
+        if de_topagnps:
+            texto += ("\n\nFrom the TopAGNPS results of Preprocessing: " + ", ".join(e.etiqueta for e in de_topagnps) + ".")
         if renombrados:
             texto += ("\n\nThere was already a different file with the same name, so these were copied with another "
                       "name: " + ", ".join(renombrados) + ".")
