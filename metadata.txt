@@ -7,7 +7,7 @@ name=QAnnAGNPS
 qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 description=AnnAGNPS in QGIS: build, run, calibrate and compare watershed models of runoff, soil erosion and diffuse pollution (sediment, nutrients, pesticides)
-version=2.3.0
+version=2.4.0
 author=Iñigo Barberena Ruiz
 email=inigo.barberena@unavarra.es
 
@@ -33,7 +33,11 @@ repository=https://github.com/Inigobarbe/QAnnAGNPS
 
 hasProcessingProvider=no
 # Changelog:
-changelog=2.3.0
+changelog=2.4.0
+  - New "Identifiability results" button in the Calibration tab to open the results of an identifiability analysis at any time
+  - The identifiability results window now always opens when an analysis finishes
+  - Clearer identifiability results: readable values, parameters sorted by influence, labels that don't overlap in the graph
+  2.3.0
   - Calibration: new option "Apply to this project" keeps the calibrated values in the project, ready to execute again or create scenarios
   - Sensitivity, OAT, calibration and identifiability only list the parameters the selected project has
   - Much faster watershed check after clicking the outlet on large DEMs

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <!-- Resultados de identificabilidad: influencia de cada parámetro en la métrica, de mayor a menor; el primero destaca -->
+  <path d="M4 3 V28 H29" fill="none" stroke="#5b6b7b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="7" y="6" width="4.2" height="20" rx="0.8" fill="#0066ff"/>
+  <rect x="13" y="13" width="4.2" height="13" rx="0.8" fill="#87aade"/>
+  <rect x="19" y="18" width="4.2" height="8" rx="0.8" fill="#c3ccd4"/>
+  <rect x="25" y="22" width="3.4" height="4" rx="0.8" fill="#c3ccd4"/>
+</svg>

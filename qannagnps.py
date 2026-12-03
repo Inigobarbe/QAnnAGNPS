@@ -2311,6 +2311,8 @@ class qannagnps():
         #Open identifiability analysis dialog (its parameter list is (re)built on every open,
         #since self.dic_name_column can only be built further down in initGui)
         self.dlg.identifiability.clicked.connect(lambda: (self.search_identifiability_input(), self.dlg_identifiability.show()))
+        #Open identifiability analysis results (before, its window only appeared when an analysis finished)
+        self.dlg.identifiability_results.clicked.connect(self.abrir_resultados_identificabilidad)
         
         #Show inputs in sensitivity analysis dialog
         self.sensitivity_dialog.Spatial.clicked.connect(lambda _,b = "Spatial":self.annagnps_inputs(b))
@@ -5301,6 +5303,7 @@ class qannagnps():
             self.dlg.calibration: "Open the calibration",
             self.dlg.calibration_results: "Open the results of a calibration",
             self.dlg.identifiability: "Open the identifiability analysis",
+            self.dlg.identifiability_results: "Open the results of an identifiability analysis",
             self.dlg.sensitivity: "Open the global sensitivity analysis (Sobol / Morris)",
             self.dlg.results_sensitivity: "Open the results of a sensitivity analysis",
             self.dlg.oat: "Open the one-at-a-time sensitivity analysis",
@@ -10562,6 +10565,7 @@ class qannagnps():
         self.oat_dialog.delete_row.setIcon(QIcon(os.path.join(self.plugin_directory, "images/remove.svg")))
         #Identifiability analysis
         self.dlg.identifiability.setIcon(QIcon(os.path.join(self.plugin_directory, "images/analysis_identifiability.svg")))
+        self.dlg.identifiability_results.setIcon(QIcon(os.path.join(self.plugin_directory, "images/results_identifiability.svg")))
         #Calibration
         self.dlg.calibration.setIcon(QIcon(os.path.join(self.plugin_directory, "images/analysis_calibration.svg")))
         self.dlg.calibration_results.setIcon(QIcon(os.path.join(self.plugin_directory, "images/results_calibration.svg")))
@@ -10588,6 +10592,7 @@ class qannagnps():
             self.dlg.sensitivity,self.dlg.identifiability,self.dlg.calibration,
             self.dlg.results_sensitivity,self.dlg.calibration_results,self.dlg.scenario,
             self.dlg.button_technical_documentation,self.dlg.oat,self.dlg.results_oat,
+            self.dlg.identifiability_results,
         ])
 
 
@@ -19267,7 +19272,7 @@ class qannagnps():
         #Pestañas Sensitivity, Calibration y Scenario: botones de lanzar del mismo tamaño y alineados en una columna
         #(cada fila es etiqueta + botón, así que todas las etiquetas de una pestaña llevan el ancho de la más larga)
         for grupo in [[dlg.sensitivity,dlg.results_sensitivity,dlg.oat,dlg.results_oat],
-                      [dlg.calibration,dlg.calibration_results,dlg.identifiability],[dlg.scenario]]:
+                      [dlg.calibration,dlg.calibration_results,dlg.identifiability,dlg.identifiability_results],[dlg.scenario]]:
             etiquetas = []
             for boton in grupo:
                 boton.setFixedSize(40,30)
@@ -22841,8 +22846,30 @@ class qannagnps():
 
         self.dlg_identifiability_progress.close()
 
+        #La ventana de resultados se abre al cambiar la ruta: si era la misma de un análisis anterior (mismo nombre de
+        #fichero) no cambiaba y la ventana no aparecía. Se vacía antes para que se abra siempre
+        self.dlg_results_identifiability.results.setText("")
         self.dlg_results_identifiability.results.setText(path)
         self.warning_message("Success in the identifiability analysis",tipo="success")
+
+    def abrir_resultados_identificabilidad(self):
+        """Opens the identifiability results window (button of the Calibration tab). If no results file is chosen
+        yet (or it no longer exists), the most recent one of the open project is shown, if there is one"""
+        dialogo = self.dlg_results_identifiability
+        if not os.path.isfile(dialogo.results.text()):
+            carpeta = os.path.join(self.dlg.project.text(), self.dlg.name_of_project.text(), "Identifiability_analysis")
+            informes = []
+            if self.dlg.project.text() and self.dlg.name_of_project.text() and os.path.isdir(carpeta):
+                informes = sorted((os.path.join(carpeta, f) for f in os.listdir(carpeta) if f.lower().endswith(".csv")),
+                                  key=os.path.getmtime, reverse=True)
+            if informes:
+                #Al cambiar la ruta se rellenan la tabla y el gráfico y se abre la ventana
+                dialogo.results.setText(informes[0])
+                return
+        else:
+            self.update_identifiability_results_graph()
+        dialogo.show()
+        dialogo.raise_()
 
 
     def browse_results_identifiability(self):
@@ -22891,27 +22918,56 @@ class qannagnps():
                                  "(the selected file can't be read)")
             return
 
-        #Sensitivity indices table (one row per parameter)
-        table = self.dlg_results_identifiability.table_results
-        table.setColumnCount(len(header))
-        table.setHorizontalHeaderLabels(header)
-        table.setRowCount(len(filas))
-        for r,fila in enumerate(filas):
-            for c,valor in enumerate(fila):
-                item = QTableWidgetItem(valor)
-                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                table.setItem(r,c,item)
+        def nombre_corto(nombre):
+            #"Curve Number Shift__cn_autumn" -> "CN shift: cn_autumn"; un parámetro repetido ("X__1") -> "X (2)"
+            base,_,resto = nombre.partition("__")
+            if not resto:
+                return nombre
+            if base == "Curve Number Shift":
+                return f"CN shift: {resto}"
+            return f"{base} ({int(resto)+1})" if resto.isdigit() else f"{base}: {resto}"
+
+        def texto_numero(valor):
+            #Números con 3 decimales (o notación científica si son muy pequeños/grandes) en vez del texto completo
+            #del csv, que no cabía en la celda ("0....")
+            try:
+                numero = float(valor)
+            except ValueError:
+                return valor
+            if numero.is_integer() and abs(numero) < 1e9:
+                return str(int(numero))
+            if numero == 0 or 1e-3 <= abs(numero) < 1e5:
+                return f"{numero:.3f}"
+            return f"{numero:.2e}"
+
+        def rellenar_tabla(tabla, cabecera, contenido, columnas_nombre=()):
+            tabla.setColumnCount(len(cabecera))
+            tabla.setHorizontalHeaderLabels([nombre_corto(h) for h in cabecera])
+            for c,h in enumerate(cabecera):
+                tabla.horizontalHeaderItem(c).setToolTip(h)
+            tabla.setRowCount(len(contenido))
+            for r,fila in enumerate(contenido):
+                for c,valor in enumerate(fila):
+                    es_nombre = c in columnas_nombre
+                    item = QTableWidgetItem(nombre_corto(valor) if es_nombre else texto_numero(valor))
+                    item.setToolTip(valor)
+                    item.setTextAlignment((Qt.AlignmentFlag.AlignLeft if es_nombre else Qt.AlignmentFlag.AlignRight)
+                                          | Qt.AlignmentFlag.AlignVCenter)
+                    tabla.setItem(r,c,item)
+            tabla.resizeColumnsToContents()
+
+        #Sensitivity indices table (one row per parameter), from the most to the least influential (mu* for
+        #Morris, ST for Sobol/FAST)
+        clave = next((h for h in ("mu_star","ST","S1") if h in header),None)
+        if clave is not None:
+            try:
+                filas = sorted(filas,key=lambda f: abs(float(f[header.index(clave)])),reverse=True)
+            except (ValueError,IndexError):
+                pass
+        rellenar_tabla(self.dlg_results_identifiability.table_results,header,filas,columnas_nombre=(0,))
 
         #Per-execution results table (one row per AnnAGNPS execution)
-        table_exec = self.dlg_results_identifiability.table_executions
-        table_exec.setColumnCount(len(exec_header))
-        table_exec.setHorizontalHeaderLabels(exec_header)
-        table_exec.setRowCount(len(exec_filas))
-        for r,fila in enumerate(exec_filas):
-            for c,valor in enumerate(fila):
-                item = QTableWidgetItem(valor)
-                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                table_exec.setItem(r,c,item)
+        rellenar_tabla(self.dlg_results_identifiability.table_executions,exec_header,exec_filas)
 
         #Graph: Sobol/FAST get a bar chart of S1 per parameter; Morris gets the same mu*/sigma
         #scatter (with monotonic/non-monotonic classification, error bars and 1:1 line) used in
@@ -22934,7 +22990,7 @@ class qannagnps():
                 idx_sigma = header.index("sigma")
                 idx_mu = header.index("mu")
                 idx_conf = header.index("mu_star_conf")
-                nombres = [f[0] for f in filas]
+                nombres = [nombre_corto(f[0]) for f in filas]
                 mu_star = [float(f[idx_mu_star]) for f in filas]
                 sigma = [float(f[idx_sigma]) for f in filas]
                 mu = [float(f[idx_mu]) for f in filas]
@@ -22953,29 +23009,68 @@ class qannagnps():
                         ax.errorbar(x,y,xerr=conf,color="maroon",ecolor="black",marker="o",capsize=5,
                             label="Monotonic" if add_label_monotonic else None)
                         add_label_monotonic = False
-                    ax.annotate("\n".join(textwrap.wrap(nombres[i],width=20,break_long_words=False)),
-                        (x,y),textcoords="offset points",xytext=(10,10),ha="center",fontweight="bold",fontsize=8)
 
                 maximo = max([mu_star[i]+mu_star_conf[i] for i in range(len(mu_star))]+sigma) if mu_star else 0
                 if maximo>0:
                     ax.plot([0,maximo*1.1],[0,maximo*1.1],color="red",linestyle="--")
                     ax.set_xlim(0,maximo*1.1)
                     ax.set_ylim(0,maximo*1.1)
-                legend = ax.legend(loc="lower center",bbox_to_anchor=(0.9,1.01),ncol=1,frameon=False)
-                legend.get_frame().set_alpha(0)
+                #Leyenda dentro del gráfico (abajo a la derecha, bajo la diagonal no hay puntos): antes iba encima
+                #y se montaba con el título
+                ax.legend(loc="lower right",frameon=True,framealpha=0.9,fontsize=8)
                 ax.set_xlabel(r"Mean of Elementary Effects ($\mu_{i}^{*}$)")
                 ax.set_ylabel(r"Standard Deviation of Elementary Effects ($\sigma_{i}$)")
                 ax.set_title(titulo, size=10, weight="bold", color="#2c3e50")
+                canvas.figure.subplots_adjust(left=0.1,right=0.97,top=0.92,bottom=0.1)
+                #Etiquetas sin solaparse: cada una se pone junto a su punto y, si choca con una ya colocada o se sale
+                #del gráfico, se prueba a la izquierda y más arriba/abajo, unida al punto con una línea fina cuando se ha
+                #movido. Se recolocan cada vez que cambia el tamaño del gráfico (dependen de la distancia en pantalla)
+                etiquetas = []
+                def colocar_etiquetas(_evento=None):
+                    while etiquetas:
+                        etiquetas.pop().remove()
+                    renderer = canvas.get_renderer()
+                    caja_ejes = ax.get_window_extent(renderer)
+                    colocadas = []
+                    for i in sorted(range(len(nombres)),key=lambda k: -sigma[k]):
+                        candidatas = [(lado,paso_y) for paso_y in [0,1,-1,2,-2,3,-3,4,-4,5,-5,6,-6] for lado in (1,-1)]
+                        for lado,paso_y in candidatas:
+                            etiqueta = ax.annotate(nombres[i],(mu_star[i],sigma[i]),textcoords="offset points",
+                                xytext=(8*lado,6+paso_y*11),ha="left" if lado>0 else "right",va="bottom",
+                                fontweight="bold",fontsize=8,
+                                arrowprops=dict(arrowstyle="-",color="#868e96",lw=0.6) if paso_y else None)
+                            caja = etiqueta.get_window_extent(renderer).expanded(1.04,1.2)
+                            dentro = (caja.x0 >= caja_ejes.x0 and caja.x1 <= caja_ejes.x1 and
+                                      caja.y0 >= caja_ejes.y0 and caja.y1 <= caja_ejes.y1)
+                            if dentro and not any(caja.overlaps(otra) for otra in colocadas):
+                                break
+                            etiqueta.remove()
+                        else:
+                            #Sin hueco: junto al punto, a la derecha
+                            etiqueta = ax.annotate(nombres[i],(mu_star[i],sigma[i]),textcoords="offset points",
+                                xytext=(8,6),ha="left",va="bottom",fontweight="bold",fontsize=8)
+                            caja = etiqueta.get_window_extent(renderer)
+                        colocadas.append(caja)
+                        etiquetas.append(etiqueta)
+                    if _evento is not None:
+                        canvas.draw_idle()
+                canvas.draw()
+                colocar_etiquetas()
+                if getattr(self,"conexion_etiquetas_identificabilidad",None) is not None:
+                    canvas.mpl_disconnect(self.conexion_etiquetas_identificabilidad)
+                self.conexion_etiquetas_identificabilidad = canvas.mpl_connect("resize_event",colocar_etiquetas)
             else: #Sobol / FAST
-                nombres = [f[0] for f in filas]
+                nombres = [nombre_corto(f[0]) for f in filas]
                 valores = [float(f[1]) for f in filas]
                 ax.bar(nombres, valores, color="#aecbe3", edgecolor="#3f6ea5")
                 ax.set_ylabel(header[1])
                 ax.set_title(titulo, size=10, weight="bold", color="#2c3e50")
                 ax.tick_params(axis="x", rotation=45, labelsize=8)
+                for etiqueta in ax.get_xticklabels():
+                    etiqueta.set_ha("right")
+                canvas.figure.subplots_adjust(bottom=0.35)
             canvas.figure.set_facecolor("#ffffff")
             ax.set_facecolor("#ffffff")
-            canvas.figure.subplots_adjust(bottom=0.35)
         except Exception:
             pass
 

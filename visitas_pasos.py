@@ -312,6 +312,10 @@ def pasos_calibration(p):
              "doesn't, many values fit equally well and calibrating it is pointless. This analysis shows which "
              "parameters are identifiable, so run it before calibrating to choose them.",
              objetivo=elementos(d, "label_41", "identifiability"), antes=ir),
+        paso("Identifiability results",
+             "Opens the results of an identifiability analysis: how much each parameter changes the fit, from the most "
+             "to the least identifiable. Without a file chosen, the latest analysis of the open project is shown.",
+             objetivo=elementos(d, "label_identifiability_results", "identifiability_results"), antes=ir),
     ]
 
 
