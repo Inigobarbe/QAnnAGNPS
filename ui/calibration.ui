@@ -188,6 +188,22 @@
              </widget>
             </item>
             <item row="5" column="0" colspan="2">
+             <widget class="QCheckBox" name="update_calibrated_project">
+              <property name="font">
+               <font>
+                <weight>75</weight>
+                <bold>true</bold>
+               </font>
+              </property>
+              <property name="toolTip">
+               <string>When the calibration finishes, replace the inputs and outputs of the selected project with those of the best-performing execution (in the saved project and in its working folder). Then you can execute it again with the calibrated values, look at its results or create a scenario from it, without loading another project.</string>
+              </property>
+              <property name="text">
+               <string>Apply to this project</string>
+              </property>
+             </widget>
+            </item>
+            <item row="6" column="0" colspan="2">
              <widget class="QCheckBox" name="save_calibrated_project">
               <property name="font">
                <font>
@@ -203,7 +219,7 @@
               </property>
              </widget>
             </item>
-            <item row="6" column="0" colspan="2">
+            <item row="7" column="0" colspan="2">
              <widget class="QLineEdit" name="calibrated_project_name">
               <property name="toolTip">
                <string>Name for the new project that will be created with the calibrated inputs and outputs.</string>
@@ -216,7 +232,7 @@
               </property>
              </widget>
             </item>
-            <item row="7" column="0">
+            <item row="8" column="0">
              <spacer name="verticalSpacer_2">
               <property name="orientation">
                <enum>Qt::Vertical</enum>
@@ -229,7 +245,7 @@
               </property>
              </spacer>
             </item>
-            <item row="8" column="1">
+            <item row="9" column="1">
              <widget class="QPushButton" name="accept">
               <property name="maximumSize">
                <size>

@@ -1071,20 +1071,31 @@ def cuenca_desde_salida(carpeta, x, y, pasadas_snap=2):
     valido = (df != 0) | (dc != 0)
     valido &= (destino_f >= 0) & (destino_f < filas) & (destino_c >= 0) & (destino_c < columnas)
     destino = np.where(valido, destino_f * columnas + destino_c, -1).ravel()
-    #Cuenca: celdas desde la salida hacia aguas arriba (las que vierten a una celda de la cuenca)
+    #Cuenca: celdas desde la salida hacia aguas arriba (las que vierten a una celda de la cuenca).
+    #Las celdas ordenadas por la celda a la que vierten, y para cada celda dónde empiezan en ese orden las que vierten
+    #a ella (desplazamientos): así las de aguas arriba se sacan por índice directo. Antes se buscaban con
+    #np.searchsorted en cada paso, y con DEM grandes (millones de celdas) tardaba 20-60 s tras clicar el outlet
+    total = filas * columnas
     orden = np.argsort(destino, kind="stable")
-    destinos_ordenados = destino[orden]
-    mascara = np.zeros(filas * columnas, dtype=bool)
-    pendientes = [fila * columnas + columna]
-    mascara[pendientes[0]] = True
-    while pendientes:
-        actuales = np.array(pendientes)
-        inicio = np.searchsorted(destinos_ordenados, actuales, side="left")
-        fin = np.searchsorted(destinos_ordenados, actuales, side="right")
-        nuevas = np.concatenate([orden[i:j] for i, j in zip(inicio, fin)]) if len(actuales) else np.array([], int)
+    sin_destino = int((destino < 0).sum())
+    desplazamientos = np.zeros(total + 1, dtype=np.int64)
+    desplazamientos[1:] = np.cumsum(np.bincount(destino[destino >= 0], minlength=total))
+    desplazamientos += sin_destino
+    mascara = np.zeros(total, dtype=bool)
+    actuales = np.array([fila * columnas + columna], dtype=np.int64)
+    mascara[actuales] = True
+    while actuales.size:
+        inicio = desplazamientos[actuales]
+        cuantas = desplazamientos[actuales + 1] - inicio
+        n = int(cuantas.sum())
+        if n == 0:
+            break
+        #Posiciones inicio[k] .. inicio[k]+cuantas[k]-1 de cada celda actual, todas juntas
+        posiciones = np.repeat(inicio - np.cumsum(cuantas) + cuantas, cuantas) + np.arange(n)
+        nuevas = orden[posiciones]
         nuevas = nuevas[~mascara[nuevas]]
         mascara[nuevas] = True
-        pendientes = list(nuevas)
+        actuales = nuevas
     mascara = mascara.reshape(filas, columnas)
     bordes = [nombre for nombre, toca in (("north", mascara[0].any()), ("south", mascara[-1].any()),
                                            ("west", mascara[:, 0].any()), ("east", mascara[:, -1].any())) if toca]
@@ -2369,6 +2380,13 @@ class qannagnps():
         self.dlg_identifiability.row_curve_number.currentTextChanged.connect(
             lambda text: self.dlg_identifiability.parameter.setText(f"Curve Number Shift__{text}" if text else "Curve Number Shift"))
         self.dlg_identifiability.accept.clicked.connect(self.run_identifiability_analysis)
+        #Las listas de parámetros dependen del proyecto elegido (parametros_del_proyecto): al cambiarlo se rehacen
+        for dialogo,combo,buscar in ((self.sensitivity_dialog,"project_sensitivity",self.search_sensitiviy_input),
+                                     (self.oat_dialog,"project_oat",self.search_oat_input),
+                                     (self.dlg_calibration,"project_calibration",self.search_calibration_input),
+                                     (self.dlg_identifiability,"project_identifiability",self.search_identifiability_input)):
+            getattr(dialogo,combo).currentTextChanged.connect(
+                lambda _texto,d=dialogo,b=buscar: self.refrescar_listas_parametros(d,b))
         #Relabel the sample-size field (M / Trajectories / N) and preview the total number of
         #executions, depending on the selected method - same mechanics as change_sensitivity_metod
         self.dlg_identifiability.sobol.toggled.connect(self.change_identifiability_metod)
@@ -18096,17 +18114,43 @@ class qannagnps():
         except:
             project_df = "nan"
         inputs,dic = self.category_inputs_dictionary()[section]
-        #Historically "Spatial" subcategories were always shown, unlike the other sections
-        check_presence = section != "Spatial"
+        #Solo los parámetros que tiene el proyecto (parametros_del_proyecto): antes los de Spatial salían siempre, aunque
+        #el proyecto no tuviera su control file
+        analisis = "calibration" if dlg is getattr(self,"dlg_calibration",None) else None
+        disponibles = self.parametros_del_proyecto(project, analisis) if project else None
         for nombre in inputs:
-            if (not check_presence) or self.check_if_input_present_in_master(nombre,project_df):
+            parametros = dic[nombre]+extra_parameters.get((section,nombre),[])
+            if disponibles is not None:
+                parametros = [p for p in parametros if p in disponibles]
+            elif section != "Spatial" and not self.check_if_input_present_in_master(nombre,project_df):
+                parametros = []
+            if parametros:
                 boton = QtWidgets.QPushButton(nombre, dlg.scrollAreaWidgetContents)
                 boton.setObjectName(nombre)
                 dlg.verticalLayout_2.addWidget(boton)
                 política_tamaño = QtWidgets.QSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding)
                 boton.setSizePolicy(política_tamaño)
                 self.estilo_boton_lista(boton)
-                boton.clicked.connect(lambda _, b = dic[nombre]+extra_parameters.get((section,nombre),[]): self.show_category_parameters(dlg,b,callback))
+                boton.clicked.connect(lambda _, b = parametros: self.show_category_parameters(dlg,b,callback))
+        if dlg.verticalLayout_2.count() == 0:
+            aviso = QtWidgets.QLabel(f"The project '{project}' has no {section} inputs that can be changed.",
+                                     dlg.scrollAreaWidgetContents)
+            aviso.setWordWrap(True)
+            aviso.setStyleSheet("color: #868e96; padding: 6px;")
+            dlg.verticalLayout_2.addWidget(aviso)
+
+    def refrescar_listas_parametros(self,dlg,buscar):
+        """When the project of an analysis dialog changes, its lists of subcategories/parameters (built for the
+        previous project) are emptied, and the search list is rebuilt for the new one"""
+        for layout in (dlg.verticalLayout_2,dlg.verticalLayout_3):
+            while layout.count():
+                child = layout.takeAt(0)
+                if child.widget():
+                    child.widget().deleteLater()
+        try:
+            buscar()
+        except Exception:
+            pass
 
     def show_category_parameters(self,dlg,parameters,callback):
         """Method shared by the sensitivity, calibration and identifiability dialogs: shows the
@@ -18156,11 +18200,44 @@ class qannagnps():
         
         if type(project_df) == str:
             return True
-        
-        if dictionary_master_file[fichero] in project_df.iloc[:, 0].values:
-            return True
-        else:
-            return False
+
+        #Que el apartado esté en el master Y tenga un fichero: una fila sin fichero es un input que el proyecto no tiene
+        return dictionary_master_file[fichero] in self.secciones_con_fichero_master(project_df)
+
+    @staticmethod
+    def secciones_con_fichero_master(project_df):
+        """Sections of an annagnps_master.csv (DataFrame) that have a file (non-empty second column)"""
+        return {str(seccion).strip() for seccion, fichero in zip(project_df.iloc[:, 0], project_df.iloc[:, 1])
+                if not pd.isna(fichero) and str(fichero).strip() not in ("", "nan")}
+
+    def parametros_del_proyecto(self, project, analysis=None):
+        """Names of self.dic_name_column that the saved project `project` actually has, for the parameter lists of
+        the sensitivity, calibration and identifiability dialogs: an AnnAGNPS input whose file isn't in its
+        annagnps_master.csv (e.g. no fertilizer application) or a TopAGNPS control file that isn't in its
+        Preprocessing_inputs (e.g. no AGWET.csv) isn't offered. None if the project can't be read (then everything
+        is offered, as before). Pixel Size isn't offered for calibration, which rejects it"""
+        carpeta = os.path.join(self.carpeta_guardar_proyectos, project)
+        try:
+            master = pd.read_csv(os.path.join(carpeta, "Processing_inputs", "annagnps_master.csv"),
+                                 encoding="ISO-8859-1", delimiter=",")
+            secciones = self.secciones_con_fichero_master(master)
+        except Exception:
+            return None
+        seccion_de_linea = {e.linea: e.seccion for e in ENTRADAS_PROCESAMIENTO}
+        carpeta_pre = os.path.join(carpeta, "Preprocessing_inputs")
+        ficheros_pre = {f.lower() for f in os.listdir(carpeta_pre)} if os.path.isdir(carpeta_pre) else set()
+        disponibles = set()
+        for nombre, datos in self.dic_name_column.items():
+            if datos[0] == "Spatial":
+                if datos[1].lower() in ficheros_pre and not (analysis == "calibration" and nombre == "Pixel Size"):
+                    disponibles.add(nombre)
+            else:
+                linea = datos[0].objectName() if hasattr(datos[0], "objectName") else ""
+                if seccion_de_linea.get(linea) in secciones:
+                    disponibles.add(nombre)
+        if analysis == "calibration" and "Ephemeral Gully Data" in secciones:
+            disponibles.add(EPHEMERAL_GULLY_WIDTH_PARAMETER)
+        return disponibles
         
         
         
@@ -18480,8 +18557,10 @@ class qannagnps():
                     child.widget().deleteLater()
         else:
             elementos = []
+            #Solo los parámetros que tiene el proyecto elegido (ver parametros_del_proyecto)
+            disponibles = self.parametros_del_proyecto(self.oat_dialog.project_oat.currentText())
             for i in self.dic_name_column.keys():
-                if texto.lower() in i.lower():
+                if texto.lower() in i.lower() and (disponibles is None or i in disponibles):
                     elementos.append(i)
             try: #if it doesnt find a name
                 while self.oat_dialog.verticalLayout_3.count():
@@ -22312,7 +22391,10 @@ class qannagnps():
         verticalLayout_3. Complements (does not replace) the Spatial/Watershed/General/Climate/
         Simulation category buttons wired to identifiability_inputs."""
         texto = str(self.dlg_identifiability.search.text())
-        elementos = [i for i in self.dic_name_column.keys() if texto.lower() in i.lower()]
+        #Solo los parámetros que tiene el proyecto elegido (ver parametros_del_proyecto)
+        disponibles = self.parametros_del_proyecto(self.dlg_identifiability.project_identifiability.currentText())
+        elementos = [i for i in self.dic_name_column.keys() if texto.lower() in i.lower()
+                     and (disponibles is None or i in disponibles)]
 
         while self.dlg_identifiability.verticalLayout_3.count():
             child = self.dlg_identifiability.verticalLayout_3.takeAt(0)
@@ -23038,6 +23120,54 @@ class qannagnps():
         return f" Calibrated project saved as '{nombre_final}'."
 
 
+    def apply_calibration_to_project(self):
+        """If the user checked "Apply calibrated values to this project", the inputs and outputs of the
+        best-performing execution (its Core_N folder, reserved by reserve_best_calibration_core) replace
+        those of the calibrated project itself: in the saved project and in its working folder (the one
+        that Execute and "New scenario" use). This way the calibrated model can be executed again, its
+        results viewed or a scenario created from it straight away, without loading another project.
+        Returns a short message for the final calibration message, or None if the option wasn't used."""
+        casilla = getattr(self.dlg_calibration,"update_calibrated_project",None)
+        if casilla is None or not casilla.isChecked():
+            return None
+        if not hasattr(self,'best_calibration_core'):
+            return " The project was NOT updated: no execution completed successfully."
+        snapshot = self.direccion_sensitivity+f"\\Core_{self.best_calibration_core}"
+        if not os.path.exists(snapshot):
+            return " The project was NOT updated: the best execution's working folder is missing."
+        proyecto = self.dlg_calibration.project_calibration.currentText()
+        #Solo cambian las entradas de AnnAGNPS (y sus resultados), salvo que se calibrara algún parámetro espacial
+        #(se ejecutó TopAGNPS en cada ejecución): entonces también las de preprocesamiento
+        carpetas = ["Processing_inputs","Processing_outputs"]
+        if getattr(self,"execute_preprocessing_calibration",False):
+            carpetas = ["Preprocessing_inputs","Preprocessing_outputs"] + carpetas
+        destinos = [os.path.join(self.carpeta_guardar_proyectos,proyecto)]
+        carpeta_trabajo = os.path.join(self.dlg.project.text(),proyecto)
+        if self.information_in_folder(Path(carpeta_trabajo)) and \
+           os.path.normcase(os.path.normpath(carpeta_trabajo)) != os.path.normcase(os.path.normpath(destinos[0])):
+            destinos.append(carpeta_trabajo)
+        try:
+            for destino in destinos:
+                for carpeta in carpetas:
+                    origen_carpeta = os.path.join(snapshot,carpeta)
+                    if not os.path.isdir(origen_carpeta):
+                        continue
+                    self.dlg_calibration_progress.set_status(f"Applying the calibrated values to '{proyecto}': {carpeta}...")
+                    QCoreApplication.processEvents()
+                    destino_carpeta = Path(destino)/carpeta
+                    destino_carpeta.mkdir(parents=True,exist_ok=True)
+                    #Igual que al cargar un proyecto: la carpeta queda exactamente como la de la mejor ejecución
+                    clear_folder_contents(destino_carpeta)
+                    shutil.copytree(origen_carpeta,destino_carpeta,dirs_exist_ok=True,
+                                    ignore=shutil.ignore_patterns("CSV_Output_Files"))
+        except Exception as e:
+            motivo = e.args[0][0][2] if isinstance(e, shutil.Error) and e.args and e.args[0] else str(e)
+            return (f" The project '{proyecto}' could NOT be updated with the calibrated values (a file may be open in "
+                    f"another program, e.g. Excel). Reason: {motivo}")
+        return (f" The project '{proyecto}' now has the calibrated values: execute it again or create a scenario "
+                "from it to use them.")
+
+
     def run_calibration_two(self,stopped_by_user=False):
         """Method to save the results of the calibration"""
         path = self.direccion_sensitivity + "\\"+self.dlg_calibration.file_save.text()
@@ -23061,6 +23191,8 @@ class qannagnps():
 
         #If requested, save a new project with the calibrated inputs/outputs
         aviso_proyecto_calibrado = self.save_calibrated_project() or ""
+        #If requested, the calibrated project itself gets the calibrated inputs/outputs
+        aviso_proyecto_calibrado += self.apply_calibration_to_project() or ""
 
         #Se cierra la barra de progreso
         self.dlg_calibration_progress.close()
@@ -23071,7 +23203,8 @@ class qannagnps():
         aviso_errores = f" {errores} execution(s) failed and were skipped along the way (see {Path(self.calibration_error_log_path).name})." if errores else ""
 
         #Mensaje final
-        hubo_avisos = bool(errores) or "NOT saved" in aviso_proyecto_calibrado
+        hubo_avisos = bool(errores) or "NOT saved" in aviso_proyecto_calibrado or "NOT updated" in aviso_proyecto_calibrado \
+                      or "could NOT be updated" in aviso_proyecto_calibrado
         if save_error is not None:
             self.warning_message(
                 f"The calibration finished, but the results file could not be saved.\n"
@@ -23501,8 +23634,10 @@ class qannagnps():
                     child.widget().deleteLater()
         else:
             elementos = []
+            #Solo los parámetros que tiene el proyecto elegido (ver parametros_del_proyecto)
+            disponibles = self.parametros_del_proyecto(self.sensitivity_dialog.project_sensitivity.currentText())
             for i in self.dic_name_column.keys():
-                if texto.lower() in i.lower():
+                if texto.lower() in i.lower() and (disponibles is None or i in disponibles):
                     elementos.append(i)
             try: #if it doesnt find a name
                 #Delete all elements of vertical layout of scroll area
@@ -23533,8 +23668,10 @@ class qannagnps():
                     child.widget().deleteLater()
         else:
             elementos = []
+            #Solo los parámetros que tiene el proyecto elegido (ver parametros_del_proyecto)
+            disponibles = self.parametros_del_proyecto(self.dlg_calibration.project_calibration.currentText(),"calibration")
             for i in list(self.dic_name_column.keys())+[EPHEMERAL_GULLY_WIDTH_PARAMETER]:
-                if texto.lower() in i.lower():
+                if texto.lower() in i.lower() and (disponibles is None or i in disponibles):
                     elementos.append(i)
             try: #if it doesnt find a name
                 #Delete all elements of vertical layout of scroll area

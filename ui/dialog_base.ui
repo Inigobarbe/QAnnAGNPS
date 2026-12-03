@@ -484,7 +484,7 @@ QPushButton:hover {
             <string notr="true">color: #6b7680;</string>
            </property>
            <property name="text">
-            <string>Version 2.2.0</string>
+            <string>Version 2.3.0</string>
            </property>
           </widget>
          </item>
