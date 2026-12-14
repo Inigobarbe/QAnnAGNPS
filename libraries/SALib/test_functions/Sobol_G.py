@@ -103,7 +103,7 @@ def _total_variance(a=None, alpha=None):
         alpha = np.ones_like(a)
 
     a = np.array(a)
-    return np.add(-1, np.product(1 + _partial_first_order_variance(a, alpha), axis=0))
+    return np.add(-1, np.prod(1 + _partial_first_order_variance(a, alpha), axis=0))
 
 
 def sensitivity_index(a, alpha=None):
@@ -116,6 +116,6 @@ def total_sensitivity_index(a, alpha=None):
 
     pv = _partial_first_order_variance(a, alpha)
     tv = _total_variance(a, alpha)
-    product_pv = np.product(1 + pv, axis=0)
+    product_pv = np.prod(1 + pv, axis=0)
 
     return np.divide(pv * np.divide(product_pv, 1 + pv.T), tv)

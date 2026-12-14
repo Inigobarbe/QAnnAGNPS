@@ -408,10 +408,10 @@ QPushButton:hover {
             <item>
              <widget class="QPushButton" name="pb_new_scenario">
               <property name="toolTip">
-               <string>Copy this project (inputs and TopAGNPS results) to a new project, to change some of its inputs (e.g. the fertilizer applied) and compare both in Scenario analysis</string>
+               <string>Copy a project of the working directory (inputs and TopAGNPS results) to a new project, to change some of its inputs (e.g. the fertilizer applied) and compare both in Scenario analysis. You choose which project it starts from (by default, the base project of the opened scenario)</string>
               </property>
               <property name="text">
-               <string>New scenario from this project…</string>
+               <string>New scenario…</string>
               </property>
              </widget>
             </item>
@@ -484,7 +484,7 @@ QPushButton:hover {
             <string notr="true">color: #6b7680;</string>
            </property>
            <property name="text">
-            <string>Version 2.4.0</string>
+            <string>Version 2.5.0</string>
            </property>
           </widget>
          </item>

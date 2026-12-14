@@ -105,9 +105,27 @@ QFrame#fila_escenario { border-radius: 6px; }
 QFrame#fila_escenario:hover { background-color: #f2f6fa; }
 QLabel#rama_escenario { color: #9aa5b1; }
 QLabel#detalle_escenario { color: #6b7785; font-size: 8.5pt; }
+QToolButton#color_escenario { border: 1px solid transparent; border-radius: 4px; padding: 1px; background: transparent; }
+QToolButton#color_escenario:hover { border-color: #3f6ea5; background-color: #ffffff; }
 """
 
-#Escenario creado con "New scenario from this project…" (qannagnps.nuevo_escenario): de qué proyecto sale y qué cambia
+#Colores que se ofrecen al pulsar la muestra de color de un escenario: los 10 automáticos (SCENARIO_PROJECT_COLORS de
+#qannagnps.py) y otros bien distintos entre sí. Para cualquier otro, "More colors…" abre el selector de Qt
+PALETA_ESCENARIOS = (
+    "#3f6ea5", "#e67e22", "#2ecc71", "#c0392b", "#8e44ad", "#16a085", "#d4ac0d", "#e84393",
+    "#607d8b", "#795548", "#1b2a6b", "#5dade2", "#0b6e4f", "#9ccc3a", "#f4d03f", "#ff6f61",
+    "#7b241c", "#d7a1f9", "#00bcd4", "#a04000", "#ff00aa", "#212121", "#9e9e9e", "#556b2f",
+)
+
+ESTILO_PALETA = """
+QToolButton#muestra_color { border: 2px solid transparent; border-radius: 5px; padding: 1px; background: transparent; }
+QToolButton#muestra_color:hover { border-color: #8a96a3; }
+QToolButton#muestra_color[actual="true"] { border-color: #1f3b5c; }
+QLabel#titulo_paleta { color: #1f3b5c; padding: 0px 2px 2px 2px; }
+QLabel#ayuda_paleta { color: #6b7785; font-size: 8pt; padding: 2px 2px 0px 2px; }
+"""
+
+#Escenario creado con "New scenario…" (qannagnps.nuevo_escenario): de qué proyecto sale y qué cambia
 FICHERO_ESCENARIO = "qannagnps_scenario.json"
 
 
@@ -198,14 +216,25 @@ def color_cambio(c, neutro=False):
     return VERDE if c < 0 else ROJO
 
 
-def icono_color(color, lado=14):
+def icono_color(color, lado=14, marca=False, circulo=False):
+    """Cuadrado redondeado (o círculo) del color; con marca, un punto blanco en el centro (color que ya usa otro
+    escenario)"""
     pixmap = QPixmap(lado, lado)
     pixmap.fill(Qt.GlobalColor.transparent)
     pintor = QPainter(pixmap)
     pintor.setRenderHint(QPainter.RenderHint.Antialiasing)
     pintor.setBrush(QColor(color))
-    pintor.setPen(Qt.PenStyle.NoPen)
-    pintor.drawRoundedRect(1, 1, lado - 2, lado - 2, 3, 3)
+    if circulo:
+        pintor.setPen(QColor(QColor(color).darker(130)))
+        pintor.drawEllipse(1, 1, lado - 3, lado - 3)
+    else:
+        pintor.setPen(Qt.PenStyle.NoPen)
+        pintor.drawRoundedRect(1, 1, lado - 2, lado - 2, 3, 3)
+    if marca:
+        radio = max(2, lado // 6)
+        pintor.setBrush(QColor("#ffffff"))
+        pintor.setPen(QColor(0, 0, 0, 90))
+        pintor.drawEllipse(lado // 2 - radio, lado // 2 - radio, 2 * radio, 2 * radio)
     pintor.end()
     return QIcon(pixmap)
 
@@ -359,8 +388,8 @@ class PanelEscenarios:
 
         #Escenarios
         marco, capa = self.tarjeta("tarjeta_esc_escenarios", "Scenarios", "analysis_scenario.svg")
-        capa.addWidget(self.ayuda("Each saved project is a scenario. Tick the ones to compare; each keeps its color. "
-                                  "Those made with 'New scenario from this project…' appear under their base project."))
+        capa.addWidget(self.ayuda("Each saved project is a scenario. Tick the ones to compare; each keeps its color "
+                                  "(click its color dot to change it). Those made with 'New scenario…' appear under their base project."))
         self.lista = QtWidgets.QVBoxLayout()
         self.lista.setSpacing(1)
         capa.addLayout(self.lista)
@@ -375,6 +404,23 @@ class PanelEscenarios:
         fila.addWidget(self.b_todos)
         fila.addWidget(self.b_ninguno)
         fila.addStretch(1)
+        #Llevar escenarios a otro ordenador (intercambio_proyectos.py): los proyectos guardados están en la carpeta de
+        #proyectos guardados de cada ordenador
+        self.b_exportar_proyectos = QtWidgets.QPushButton(" Export…")
+        self.b_exportar_proyectos.setObjectName("exportar_proyectos_escenarios")
+        self.b_exportar_proyectos.setIcon(self.icono("save.svg"))
+        self.b_exportar_proyectos.setToolTip("Save the ticked scenarios (with their inputs and results) in one .zip "
+                                             "file, to take them to another computer")
+        self.b_exportar_proyectos.clicked.connect(lambda: p.exportar_proyectos(d, self.marcados_actuales()))
+        self.b_importar_proyectos = QtWidgets.QPushButton(" Import…")
+        self.b_importar_proyectos.setObjectName("importar_proyectos_escenarios")
+        self.b_importar_proyectos.setIcon(self.icono("folder.svg"))
+        self.b_importar_proyectos.setToolTip("Add the scenarios of a .zip file made with Export… (e.g. on another "
+                                             "computer) to the saved projects of this computer")
+        self.b_importar_proyectos.clicked.connect(lambda: p.importar_proyectos(d))
+        p.apply_flat_icon_style([self.b_exportar_proyectos, self.b_importar_proyectos])
+        fila.addWidget(self.b_exportar_proyectos)
+        fila.addWidget(self.b_importar_proyectos)
         capa.addLayout(fila)
         linea = QtWidgets.QFrame()
         linea.setFrameShape(QtWidgets.QFrame.Shape.HLine)
@@ -619,6 +665,8 @@ class PanelEscenarios:
             elemento = self.lista.takeAt(0)
             if elemento.widget() is not None:
                 elemento.widget().blockSignals(True)
+                #Oculta ya: deleteLater espera al bucle de eventos y mientras tanto la fila vieja se pintaba encima
+                elemento.widget().hide()
                 elemento.widget().deleteLater()
         nombres = self.p.proyectos_guardados()
         self.leer_escenarios(nombres)
@@ -632,6 +680,7 @@ class PanelEscenarios:
                     self.marcados.add(base)
         self.p.checkboxes_project_scenario = {}
         self.filas = {}
+        self.botones_color = {}
         for nombre, nivel in self.orden_arbol(nombres):
             fila = QtWidgets.QFrame()
             fila.setObjectName("fila_escenario")
@@ -644,8 +693,17 @@ class PanelEscenarios:
                 rama = QtWidgets.QLabel("└")
                 rama.setObjectName("rama_escenario")
                 capa.addWidget(rama)
+            #Muestra del color del escenario: al pulsarla se elige otro
+            boton_color = QtWidgets.QToolButton()
+            boton_color.setObjectName("color_escenario")
+            boton_color.setIconSize(QSize(16, 16))
+            boton_color.setIcon(icono_color(self.p.scenario_project_color(nombre), 16, circulo=True))
+            boton_color.setToolTip("Change the color of this scenario in the graphs")
+            boton_color.setCursor(Qt.CursorShape.PointingHandCursor)
+            boton_color.clicked.connect(lambda _=False, n=nombre, b=boton_color: self.elegir_color(n, b))
+            capa.addWidget(boton_color)
+            self.botones_color[nombre] = boton_color
             casilla = QtWidgets.QCheckBox(nombre)
-            casilla.setIcon(icono_color(self.p.scenario_project_color(nombre)))
             casilla.setChecked(nombre in self.marcados)
             casilla.toggled.connect(lambda marcado, n=nombre: self.al_marcar(n, marcado))
             estado = QtWidgets.QLabel("no results")
@@ -658,7 +716,7 @@ class PanelEscenarios:
                 etiqueta = QtWidgets.QLabel(detalle)
                 etiqueta.setObjectName("detalle_escenario")
                 etiqueta.setWordWrap(True)
-                etiqueta.setContentsMargins(22 + (14 if nivel else 0), 0, 0, 2)
+                etiqueta.setContentsMargins(62 + (14 if nivel else 0), 0, 0, 2)
                 vertical.addWidget(etiqueta)
             self.lista.addWidget(fila)
             self.p.checkboxes_project_scenario[nombre] = casilla
@@ -736,6 +794,79 @@ class PanelEscenarios:
                 casilla_base.blockSignals(False)
         self.actualizar()
 
+    def elegir_color(self, nombre, boton):
+        """Menú para cambiar el color de un escenario: paleta de colores bien distintos (los que ya usa otro escenario
+        marcado llevan un punto blanco), "More colors…" con el selector de Qt y "Automatic color" para volver al de
+        siempre. El color elegido se guarda (qannagnps.set_scenario_color) y se usa en todos los gráficos"""
+        actual = QColor(self.p.scenario_project_color(nombre)).name()
+        usados = {}
+        for otro in self.marcados_actuales():
+            if otro != nombre:
+                usados.setdefault(QColor(self.p.scenario_project_color(otro)).name(), []).append(otro)
+
+        menu = QtWidgets.QMenu(boton)
+        caja = QtWidgets.QWidget()
+        caja.setStyleSheet(ESTILO_PALETA)
+        vertical = QtWidgets.QVBoxLayout(caja)
+        vertical.setContentsMargins(8, 6, 8, 4)
+        vertical.setSpacing(4)
+        titulo = QtWidgets.QLabel(f"Color of <b>{nombre}</b>")
+        titulo.setObjectName("titulo_paleta")
+        vertical.addWidget(titulo)
+        rejilla = QtWidgets.QGridLayout()
+        rejilla.setSpacing(2)
+        for i, color in enumerate(PALETA_ESCENARIOS):
+            muestra = QtWidgets.QToolButton()
+            muestra.setObjectName("muestra_color")
+            muestra.setProperty("actual", color == actual)
+            muestra.setIconSize(QSize(20, 20))
+            muestra.setIcon(icono_color(color, 20, marca=color in usados))
+            muestra.setCursor(Qt.CursorShape.PointingHandCursor)
+            muestra.setToolTip(("Current color" if color == actual else "")
+                               + (("\n" if color == actual else "") + "Already used by: " + ", ".join(usados[color])
+                                  if color in usados else ""))
+            muestra.clicked.connect(lambda _=False, c=color: (menu.close(), self.cambiar_color(nombre, c)))
+            rejilla.addWidget(muestra, i // 8, i % 8)
+        vertical.addLayout(rejilla)
+        if usados:
+            nota = QtWidgets.QLabel("A white dot marks colors already used by another ticked scenario.")
+            nota.setObjectName("ayuda_paleta")
+            nota.setWordWrap(True)
+            vertical.addWidget(nota)
+        accion_paleta = QtWidgets.QWidgetAction(menu)
+        accion_paleta.setDefaultWidget(caja)
+        menu.addAction(accion_paleta)
+        menu.addSeparator()
+        mas = menu.addAction("More colors…")
+        personalizado = nombre in self.p.scenario_custom_colors()
+        automatico = menu.addAction(icono_color(self.p.scenario_automatic_color(nombre)), "Automatic color")
+        automatico.setEnabled(personalizado)
+        automatico.setToolTip("Go back to the color the plugin gives this scenario by default")
+
+        elegida = menu.exec(boton.mapToGlobal(boton.rect().bottomLeft()))
+        if elegida is mas:
+            color = QtWidgets.QColorDialog.getColor(QColor(actual), self.d, f"Color of {nombre}")
+            if color.isValid():
+                self.cambiar_color(nombre, color.name())
+        elif elegida is automatico:
+            self.cambiar_color(nombre, None)
+
+    def cambiar_color(self, nombre, color):
+        """Guarda el color (None: el automático) y lo aplica a la lista, la referencia, las tarjetas y los gráficos"""
+        if not self.p.set_scenario_color(nombre, color):
+            return
+        boton = self.botones_color.get(nombre)
+        if boton is not None:
+            boton.setIcon(icono_color(self.p.scenario_project_color(nombre), 16, circulo=True))
+        self.actualizar()
+        #La ventana de cárcavas efímeras usa los mismos colores
+        gully = getattr(self.p, "dlg_ephemeral_gully_analysis", None)
+        if gully is not None and gully.isVisible():
+            try:
+                self.p.update_ephemeral_gully_graph()
+            except Exception:
+                pass
+
     def base_por_defecto(self, con_resultados):
         """Referencia si el usuario no ha elegido otra: el proyecto marcado del que salen otros escenarios marcados
         (el más alto del árbol); si no hay ninguno, el primero"""
@@ -761,6 +892,8 @@ class PanelEscenarios:
                 origen = f"\nScenario of {info['base']}" + (f": {info['descripcion']}" if info["descripcion"] else "")
                 if info.get("cambios"):
                     origen += "\nInputs that differ from it: " + ", ".join(info["cambios"])
+            if os.path.isfile(os.path.join(self.carpeta(nombre), "qannagnps_scenario_only.json")):
+                origen += "\nImported with only its scenario data: it can be compared, not opened or run"
             casilla.setToolTip(self.carpeta(nombre) + origen + (f"\nResults of {pd.Timestamp(os.path.getmtime(ruta), unit='s'):%d/%m/%Y %H:%M}"
                                                                 if tiene else "\nWithout the results of this variable"))
         faltan = [n for n in self.marcados_actuales() if not self.tiene_resultados(n)]

@@ -99,8 +99,9 @@ from .libraries.SALib.sample.morris import sample as sample_morris
 from .libraries.SALib.analyze.morris import analyze as analyze_morris
 from .libraries.SALib.sample import fast_sampler
 from .libraries.SALib.analyze import fast as fast_analyze
-#skopt (calibración) depende de scikit-learn, que no viene con QGIS: se importa de forma diferida
-#en run_calibration para que el plugin cargue igualmente aunque no esté instalado
+#Optimizador bayesiano de la calibración: propio, solo con numpy y scipy (optimizador_bayesiano.py). Antes era
+#skopt (libraries/skopt), que necesita scikit-learn, joblib y threadpoolctl: no vienen con QGIS y había que instalarlos
+from .optimizador_bayesiano import Optimizer, Categorical
 
 #Dialog files
 from .ui.inputs_dialog import InputsDialog
@@ -127,6 +128,7 @@ from . import salida_cuenca
 from . import ventanas
 from . import relieve_dem
 from . import escenarios
+from . import intercambio_proyectos
 from . import actualizaciones
 from .ui.coordinate_dialog import Coordinate
 from .ui.coordinate_capture_dockwidget import CoordinateCaptureDockWidget
@@ -1405,6 +1407,11 @@ CALIBRATION_FAILURE_PENALTY = 1e6
 #a near-identical green channel (139 vs 140), which read as the same color at a glance. Replaced
 #with a more saturated green and a cooler, darker blue-gray so the two are clearly distinct again.
 SCENARIO_PROJECT_COLORS = ['#3f6ea5','#e67e22','#2ecc71','#c0392b','#8e44ad','#16a085','#d4ac0d','#e84393','#607d8b','#795548']
+#More colors for the automatic assignment (scenario_automatic_colors) when the 10 above are already in use or too close
+#to the ones in use. Also without black/near-black tones (observed data)
+SCENARIO_PROJECT_COLORS_EXTRA = ['#1b2a6b','#5dade2','#0b6e4f','#9ccc3a','#ff6f61','#7b241c','#d7a1f9','#00bcd4','#a04000','#ff00aa','#f4d03f','#556b2f']
+#Minimum distance ("redmean" RGB distance, 0-765) for an automatic color to count as different from the ones in use
+SCENARIO_MIN_COLOR_DISTANCE = 120
 
 #"column" is the column read from that file (for ephemeral_gully, the column that gets summed).
 #Grouped and ordered by category so the calibration dialog lists them together, not interleaved.
@@ -2615,6 +2622,25 @@ class qannagnps():
         d.pb_delete_project.setStyleSheet(
             "QPushButton { background-color: #ffffff; color: #b03a2e; border: 1px solid #e3b5b0; border-radius: 6px; "
             "padding: 6px 14px; } QPushButton:hover { background-color: #fdf2f1; }")
+        #Llevar proyectos guardados a otro ordenador o traerlos (intercambio_proyectos.py), bajo Load/Delete
+        rejilla_guardados = d.pb_load.parentWidget().layout()
+        if isinstance(rejilla_guardados, QtWidgets.QGridLayout) and not hasattr(d, "pb_export_projects"):
+            d.pb_export_projects = QtWidgets.QPushButton(" Export…")
+            d.pb_export_projects.setObjectName("pb_export_projects")
+            d.pb_export_projects.setIcon(QIcon(os.path.join(self.plugin_directory, "images", "save.svg")))
+            d.pb_export_projects.setToolTip("Save saved projects (scenarios) in one .zip file, with their inputs and "
+                                            "results, to take them to another computer")
+            d.pb_import_projects = QtWidgets.QPushButton(" Import…")
+            d.pb_import_projects.setObjectName("pb_import_projects")
+            d.pb_import_projects.setIcon(QIcon(os.path.join(self.plugin_directory, "images", "folder.svg")))
+            d.pb_import_projects.setToolTip("Add the projects of a .zip file made with Export… (e.g. on another computer) "
+                                            "to the saved projects of this computer")
+            self.apply_flat_icon_style([d.pb_export_projects, d.pb_import_projects])
+            fila_guardados = rejilla_guardados.rowCount()
+            rejilla_guardados.addWidget(d.pb_export_projects, fila_guardados, 0)
+            rejilla_guardados.addWidget(d.pb_import_projects, fila_guardados, 1)
+            d.pb_export_projects.clicked.connect(lambda _: self.exportar_proyectos())
+            d.pb_import_projects.clicked.connect(lambda _: self.importar_proyectos())
         #Proyecto actual y proyectos guardados lado a lado, con la misma altura
         fila_proyectos = QHBoxLayout()
         fila_proyectos.setSpacing(12)
@@ -5714,6 +5740,12 @@ class qannagnps():
         if len(projects_without_output) == 0:
             self.warning_message("All the projects have the required outputs, there is no need of execution",tipo="info")
             return
+        solo_escenario = [p for p in projects_without_output
+                          if intercambio_proyectos.es_solo_escenario(os.path.join(self.carpeta_guardar_proyectos, p))]
+        if solo_escenario:
+            raise AvisoUsuario("These scenarios were imported with only their scenario data, so AnnAGNPS can't be run "
+                               "for them here: " + ", ".join(solo_escenario) + "\n\nUntick them, or export them again "
+                               "on the other computer choosing 'Whole project'.")
 
         errors_projects = []
         for proyecto in projects_without_output:
@@ -5765,6 +5797,12 @@ class qannagnps():
         if len(projects_without_output) == 0:
             self.warning_message("All the projects have the required outputs, there is no need of execution",tipo="info")
             return
+        solo_escenario = [p for p in projects_without_output
+                          if intercambio_proyectos.es_solo_escenario(os.path.join(self.carpeta_guardar_proyectos, p))]
+        if solo_escenario:
+            raise AvisoUsuario("These scenarios were imported with only their scenario data, so AnnAGNPS can't be run "
+                               "for them here: " + ", ".join(solo_escenario) + "\n\nUntick them, or export them again "
+                               "on the other computer choosing 'Whole project'.")
 
         errors_projects = []
         for proyecto in projects_without_output:
@@ -5797,9 +5835,113 @@ class qannagnps():
         """Method to obtain a stable color for one project's line in the scenario analysis graph.
         Based on the project's name (via a hash), not on plot/selection order, so a project keeps
         the exact same color across redraws no matter which other projects are checked/unchecked
-        at the same time - checking/unchecking another project used to shift everyone else's color."""
-        index = zlib.crc32(proyecto.encode('utf-8')) % len(SCENARIO_PROJECT_COLORS)
-        return SCENARIO_PROJECT_COLORS[index]
+        at the same time - checking/unchecking another project used to shift everyone else's color.
+        If the user has chosen a color for the project (scenario panel, swatch next to its name), that one wins."""
+        elegido = self.scenario_custom_colors().get(proyecto)
+        if elegido:
+            return elegido
+        return self.scenario_automatic_color(proyecto)
+
+    def scenario_automatic_color(self,proyecto):
+        """Color given to a project when the user hasn't chosen one (see scenario_automatic_colors)"""
+        colores = self.scenario_automatic_colors()
+        if proyecto in colores:
+            return colores[proyecto]
+        #A project that isn't saved (yet) or that has a color chosen by the user ("Automatic color" of the menu): the
+        #same rule, against the colors of the other projects
+        otros = [c for n, c in self.scenario_custom_colors().items() if n != proyecto]
+        return self.pick_scenario_color(proyecto, list(colores.values()) + otros)
+
+    @staticmethod
+    def scenario_color_distance(a,b):
+        """Perceptual-ish distance between two colors ("redmean" weighted RGB, 0-765)"""
+        ca, cb = QColor(a), QColor(b)
+        r = (ca.red() + cb.red()) / 2
+        dr, dg, db = ca.red() - cb.red(), ca.green() - cb.green(), ca.blue() - cb.blue()
+        return math.sqrt((2 + r / 256) * dr * dr + 4 * dg * dg + (2 + (255 - r) / 256) * db * db)
+
+    def pick_scenario_color(self,proyecto,usados):
+        """Automatic color of a project given the colors already in use: the one of the hash of its name if it isn't
+        used and isn't too close to a used one; if not, the palette color farthest from the used ones. Only when the
+        whole palette is in use can two projects share a color"""
+        preferido = SCENARIO_PROJECT_COLORS[zlib.crc32(proyecto.encode('utf-8')) % len(SCENARIO_PROJECT_COLORS)]
+        if not usados:
+            return preferido
+        usados = [QColor(c).name() for c in usados]
+        def separacion(color):
+            return min(self.scenario_color_distance(color, u) for u in usados)
+        if preferido not in usados and separacion(preferido) >= SCENARIO_MIN_COLOR_DISTANCE:
+            return preferido
+        libres = [c for c in SCENARIO_PROJECT_COLORS + SCENARIO_PROJECT_COLORS_EXTRA if c not in usados]
+        if not libres:
+            return preferido
+        return max(libres, key=separacion)
+
+    def scenario_automatic_colors(self):
+        """{saved project: automatic color} for the saved projects without a color chosen by the user. They are given
+        in order of creation of their folders (oldest first), each one avoiding the colors of the previous ones and the
+        ones chosen by the user, so that saving a new project doesn't change the colors of the existing ones (it can
+        only change if a project is deleted or the user picks a color). Kept in memory while the list of projects and
+        the chosen colors don't change"""
+        personalizados = self.scenario_custom_colors()
+        try:
+            nombres = sorted(os.listdir(self.carpeta_guardar_proyectos))
+        except OSError:
+            nombres = []
+        clave = (self.carpeta_guardar_proyectos, tuple(nombres), tuple(sorted(personalizados.items())))
+        cache = getattr(self, "_scenario_auto_colors", None)
+        if cache is not None and cache[0] == clave:
+            return cache[1]
+        def creado(nombre):
+            try:
+                return os.path.getctime(os.path.join(self.carpeta_guardar_proyectos, nombre))
+            except OSError:
+                return 0
+        proyectos = sorted((n for n in self.proyectos_guardados() if n not in personalizados),
+                           key=lambda n: (creado(n), n.lower()))
+        usados = list(personalizados.values())
+        colores = {}
+        for nombre in proyectos:
+            colores[nombre] = self.pick_scenario_color(nombre, usados)
+            usados.append(colores[nombre])
+        self._scenario_auto_colors = (clave, colores)
+        return colores
+
+    def scenario_colors_file(self):
+        """JSON with the colors chosen by the user: {project name: "#rrggbb"}. It lives in the saved-projects folder
+        and not inside each project, so that a scenario copied from a project doesn't inherit its color"""
+        return os.path.join(self.carpeta_guardar_proyectos, "scenario_colors.json")
+
+    def scenario_custom_colors(self):
+        """Colors chosen by the user (read once and kept in memory; set_scenario_color keeps it up to date)"""
+        if getattr(self, "_scenario_colors", None) is None:
+            colores = {}
+            try:
+                with open(self.scenario_colors_file(), encoding="utf-8") as f:
+                    datos = json.load(f)
+                if isinstance(datos, dict):
+                    colores = {str(k): str(v) for k, v in datos.items() if QColor(str(v)).isValid()}
+            except (OSError, ValueError):
+                pass
+            self._scenario_colors = colores
+        return self._scenario_colors
+
+    def set_scenario_color(self,proyecto,color=None):
+        """Saves the color chosen for a project ("#rrggbb"); None goes back to the automatic color"""
+        colores = dict(self.scenario_custom_colors())
+        if color:
+            colores[proyecto] = QColor(color).name()
+        else:
+            colores.pop(proyecto, None)
+        try:
+            os.makedirs(self.carpeta_guardar_proyectos, exist_ok=True)
+            with open(self.scenario_colors_file(), "w", encoding="utf-8") as f:
+                json.dump(colores, f, indent=2, ensure_ascii=False)
+        except OSError as e:
+            self.warning_message(f"The color could not be saved. Reason: {e}",tipo="error")
+            return False
+        self._scenario_colors = colores
+        return True
 
 
     def update_available_projects_scenario(self):
@@ -16742,8 +16884,10 @@ class qannagnps():
     #Processing_inputs, para que se guarden y se carguen con el proyecto)
     FICHERO_HUELLA_EJECUCION = "qannagnps_run_inputs.json"
     FICHERO_ESCENARIO = "qannagnps_scenario.json"
-    #Carpetas que no se copian a un escenario: son análisis del proyecto base, no del escenario (y ocupan mucho)
-    CARPETAS_NO_COPIAR_ESCENARIO = {"sensitivity_analysis", "calibration"}
+    #Carpetas que no se copian a un escenario: son análisis del proyecto base, no del escenario, y tienen dentro las
+    #carpetas Core_N de la paralelización, que solo sirven para una ejecución (y ocupan mucho). Faltaban OAT_analysis e
+    #Identifiability_analysis, que también se paralelizan en Core_N y se copiaban enteras al escenario
+    CARPETAS_NO_COPIAR_ESCENARIO = {"sensitivity_analysis", "calibration", "oat_analysis", "identifiability_analysis"}
 
     def huella_entradas_procesamiento(self, carpeta_processing):
         """Hash of what AnnAGNPS reads in carpeta_processing (Processing_inputs): annagnps_master.csv and the content of
@@ -16824,25 +16968,87 @@ class qannagnps():
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
         return respuesta == QMessageBox.StandardButton.Yes
 
-    def pedir_datos_escenario(self, base, nombre_inicial=""):
-        """Small dialog for the name (nombre_inicial written already, e.g. the one typed in Name of the project) and
-        description of a new scenario of the project base. (name, description) or None"""
+    def proyectos_para_escenario(self, carpeta_trabajo):
+        """Projects of the working directory with data, from which a scenario can start: list of (name, level) in tree
+        order (each scenario under the project it was made from, level = depth) and {name in lower case: name of its
+        base project} for the scenarios whose base is also in the working directory"""
+        try:
+            nombres = sorted((d.name for d in Path(carpeta_trabajo).iterdir()
+                              if d.is_dir() and self.information_in_folder(d)), key=str.lower)
+        except OSError:
+            return [], {}
+        por_minusculas = {n.lower(): n for n in nombres}
+        base_de = {}
+        for n in nombres:
+            base = por_minusculas.get(str(escenarios.leer_info_escenario(os.path.join(carpeta_trabajo, n))
+                                          .get("base_project") or "").strip().lower())
+            if base and base != n:
+                base_de[n.lower()] = base
+        #Ciclos (A escenario de B y B de A, p. ej. por renombrar carpetas): se cortan
+        for n in list(base_de):
+            visto, actual = {n}, base_de.get(n, "").lower()
+            while actual in base_de:
+                if actual in visto:
+                    base_de.pop(n, None)
+                    break
+                visto.add(actual)
+                actual = base_de[actual].lower()
+        hijos = {}
+        for n in nombres:
+            padre = base_de.get(n.lower())
+            hijos.setdefault(padre.lower() if padre else None, []).append(n)
+        orden = []
+        def anadir(n, nivel):
+            orden.append((n, nivel))
+            for hijo in hijos.get(n.lower(), []):
+                anadir(hijo, nivel + 1)
+        for n in hijos.get(None, []):
+            anadir(n, 0)
+        return orden, base_de
+
+    def pedir_datos_escenario(self, proyectos, por_defecto, abierto="", nombre_inicial=""):
+        """Small dialog for the project the scenario starts from (one of proyectos, list of (name, level) of
+        proyectos_para_escenario; por_defecto chosen at first; abierto, the opened project, is marked), the name of the
+        scenario (nombre_inicial written already, e.g. the one typed in Name of the project) and its description.
+        (base, name, description) or None"""
         dialogo = QtWidgets.QDialog(self.dlg)
         dialogo.setWindowTitle("New scenario")
-        dialogo.setMinimumWidth(460)
+        dialogo.setMinimumWidth(480)
         disposicion = QVBoxLayout(dialogo)
-        explicacion = QLabel(f"A copy of the project <b>{html.escape(base)}</b> (its inputs and the TopAGNPS results) is "
-                             "created with a new name and opened. Then change the inputs you want to compare (e.g. the "
-                             "fertilizer applied), run Processing and save it. In Scenario analysis it is compared with "
-                             f"<b>{html.escape(base)}</b>.", dialogo)
+        explicacion = QLabel(dialogo)
         explicacion.setWordWrap(True)
         disposicion.addWidget(explicacion)
         formulario = QtWidgets.QFormLayout()
+        combo_base = QtWidgets.QComboBox(dialogo)
+        combo_base.setObjectName("combo_base_nuevo_escenario")
+        combo_base.setToolTip("Project that is copied to make the scenario. To make several scenarios of the same "
+                              "project, choose it here every time (by default, the project that the opened scenario "
+                              "was made from).")
+        for nombre_proyecto, nivel in proyectos:
+            texto = ("    " * (nivel - 1) + "↳ " if nivel else "") + nombre_proyecto
+            if abierto and nombre_proyecto.lower() == abierto.lower():
+                texto += "   (opened now)"
+            combo_base.addItem(texto, nombre_proyecto)
+        indice = next((i for i, (n, _) in enumerate(proyectos) if n.lower() == (por_defecto or "").lower()), 0)
+        combo_base.setCurrentIndex(indice)
         nombre = QLineEdit(dialogo)
-        nombre.setPlaceholderText("e.g. " + base + "_fertilizer_plus_20")
         nombre.setText(nombre_inicial)
         descripcion = QLineEdit(dialogo)
         descripcion.setPlaceholderText("Optional, e.g. Fertilizer +20 %")
+
+        def base_elegida():
+            return combo_base.currentData() or ""
+
+        def al_cambiar_base(_=None):
+            base = html.escape(base_elegida())
+            explicacion.setText(f"A copy of the project <b>{base}</b> (its inputs and the TopAGNPS results) is created "
+                                "with a new name and opened. Then change the inputs you want to compare (e.g. the "
+                                "fertilizer applied), run Processing and save it. In Scenario analysis it is compared "
+                                f"with <b>{base}</b>.")
+            nombre.setPlaceholderText("e.g. " + base_elegida() + "_fertilizer_plus_20")
+        combo_base.currentIndexChanged.connect(al_cambiar_base)
+        al_cambiar_base()
+        formulario.addRow("Start from", combo_base)
         formulario.addRow("Name of the scenario", nombre)
         formulario.addRow("What changes", descripcion)
         disposicion.addLayout(formulario)
@@ -16861,7 +17067,7 @@ class qannagnps():
         def aceptar():
             texto = nombre.text().strip()
             problema = problema_nombre_carpeta(texto) if texto else "Write the name of the scenario"
-            if not problema and texto.lower() == base.lower():
+            if not problema and texto.lower() == base_elegida().lower():
                 problema = "The scenario needs a name different from the project it starts from"
             elif not problema and os.path.exists(os.path.join(carpeta_trabajo, texto)):
                 problema = f"There is already a project folder '{texto}' in the working directory. Choose another name"
@@ -16877,15 +17083,24 @@ class qannagnps():
         nombre.setFocus()
         if dialogo.exec() != QtWidgets.QDialog.DialogCode.Accepted:
             return None
-        return nombre.text().strip(), descripcion.text().strip()
+        return base_elegida(), nombre.text().strip(), descripcion.text().strip()
 
     def copiar_proyecto_escenario(self, origen, destino):
         """Copies the project folder origen to destino for a scenario: everything except the analyses of the base
         project (CARPETAS_NO_COPIAR_ESCENARIO) and its AnnAGNPS results (Processing_outputs is left empty, so that the
-        results of the base can't be saved as if they were the scenario's). With a progress window"""
+        results of the base can't be saved as if they were the scenario's). Folders of a single execution are never
+        copied either: the Core_N folders of the parallelized analyses, wherever they are, and the CSV_Output_Files
+        that AnnAGNPS may leave in Processing_inputs. With a progress window"""
         def copiar(relativa):
-            partes = Path(relativa).parts
-            return not partes or partes[0].lower() not in self.CARPETAS_NO_COPIAR_ESCENARIO | {"processing_outputs"}
+            partes = [p.lower() for p in Path(relativa).parts]
+            if not partes:
+                return True
+            if partes[0] in self.CARPETAS_NO_COPIAR_ESCENARIO | {"processing_outputs"}:
+                return False
+            #Por si una carpeta de análisis tiene otro nombre o un Core_N ha quedado fuera de ella
+            if any(re.fullmatch(r"core_\d+", p) for p in partes):
+                return False
+            return partes[:2] != ["processing_inputs", "csv_output_files"]
         ficheros = []
         for raiz, carpetas, nombres in os.walk(origen):
             relativa = os.path.relpath(raiz, origen)
@@ -16934,38 +17149,58 @@ class qannagnps():
         for carpeta, nombre_objeto in CARPETAS_SECCION.items():
             if os.path.isdir(os.path.join(carpeta_inputs, carpeta)):
                 getattr(self.inputs, nombre_objeto).setText(os.path.normpath(os.path.join(carpeta_inputs, carpeta)))
+        raiz = os.path.normcase(os.path.normpath(destino)) + os.sep
         for e, linea, original in originales:
             copia = os.path.join(carpeta_inputs, e.carpeta, os.path.basename(original))
+            #Escenario de un proyecto que no estaba abierto: sus ficheros de fuera de su carpeta no se habían copiado a
+            #su Processing_inputs; se copian ahora al escenario
+            if (not os.path.isfile(copia) and os.path.isfile(original)
+                    and not os.path.normcase(os.path.normpath(original)).startswith(raiz)):
+                try:
+                    os.makedirs(os.path.dirname(copia), exist_ok=True)
+                    shutil.copy2(original, copia)
+                except OSError as error:
+                    QgsMessageLog.logMessage(f"{original} could not be copied to the scenario: {error}", "QAnnAGNPS",
+                                             Qgis.Warning)
             self.poner_fichero_procesamiento(linea, copia if os.path.isfile(copia) else original)
 
     def nuevo_escenario(self, nombre_propuesto=None):
-        """'New scenario from this project…': copies the opened project (working directory + name) to a new project of the
-        working directory and opens it, to change some inputs, run it and save it, and compare it with the base project
+        """'New scenario…': copies a project of the working directory (chosen in the dialog; by default the base project of
+        the opened scenario, or the opened project) to a new project of the working directory and opens it, to change some inputs, run it and save it, and compare it with the base project
         in Scenario analysis. Before, the way was to change the name of the project, but that opens an empty project
         folder: the TopAGNPS files of 'Use the files created by TopAGNPS' were not found, and saving took the results
         of whatever folder had been modified last"""
         self.comprobar_ningun_analisis_en_marcha("creating a scenario")
-        base = self.dlg.name_of_project.text().strip()
+        abierto = self.dlg.name_of_project.text().strip()
         carpeta_trabajo = self.dlg.project.text().strip()
-        if not base or not carpeta_trabajo:
-            raise AvisoUsuario("Select the working directory and the name of the project that the scenario starts from "
-                               "(Current Project, in this tab).")
-        origen = os.path.join(carpeta_trabajo, base)
-        if not self.information_in_folder(Path(origen)):
-            raise AvisoUsuario(f"The project '{base}' has no data yet in\n{origen}\n\nRun it (or load it) first: a scenario "
-                               "is a copy of it in which some inputs are changed.")
-        #Lo pendiente de guardar de Processing es del proyecto base
+        if not carpeta_trabajo:
+            raise AvisoUsuario("Select the working directory (Current Project, in this tab): the scenario is made from "
+                               "one of its projects.")
+        proyectos, base_de = self.proyectos_para_escenario(carpeta_trabajo)
+        if not proyectos:
+            raise AvisoUsuario(f"There is no project with data yet in the working directory\n{carpeta_trabajo}\n\nRun one "
+                               "(or load it) first: a scenario is a copy of it in which some inputs are changed.")
+        #Lo pendiente de guardar de Processing es del proyecto abierto
         if self.temporizador_guardar_ficheros.isActive():
             self.temporizador_guardar_ficheros.stop()
             self.guardar_ficheros_procesamiento()
-        datos = self.pedir_datos_escenario(base, nombre_propuesto or "")
+        #Por defecto se propone el proyecto base del escenario abierto: si no, al crear varios escenarios seguidos cada
+        #uno salía del anterior (el abierto es el último creado) y no del base. Con un nombre escrito en Name of the
+        #project ("Scenario of <abierto>") se propone el abierto
+        por_defecto = abierto if nombre_propuesto else (base_de.get(abierto.lower()) or abierto)
+        datos = self.pedir_datos_escenario(proyectos, por_defecto, abierto, nombre_propuesto or "")
         if datos is None:
             return
-        nombre, descripcion = datos
+        base, nombre, descripcion = datos
+        origen = os.path.join(carpeta_trabajo, base)
         destino = os.path.join(carpeta_trabajo, nombre)
+        #Lo que hay en el diálogo (cambios sin ejecutar, ficheros de Processing elegidos) es del proyecto abierto: solo se
+        #pasa al escenario si sale de él. Si sale de otro, se copia tal como está en su carpeta
+        es_abierto = bool(abierto) and base.lower() == abierto.lower()
 
-        #Scenario analysis compara proyectos guardados: si el base no lo está, se ofrece guardarlo ahora
-        if base.lower() not in {p.lower() for p in self.proyectos_guardados()}:
+        #Scenario analysis compara proyectos guardados: si el base no lo está, se ofrece guardarlo ahora (solo se puede
+        #guardar el abierto)
+        if es_abierto and base.lower() not in {p.lower() for p in self.proyectos_guardados()}:
             respuesta = QMessageBox.question(self.dlg, "New scenario",
                 f"The project '{base}' hasn't been saved yet. Scenario analysis compares saved projects, so it will be "
                 f"needed to compare it with the scenario.\n\nSave '{base}' now, before creating the scenario?",
@@ -16977,7 +17212,7 @@ class qannagnps():
         #Los ficheros elegidos en Processing se copian a Processing_inputs del base (como al guardar), para que el
         #escenario tenga su propia copia de todos
         campos, _ = self.campos_ficheros_procesamiento()
-        if any(campo.text().strip() for campo in campos.values()):
+        if es_abierto and any(campo.text().strip() for campo in campos.values()):
             self.end_execution = 0
             self.direccion = origen
             self.create_folder_processing_and_move_files()
@@ -16985,8 +17220,10 @@ class qannagnps():
                 return
 
         #Cambios escritos y aún no ejecutados: al abrir el escenario se leen sus control files, así que se vuelven a poner
-        pendientes_pre = {linea.objectName(): linea.text() for linea, *_ in self.campos_preprocesamiento() if linea.isModified()}
-        pendientes_proc = self.campos_procesamiento_para_guardar()
+        pendientes_pre, pendientes_proc = {}, None
+        if es_abierto:
+            pendientes_pre = {linea.objectName(): linea.text() for linea, *_ in self.campos_preprocesamiento() if linea.isModified()}
+            pendientes_proc = self.campos_procesamiento_para_guardar()
 
         self.copiar_proyecto_escenario(origen, destino)
         try:
@@ -17006,7 +17243,8 @@ class qannagnps():
             linea = getattr(self.dlg, nombre_objeto)
             linea.setText(texto)
             linea.setModified(True)
-        self.restaurar_campos_procesamiento(pendientes_proc)
+        if pendientes_proc is not None:
+            self.restaurar_campos_procesamiento(pendientes_proc)
         #La cuenca es la misma: solo hace falta ejecutar AnnAGNPS
         self.dlg.cbTop.setChecked(False)
         self.dlg.cbAnn.setChecked(True)
@@ -17156,7 +17394,7 @@ class qannagnps():
             raise AvisoUsuario(f"There is nothing to save for the project '{name_of_project}': its folder\n{carpeta_proyecto}\n"
                                "doesn't exist or has no project data yet. Run Preprocessing/Processing first.\n\n"
                                "If you changed the name to save the current project under another name, put the previous "
-                               "name back and use 'New scenario from this project…' instead: it copies the whole project "
+                               "name back and use 'New scenario…' instead: it copies the whole project "
                                "(inputs and TopAGNPS results) to the new name.")
         
         #Create folder where the data of the proyect is going to be saved
@@ -17583,6 +17821,10 @@ class qannagnps():
                                  f"Saved projects are kept in:\n{self.carpeta_guardar_proyectos}")
             return
         carpeta_guardada = self.carpeta_guardar_proyectos +"\\"+name_of_project
+        if intercambio_proyectos.es_solo_escenario(carpeta_guardada):
+            raise AvisoUsuario(f"'{name_of_project}' was imported with only its scenario data (Export… → Scenario "
+                               "only): it can be compared in Scenario analysis, but not opened.\n\nTo open it, export it "
+                               "again on the other computer choosing 'Whole project' and import that file.")
         csv_file = carpeta_guardada+"\\"+name_of_project+".csv"
         if not os.path.isfile(csv_file):
             ajustes = glob.glob(glob.escape(carpeta_guardada)+"\\*.csv")
@@ -17886,9 +18128,25 @@ class qannagnps():
             self.warning_message(f"Could not delete project '{name_of_project}'. Reason: {e}",tipo="error")
             return
 
+        #A new project saved later with the same name shouldn't inherit the color chosen for this one
+        if name_of_project in self.scenario_custom_colors():
+            self.set_scenario_color(name_of_project, None)
+
         self.update_saved_projects()
         self.warning_message(f"Project '{name_of_project}' deleted.",tipo="success")
 
+
+    def exportar_proyectos(self, padre=None, preseleccion=None):
+        """'Export…': saved projects (scenarios) to one .zip file, to take them to another computer (e.g. students
+        who save scenarios in a classroom computer). By default the project chosen in Saved projects is ticked"""
+        if preseleccion is None:
+            preseleccion = [self.dlg.combo_created_projects.currentText()]
+        intercambio_proyectos.dialogo_exportar(self, padre or self.dlg, preseleccion)
+
+    def importar_proyectos(self, padre=None):
+        """'Import…': adds the projects of a .zip made with Export… to the saved projects of this computer"""
+        self.comprobar_ningun_analisis_en_marcha("importing projects")
+        intercambio_proyectos.dialogo_importar(self, padre or self.dlg)
 
     def proyectos_guardados(self):
         """Names of the saved projects: the folders of the saved-projects folder that have the
@@ -17927,15 +18185,19 @@ class qannagnps():
         if indice_preseleccion is not None:
             self.dlg.combo_created_projects.setCurrentIndex(indice_preseleccion)
 
-        #In sensitivity, calibration, identifiability analysis and one-at-a-time analysis
+        #In sensitivity, calibration, identifiability analysis and one-at-a-time analysis (not the projects imported
+        #with only their scenario data: they can't be run)
+        ejecutables = [n for n in project_names if not intercambio_proyectos.es_solo_escenario(
+            os.path.join(self.carpeta_guardar_proyectos, n))]
+        nombre_preseleccion = project_names[indice_preseleccion] if indice_preseleccion is not None else None
         for combo in [self.sensitivity_dialog.project_sensitivity,
                       self.dlg_calibration.project_calibration,
                       self.dlg_identifiability.project_identifiability,
                       self.oat_dialog.project_oat]:
             combo.clear()
-            combo.addItems(project_names)
-            if indice_preseleccion is not None:
-                combo.setCurrentIndex(indice_preseleccion)
+            combo.addItems(ejecutables)
+            if nombre_preseleccion in ejecutables:
+                combo.setCurrentIndex(ejecutables.index(nombre_preseleccion))
 
         #In scenario analysis
         if update_scenario:
@@ -20358,24 +20620,6 @@ class qannagnps():
                 raise ValueError
         except ValueError:
             raise AvisoUsuario("Please enter a whole number greater than 0 for the maximum number of iterations.")
-
-        #Import diferido del optimizador bayesiano (skopt, vendorizado en libraries/): depende de
-        #scikit-learn y joblib, que no vienen instalados con QGIS. Importarlo al cargar el módulo
-        #impedía que el plugin llegara a cargar (ni siquiera el preprocesamiento) en un QGIS sin
-        #esas librerías; aquí solo afecta a la calibración y se explica cómo instalarlas.
-        try:
-            from .libraries.skopt.optimizer import Optimizer
-            from .libraries.skopt.space import Categorical
-        except ImportError as e:
-            self.warning_message(
-                "Calibration requires the Python library scikit-learn, which is not installed in this QGIS.\n\n"
-                "To install it (on Windows):\n"
-                "1. Close QGIS.\n"
-                "2. Open the \"OSGeo4W Shell\" from the Start menu (inside the QGIS folder), as administrator if QGIS is installed in Program Files.\n"
-                "3. Run:  python -m pip install scikit-learn\n"
-                "4. Open QGIS again.\n\n"
-                f"Details: {e}")
-            return
 
         #Check that an observed data file has been selected before running the calibration
         #(otherwise pandas fails deep inside check_period_match_observed_simulated_calibration

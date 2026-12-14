@@ -7,7 +7,7 @@ name=QAnnAGNPS
 qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 description=AnnAGNPS in QGIS: build, run, calibrate and compare watershed models of runoff, soil erosion and diffuse pollution (sediment, nutrients, pesticides)
-version=2.4.0
+version=2.5.0
 author=Iñigo Barberena Ruiz
 email=inigo.barberena@unavarra.es
 
@@ -33,7 +33,14 @@ repository=https://github.com/Inigobarbe/QAnnAGNPS
 
 hasProcessingProvider=no
 # Changelog:
-changelog=2.4.0
+changelog=2.5.0
+  - Export and import saved projects as a .zip, to move them to another computer
+  - New scenario: choose which project it starts from (by default, the base project of the opened scenario)
+  - Pick the color of each scenario in Scenario analysis; automatic colors are now always distinct
+  - Calibration no longer needs scikit-learn: it works out of the box in QGIS 4
+  - Sensitivity analysis works with newer numpy versions
+  - New scenarios no longer copy the per-core folders of the base project's analyses (much faster, less disk space)
+  2.4.0
   - New "Identifiability results" button in the Calibration tab to open the results of an identifiability analysis at any time
   - The identifiability results window now always opens when an analysis finishes
   - Clearer identifiability results: readable values, parameters sorted by influence, labels that don't overlap in the graph
