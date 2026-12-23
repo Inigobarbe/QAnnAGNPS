@@ -172,7 +172,8 @@ def pasos_preprocessing(p):
              "cell to a row of the soil file and of the management field file of the Processing tab, so the maps and the "
              "files must use the same IDs. The management map must cover the whole watershed (forests, roads... too), "
              "not only the fields. If the whole watershed has one soil or one land use, type a <b>unique soil type</b> "
-             "or <b>landuse</b> instead. No maps? <b>Download soils of the DEM area</b> (SoilGrids) and <b>Management "
+             "or <b>landuse</b> instead. No maps? <b>Download soils of the DEM area</b> (SoilGrids or, in "
+             "Navarra, the 1:25,000 soil map of IDENA with lab analyses) and <b>Management "
              "from CAP parcels</b> (the parcels declared in Spain, FEGA, plus the ESA WorldCover land cover outside "
              "them) make them from public data, with the matching files for "
              "the Processing tab (estimated values: review them).",

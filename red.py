@@ -44,11 +44,12 @@ def proxy_qgis(url=""):
         return None
 
 
-def abrir(peticion, timeout=60, context=None):
+def abrir(peticion, timeout=60, context=None, proxy=""):
     """urllib.request.urlopen, pero por el proxy de QGIS si lo hay (urllib no admite SOCKS: en ese caso se conecta
-    como hasta ahora)"""
+    como hasta ahora). proxy: el que ya dio proxy_qgis (también None), para no preguntar a QGIS desde otros hilos"""
     url = peticion.full_url if isinstance(peticion, urllib.request.Request) else str(peticion)
-    proxy = proxy_qgis(url)
+    if proxy == "":
+        proxy = proxy_qgis(url)
     if not proxy or proxy.startswith("socks"):
         return urllib.request.urlopen(peticion, timeout=timeout, context=context)
     manejadores = [urllib.request.ProxyHandler({"http": proxy, "https": proxy})]

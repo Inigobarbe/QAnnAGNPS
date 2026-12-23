@@ -4249,8 +4249,8 @@ class qannagnps():
                                       " Download soils of the DEM area...")
         boton.setObjectName("pb_download_soils")
         boton.setIconSize(QSize(18, 18))
-        boton.setToolTip("No soil map? Download the soils of the area of the DEM (SoilGrids, 250 m, the whole world) as "
-                         "the soil map, with the Soil and Soil layers files of AnnAGNPS (estimated properties).")
+        boton.setToolTip("No soil map? Download the soils of the area of the DEM (SoilGrids for the whole world, or the "
+                         "1:25,000 soil map of IDENA with lab analyses in Navarra) as the soil map, with the Soil and Soil layers files of AnnAGNPS (estimated properties).")
         self.apply_flat_icon_style([boton])
         boton.clicked.connect(self.abrir_descarga_suelos)
         fila = QHBoxLayout()
@@ -4287,7 +4287,7 @@ class qannagnps():
         """The soils have been downloaded: added to QGIS and chosen as the soil map (column Soil_ID); the Soil and Soil
         layers files are created and set in Processing if asked"""
         ruta = informe["destino"]
-        capa = QgsVectorLayer(f"{ruta}|layername={descarga_suelos.CAPA}", "Soils (SoilGrids)", "ogr")
+        capa = QgsVectorLayer(f"{ruta}|layername={descarga_suelos.CAPA}", f"Soils ({informe['fuente']})", "ogr")
         if not capa.isValid():
             self.warning_message(f"The soils were downloaded to {ruta}, but QGIS could not open them.", tipo="error")
             return
@@ -4295,7 +4295,11 @@ class qannagnps():
         categorias = []
         for n, suelo in enumerate(informe["suelos"]):
             simbolo = QgsSymbol.defaultSymbol(capa.geometryType())
-            simbolo.setColor(QColor(colores[n % len(colores)]))
+            if len(informe["suelos"]) <= len(colores):
+                color = QColor(colores[n])
+            else: #muchas series (IDENA): tonos suaves bien separados
+                color = QColor.fromHsvF((n * 0.618034) % 1.0, 0.30 + 0.12 * (n % 3), 0.90 - 0.10 * (n % 4))
+            simbolo.setColor(color)
             categorias.append(QgsRendererCategory(suelo["Soil_ID"], simbolo,
                                                   f"{suelo['Soil_ID']} (group {suelo['Hydrologic_Soil_Group']})"))
         capa.setRenderer(QgsCategorizedSymbolRenderer(descarga_suelos.CAMPO_ID, categorias))
@@ -4310,8 +4314,21 @@ class qannagnps():
             except Exception:
                 pass
         texto = (f"Soils downloaded and chosen as the soil map (column {descarga_suelos.CAMPO_ID})\n\n"
-                 f"{descarga_suelos.texto_suelos(informe)}.\nSource: SoilGrids 2.0 (ISRIC, 250 m, CC BY 4.0); "
-                 f"estimated hydraulic properties, K factor and hydrologic group.\nFile: {ruta}")
+                 f"{descarga_suelos.texto_suelos(informe)}.\n")
+        if informe["fuente"] == "IDENA":
+            series = sum(1 for origen, _ in informe["detalle"].values() if origen != "SoilGrids")
+            de_clase = sum(1 for origen, _ in informe["detalle"].values() if origen == "texture")
+            texto += (f"\nNavarra soil map: {informe['cobertura']:.0%} of the area, {series} soil series (NA_...) with "
+                      f"{informe['muestras']} lab analyses. SoilGrids: the other {1 - informe['cobertura']:.0%} (SG_...).\n")
+            if de_clase:
+                texto += (f"{de_clase} of the series have no analyses of their own: the average of their texture class "
+                          "was used.\n")
+            texto += ("The columns Source and Lab_samples of the map say where each polygon comes from.\nSources: soil "
+                      "map 1:25,000 of the Government of Navarra (IDENA, CC BY 4.0), soil database of ITACyL (Portal de "
+                      "Suelos de España) and SoilGrids 2.0 (ISRIC, CC BY 4.0); ")
+        else:
+            texto += "Source: SoilGrids 2.0 (ISRIC, 250 m, CC BY 4.0); "
+        texto += f"estimated hydraulic properties, K factor and hydrologic group.\nFile: {ruta}"
         if informe["rellenadas"] > 0.005:
             texto += (f"\n\n{informe['rellenadas']:.0%} of the area has no SoilGrids data (cities, water): the "
                       "neighbouring soil was used there.")
@@ -5707,6 +5724,12 @@ class qannagnps():
         #Clear any leftover Processing_outputs from a previous execution first, so a file that
         #isn't regenerated this time doesn't keep looking like a valid, current result
         clear_folder_contents(self.carpeta_guardar_proyectos+f"\\{proyecto}\\Processing_outputs")
+        #AnnAGNPS_AA.csv siempre, como en la ejecución de Processing (activar_salidas_visor). Antes de la foto de la
+        #carpeta: si no, el fichero de opciones cambiado se tomaría por un resultado y se movería a Processing_outputs
+        try:
+            procesamiento_inputs.asegurar_resumen_aa(self.carpeta_guardar_proyectos+f"\\{proyecto}\\Processing_inputs")
+        except Exception as e:
+            QgsMessageLog.logMessage(f"The options that AnnAGNPS_AA.csv needs could not be checked: {e}", "QAnnAGNPS", Qgis.Warning)
         #Take a snapshot of Processing_inputs before the execution. The files that are new or modified after that will be saved in Processing_outputs
         self.snapshot_processing = snapshot_folder(self.carpeta_guardar_proyectos+f"\\{proyecto}\\Processing_inputs")
 
@@ -12706,6 +12729,15 @@ class qannagnps():
         annagnps_master.csv is written) the column of each result of the Outputs window is set to T if its check box
         is checked and to F if not. A missing Output Options - SIM/EV file is created (only if something has to be set
         to T) and added to the master. The rest of the columns are left as the user set them"""
+        #AnnAGNPS_AA.csv siempre: sin él la ventana Outputs no enseña el resumen ni los mapas medios anuales
+        try:
+            activadas = procesamiento_inputs.asegurar_resumen_aa(carpeta_processing)
+            if activadas:
+                QgsMessageLog.logMessage("Output Options - Global: these columns were F and are now back to their default so "
+                                         f"that AnnAGNPS writes the whole AnnAGNPS_AA.csv: {', '.join(activadas)}",
+                                         "QAnnAGNPS", Qgis.Info)
+        except Exception as e:
+            QgsMessageLog.logMessage(f"The options that AnnAGNPS_AA.csv needs could not be checked: {e}", "QAnnAGNPS", Qgis.Warning)
         if not hasattr(self, "casillas_salidas_visor"):
             return
         maestro = os.path.join(carpeta_processing, "annagnps_master.csv")

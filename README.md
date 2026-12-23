@@ -127,7 +127,8 @@ In the **About** tab:
   - DEM: IGN for Spain, USGS 3DEP for the USA, and Copernicus GLO-30 worldwide.
   - Daily climate: NASA POWER and Open-Meteo.
   - Land cover: ESA WorldCover.
-  - Soils: ISRIC SoilGrids.
+  - Soils: ISRIC SoilGrids and, in Navarra (Spain), the 1:25,000 soil map of IDENA with the lab analyses of the
+    Government of Navarra (soil database of ITACyL).
   - In Spain, the crops declared to the CAP (FEGA SIGPAC), to build crop rotations field by field.
 - **Processing:** a guided editor for the AnnAGNPS input data, with sensible defaults and checks before running the
   model.

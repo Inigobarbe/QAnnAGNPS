@@ -249,17 +249,15 @@ def _rellenar(matriz):
     return salida
 
 
-def descargar_suelos(ruta_dem, destino, progreso=None, cancelado=None):
-    """Suelos de SoilGrids de la zona del DEM: polígonos en el GeoPackage destino (capa soils, columnas Soil_ID y
-    Texture) y las filas de Soil y Soil layers. Devuelve un informe"""
-    progreso = progreso or (lambda fraccion, texto: None)
-    malla = malla_de_dem(ruta_dem)
+def leer_soilgrids(malla, progreso, cancelado=None, desde=0.02, hasta=0.80):
+    """Propiedades de SoilGrids en la malla: ({(propiedad, profundidad): matriz sin huecos}, fracción de celdas
+    rellenadas con el suelo vecino). El avance va de desde a hasta"""
     gdal.SetConfigOption("GDAL_DISABLE_READDIR_ON_OPEN", "EMPTY_DIR")
     red.configurar_gdal()
     gdal.SetConfigOption("GDAL_HTTP_USERAGENT", AGENTE)
     trabajos = [(p, d) for p in PROPIEDADES for d in PROFUNDIDADES]
     datos, hechos = {}, 0
-    progreso(0.02, "Downloading the soil properties from SoilGrids...")
+    progreso(desde, "Downloading the soil properties from SoilGrids...")
     with ThreadPoolExecutor(max_workers=6) as grupo:
         futuros = {grupo.submit(_leer, p, d, malla): (p, d) for p, d in trabajos}
         pendientes = set(futuros)
@@ -271,22 +269,37 @@ def descargar_suelos(ruta_dem, destino, progreso=None, cancelado=None):
                     datos[futuros[futuro]] = futuro.result()
                     hechos += 1
                 if listos:
-                    progreso(0.02 + 0.78 * hechos / len(trabajos),
+                    progreso(desde + (hasta - desde) * hechos / len(trabajos),
                              f"Downloading the soil properties from SoilGrids ({hechos} of {len(trabajos)})...")
         except BaseException:
             for f in futuros:
                 f.cancel()
             raise
     _comprobar(cancelado)
-    progreso(0.82, "Grouping the soils...")
     #Celdas sin datos (zonas urbanas, agua): se toma el suelo vecino
     validas = ~np.isnan(datos[("clay", "0-5cm")])
     if not validas.any():
         raise ErrorDescarga("SoilGrids has no soil data in the area of the DEM (it may be sea or a city).")
-    rellenadas = float((~validas).mean())
     for clave in datos:
         datos[clave] = _rellenar(datos[clave])
-    #Textura de los primeros 30 cm de cada celda
+    return datos, float((~validas).mean())
+
+
+def medias(datos, mascara):
+    """Valores medios de las celdas de mascara, como los pide perfil: [propiedad][profundidad]"""
+    return {p: {d: float(np.mean(datos[(p, d)][mascara])) for d in PROFUNDIDADES} for p in PROPIEDADES}
+
+
+def filas_suelo(ident, nombre, valores):
+    """(fila de Soil, filas de Soil layers) de un tipo de suelo"""
+    suelo, filas = perfil(valores)
+    return ({"Soil_ID": ident, "Soil_Name": nombre, **suelo},
+            [{"Soil_ID": ident, "Layer_Number": n, **fila} for n, fila in enumerate(filas, start=1)])
+
+
+def agrupar_texturas(datos):
+    """Tipos de suelo de SoilGrids (clase de textura de los primeros 30 cm): (código de cada celda desde 1, filas de
+    Soil, filas de Soil layers, {Soil_ID: fracción del área})"""
     peso = {"0-5cm": 5, "5-15cm": 10, "15-30cm": 15}
     arena = sum(datos[("sand", d)] * w for d, w in peso.items()) / 30
     arcilla = sum(datos[("clay", d)] * w for d, w in peso.items()) / 30
@@ -303,55 +316,78 @@ def descargar_suelos(ruta_dem, destino, progreso=None, cancelado=None):
         mascara = texturas == textura
         codigo[mascara] = n
         ident = "SG_" + textura.capitalize().replace(" ", "_")
-        valores = {p: {d: float(np.mean(datos[(p, d)][mascara])) for d in PROFUNDIDADES} for p in PROPIEDADES}
-        suelo, filas = perfil(valores)
-        suelos.append({"Soil_ID": ident, "Soil_Name": f"SoilGrids {textura} (estimated)", **suelo})
-        for numero, fila in enumerate(filas, start=1):
-            capas.append({"Soil_ID": ident, "Layer_Number": numero, **fila})
+        suelo, filas = filas_suelo(ident, f"SoilGrids {textura} (estimated)", medias(datos, mascara))
+        suelos.append(suelo)
+        capas.extend(filas)
         porcentajes[ident] = float(mascara.mean())
+    return codigo, suelos, capas, porcentajes
 
-    _comprobar(cancelado)
-    progreso(0.9, "Converting to polygons...")
+
+def poligonos_malla(codigo, malla):
+    """Lista de (código, polígono de OGR) de una matriz de códigos en la malla (0 = nada)"""
     xmin, _, _, ymax = malla["limites"]
+    nfil, ncol = codigo.shape
     memoria = gdal.GetDriverByName("MEM").Create("", ncol, nfil, 1, gdal.GDT_Int16)
     memoria.SetGeoTransform((xmin, malla["celda"], 0, ymax, 0, -malla["celda"]))
     memoria.SetProjection(malla["wkt"])
     banda = memoria.GetRasterBand(1)
     banda.WriteArray(codigo)
     banda.SetNoDataValue(0)
-    if os.path.exists(destino):
-        ogr.GetDriverByName("GPKG").DeleteDataSource(destino)
-    salida = ogr.GetDriverByName("GPKG").CreateDataSource(destino)
-    if salida is None:
-        raise ErrorDescarga(f"The file {destino} could not be created.")
     #La fuente de datos tiene que seguir referenciada mientras se usa su capa (si no, GDAL la libera y se cierra QGIS)
     #GDAL 3.11 (QGIS 4) da por obsoleto el driver "Memory": los vectores en memoria van con "MEM"
     memoria_vectorial = ogr.GetDriverByName("MEM" if int(gdal.VersionInfo()) >= 3110000 else "Memory").CreateDataSource("")
     capa_tmp = memoria_vectorial.CreateLayer("tmp", srs=_srs(malla["wkt"]), geom_type=ogr.wkbPolygon)
     capa_tmp.CreateField(ogr.FieldDefn("codigo", ogr.OFTInteger))
     gdal.Polygonize(banda, banda, capa_tmp, 0)
+    poligonos = [(f.GetField("codigo"), f.GetGeometryRef().Clone()) for f in capa_tmp if f.GetField("codigo")]
+    capa_tmp = None
+    memoria_vectorial = None
+    return poligonos
+
+
+def escribir_mapa(destino, malla, poligonos, extra=()):
+    """GeoPackage destino con la capa soils. poligonos: (fila de Soil, geometría, valores de los campos extra);
+    extra: (nombre, tipo de OGR) de los campos además de Soil_ID, Texture e Hydro_group"""
+    if os.path.exists(destino):
+        ogr.GetDriverByName("GPKG").DeleteDataSource(destino)
+    salida = ogr.GetDriverByName("GPKG").CreateDataSource(destino)
+    if salida is None:
+        raise ErrorDescarga(f"The file {destino} could not be created.")
     capa = salida.CreateLayer(CAPA, srs=_srs(malla["wkt"]), geom_type=ogr.wkbMultiPolygon)
     for nombre, ancho in ((CAMPO_ID, 30), ("Texture", 30), ("Hydro_group", 2)):
         campo = ogr.FieldDefn(nombre, ogr.OFTString)
         campo.SetWidth(ancho)
         capa.CreateField(campo)
+    for nombre, tipo in extra:
+        capa.CreateField(ogr.FieldDefn(nombre, tipo))
     capa.StartTransaction()
-    for f in capa_tmp:
-        n = f.GetField("codigo")
-        if not n:
-            continue
+    for suelo, geometria, valores in poligonos:
         nuevo = ogr.Feature(capa.GetLayerDefn())
-        nuevo.SetField(CAMPO_ID, suelos[n - 1]["Soil_ID"])
-        nuevo.SetField("Texture", suelos[n - 1]["Soil_Texture"])
-        nuevo.SetField("Hydro_group", suelos[n - 1]["Hydrologic_Soil_Group"])
-        nuevo.SetGeometry(ogr.ForceToMultiPolygon(f.GetGeometryRef().Clone()))
+        nuevo.SetField(CAMPO_ID, suelo["Soil_ID"])
+        nuevo.SetField("Texture", suelo["Soil_Texture"])
+        nuevo.SetField("Hydro_group", suelo["Hydrologic_Soil_Group"])
+        for (nombre, _), valor in zip(extra, valores):
+            nuevo.SetField(nombre, valor)
+        nuevo.SetGeometry(ogr.ForceToMultiPolygon(geometria))
         capa.CreateFeature(nuevo)
     capa.CommitTransaction()
+    capa = None
     salida = None
-    memoria_vectorial = None
-    memoria = None
+
+
+def descargar_suelos(ruta_dem, destino, progreso=None, cancelado=None):
+    """Suelos de SoilGrids de la zona del DEM: polígonos en el GeoPackage destino (capa soils, columnas Soil_ID y
+    Texture) y las filas de Soil y Soil layers. Devuelve un informe"""
+    progreso = progreso or (lambda fraccion, texto: None)
+    malla = malla_de_dem(ruta_dem)
+    datos, rellenadas = leer_soilgrids(malla, progreso, cancelado)
+    progreso(0.82, "Grouping the soils...")
+    codigo, suelos, capas, porcentajes = agrupar_texturas(datos)
+    _comprobar(cancelado)
+    progreso(0.9, "Converting to polygons...")
+    escribir_mapa(destino, malla, [(suelos[n - 1], g, ()) for n, g in poligonos_malla(codigo, malla)])
     progreso(1.0, "Done")
-    return {"destino": destino, "suelos": suelos, "capas": capas, "porcentajes": porcentajes,
+    return {"fuente": "SoilGrids", "destino": destino, "suelos": suelos, "capas": capas, "porcentajes": porcentajes,
             "rellenadas": rellenadas}
 
 
@@ -362,8 +398,9 @@ def escribir_suelos(carpeta, informe):
     from .procesamiento_inputs import soil_col, soil_layer_col, fila_annagnps
     os.makedirs(carpeta, exist_ok=True)
     rutas = []
-    for base, columnas, filas in (("soil_SoilGrids", soil_col, informe["suelos"]),
-                                  ("soil_layer_SoilGrids", soil_layer_col, informe["capas"])):
+    fuente = informe.get("fuente", "SoilGrids")
+    for base, columnas, filas in ((f"soil_{fuente}", soil_col, informe["suelos"]),
+                                  (f"soil_layer_{fuente}", soil_layer_col, informe["capas"])):
         nombre, n = base + ".csv", 2
         while os.path.exists(os.path.join(carpeta, nombre)):
             nombre, n = f"{base}_{n}.csv", n + 1
@@ -380,9 +417,12 @@ def escribir_suelos(carpeta, informe):
     return tuple(rutas)
 
 
-def texto_suelos(informe):
+def texto_suelos(informe, maximo=8):
+    """Resumen de los tipos de suelo, de más a menos extenso (como mucho maximo)"""
+    suelos = sorted(informe["suelos"], key=lambda s: -informe["porcentajes"][s["Soil_ID"]])
+    resto = f"; and {len(suelos) - maximo} more" if len(suelos) > maximo else ""
     return "; ".join(f"{s['Soil_ID']} {informe['porcentajes'][s['Soil_ID']]:.0%} (group {s['Hydrologic_Soil_Group']}, "
-                     f"K {s['K_Factor']:.3f})" for s in informe["suelos"])
+                     f"K {s['K_Factor']:.3f})" for s in suelos[:maximo]) + resto
 
 
 #VENTANA (QGIS)
@@ -390,17 +430,78 @@ def texto_suelos(informe):
 def crear_ventana(padre, estilo, ruta_dem, nombre_dem, carpeta_destino, ficheros_suelo, al_terminar):
     """Ventana de descarga de los suelos. ficheros_suelo: nombres de los ficheros de suelo que ya tiene Processing.
     al_terminar(informe, crear_ficheros)"""
-    from qgis.PyQt import QtWidgets
+    from qgis.PyQt import QtCore, QtGui, QtWidgets
     from qgis.core import QgsApplication, QgsTask
+    from . import descarga_suelos_navarra as navarra
+
+    AZUL, TIERRA, GRIS = "#3f6ea5", "#c69c6d", "#d8dee4"
+
+    class TarjetaFuente(QtWidgets.QFrame):
+        """Tarjeta de una fuente de datos: se elige pulsando en cualquier parte"""
+        def __init__(self, titulo, insignia, lineas, radio):
+            super().__init__()
+            self.setObjectName("tarjeta_fuente")
+            self.radio = radio
+            caja = QtWidgets.QVBoxLayout(self)
+            caja.setContentsMargins(12, 10, 12, 10)
+            caja.setSpacing(4)
+            radio.setText(titulo)
+            radio.setStyleSheet("font-weight: bold; font-size: 10pt;")
+            caja.addWidget(radio)
+            self.insignia = QtWidgets.QLabel(insignia)
+            self.textos = [self.insignia]
+            for linea in lineas:
+                e = QtWidgets.QLabel(linea)
+                e.setStyleSheet("color: #55606b;")
+                self.textos.append(e)
+            for e in self.textos:
+                e.setWordWrap(True)
+                caja.addWidget(e)
+            caja.addStretch(1)
+            radio.toggled.connect(self.pintar)
+            self.pintar()
+
+        def pintar(self, *_):
+            elegida, activa = self.radio.isChecked(), self.isEnabled()
+            borde = f"2px solid {AZUL}" if elegida else f"1px solid {GRIS}"
+            fondo = "#f2f7fc" if elegida else ("#ffffff" if activa else "#f4f6f8")
+            self.setStyleSheet(f"QFrame#tarjeta_fuente {{ background-color: {fondo}; border: {borde}; "
+                               "border-radius: 10px; }")
+            self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor if activa else QtCore.Qt.CursorShape.ArrowCursor)
+
+        def mousePressEvent(self, evento):
+            if self.isEnabled():
+                self.radio.pressed.emit()
+                self.radio.setChecked(True)
+
+    class BarraCobertura(QtWidgets.QWidget):
+        """Parte de la zona del DEM con mapa de IDENA (azul) y la que se completa con SoilGrids (tierra)"""
+        def __init__(self):
+            super().__init__()
+            self.fraccion = 0.0
+            self.setFixedHeight(14)
+
+        def paintEvent(self, evento):
+            p = QtGui.QPainter(self)
+            p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+            forma = QtGui.QPainterPath()
+            forma.addRoundedRect(QtCore.QRectF(self.rect()), 7, 7)
+            p.setClipPath(forma)
+            p.fillRect(self.rect(), QtGui.QColor(TIERRA))
+            p.fillRect(0, 0, round(self.width() * self.fraccion), self.height(), QtGui.QColor(AZUL))
+            p.end()
 
     class VentanaDescargaSuelos(QtWidgets.QDialog):
         def __init__(self):
             super().__init__(padre)
             self.tarea = None
+            self.tarea_cobertura = None
+            self.elegida_a_mano = False
+            self.con_idena = False
             self.texto_estado = ""
             self.setWindowTitle("Download soils")
             self.setStyleSheet(estilo)
-            self.setMinimumWidth(620)
+            self.setMinimumWidth(760)
             gris = "color: #55606b;"
             caja = QtWidgets.QVBoxLayout(self)
             caja.setSpacing(8)
@@ -415,30 +516,63 @@ def crear_ventana(padre, estilo, ruta_dem, nombre_dem, carpeta_destino, ficheros
             def titulo(texto):
                 etiqueta(texto, "font-weight: bold; font-size: 11pt; color: #1f3b5c; margin-top: 6px;")
 
-            etiqueta("Downloads the soils of the area of the DEM from SoilGrids (ISRIC, cells of 250 m, the whole "
-                     "world, free) and makes the soil map of this tab: one polygon layer with the column "
-                     f"{CAMPO_ID}, saved in Preprocessing_inputs, added to QGIS and chosen as the soil map.")
+            etiqueta("Makes the soil map of this tab from public data, downloaded now for the area of the DEM. It is "
+                     f"saved in Preprocessing_inputs, added to QGIS and chosen as the soil map (column {CAMPO_ID}).")
             titulo("1. Area")
             try:
                 malla = malla_de_dem(ruta_dem)
                 xmin, ymin, xmax, ymax = malla["limites"]
                 m = malla["metros"]
                 texto = (f"The area of the DEM <b>{nombre_dem}</b>: {(xmax - xmin) * m / 1000:.1f} x "
-                         f"{(ymax - ymin) * m / 1000:.1f} km. It takes about half a minute.")
+                         f"{(ymax - ymin) * m / 1000:.1f} km.")
                 self.valido = True
+                self.en_navarra = navarra.caja_navarra(malla) is not None
             except ErrorDescarga as e:
                 texto = f"<span style='color:#a83232'>{e}</span>"
-                self.valido = False
+                self.valido = self.en_navarra = False
             etiqueta(texto, "")
-            titulo("2. How the soils are made")
-            etiqueta("Each soil type is a USDA texture class of the top 30 cm (SG_Loam, SG_Clay_loam...), with the "
-                     "average profile of its cells in 4 layers (0-15, 15-30, 30-60 and 60-100 cm): texture, rock "
-                     "fragments, bulk density, organic matter and pH from SoilGrids. Field capacity, wilting point and "
-                     "saturated conductivity are estimated with Saxton and Rawls (2006), the K factor with the "
-                     "RUSLE equation of the mean particle size and the hydrologic group from the conductivity (NRCS). SoilGrids has no data in cities "
-                     "and water: there the neighbouring soil is used.")
-            etiqueta("These are estimates at 250 m: they let the model run without a soil map, but a local soil map "
-                     "is better when there is one.", "color: #8a5a00;")
+            titulo("2. Source of the soils")
+            self.r_idena, self.r_soilgrids = QtWidgets.QRadioButton(), QtWidgets.QRadioButton()
+            #Cada botón está en su tarjeta: el grupo hace que se excluyan
+            self.grupo = QtWidgets.QButtonGroup(self)
+            self.grupo.addButton(self.r_idena)
+            self.grupo.addButton(self.r_soilgrids)
+            self.t_idena = TarjetaFuente(
+                "Navarra soil map (IDENA)", "",
+                ["\u2022 Local soil map, scale 1:25,000: one soil type per soil series.",
+                 "\u2022 Topsoil measured in the laboratory: texture, organic matter and pH.",
+                 "\u2022 It covers about a third of Navarra; SoilGrids fills the rest.",
+                 "\u2022 About 1 minute the first time, less afterwards."], self.r_idena)
+            self.t_soilgrids = TarjetaFuente(
+                "SoilGrids (ISRIC)", "<span style='color:#55606b'><b>Whole world</b></span>",
+                ["\u2022 Global prediction in cells of 250 m.",
+                 "\u2022 One soil type per texture class (clay loam, silt loam...).",
+                 "\u2022 All the properties are estimated.",
+                 "\u2022 About half a minute."], self.r_soilgrids)
+            fuentes = QtWidgets.QHBoxLayout()
+            fuentes.setSpacing(10)
+            fuentes.addWidget(self.t_idena, 1)
+            fuentes.addWidget(self.t_soilgrids, 1)
+            caja.addLayout(fuentes)
+            self.barra_cobertura = BarraCobertura()
+            self.barra_cobertura.hide()
+            caja.addWidget(self.barra_cobertura)
+            self.lbl_cobertura = etiqueta("", "")
+            self.lbl_cobertura.hide()
+            self.lbl_como = etiqueta("", "")
+            self.lbl_como.setTextFormat(QtCore.Qt.TextFormat.RichText)
+            self.lbl_como.setOpenExternalLinks(True)
+            self.lbl_aviso = etiqueta("", "color: #8a5a00;")
+            self.r_soilgrids.setChecked(True)
+            self.r_idena.toggled.connect(self.explicar)
+            #pressed no salta con setChecked: así se sabe si la fuente la ha elegido el usuario
+            self.r_idena.pressed.connect(self.marcar_a_mano)
+            self.r_soilgrids.pressed.connect(self.marcar_a_mano)
+            if self.en_navarra:
+                self.insignia_idena("Checking if the map covers your DEM...", "#55606b")
+            else:
+                self.desactivar_idena("Only for DEMs in Navarra (Spain)")
+            self.explicar()
             titulo("3. Soil files for the Processing tab")
             self.chk_ficheros = QtWidgets.QCheckBox("Create the Soil and Soil layers files of AnnAGNPS")
             caja.addWidget(self.chk_ficheros)
@@ -468,10 +602,102 @@ def crear_ventana(padre, estilo, ruta_dem, nombre_dem, carpeta_destino, ficheros
             self.b_descargar.clicked.connect(self.descargar_o_cancelar)
             self.b_cerrar.clicked.connect(self.close)
 
+        def marcar_a_mano(self):
+            self.elegida_a_mano = True
+
+        def insignia_idena(self, texto, color):
+            self.t_idena.insignia.setText(f"<span style='color:{color}'><b>{texto}</b></span>")
+
+        def desactivar_idena(self, texto):
+            self.insignia_idena(texto, "#6b7783")
+            self.t_idena.setEnabled(False)
+            self.r_soilgrids.setChecked(True)
+            self.t_idena.pintar()
+
+        def explicar(self, *_):
+            """Cómo se hacen los suelos con la fuente elegida: qué dato sale de dónde"""
+            idena = self.r_idena.isChecked()
+            enlace = "<a style='color:#3f6ea5' href='{}'>{}</a>"
+            soilgrids = enlace.format("https://soilgrids.org", "SoilGrids")
+            calculo = ("Calculated from the texture and organic matter: Saxton and Rawls (2006), RUSLE K factor and NRCS "
+                       "groups")
+            if idena:
+                filas = [
+                    ("Soil types and limits", enlace.format("https://idena.navarra.es", "IDENA") +
+                     ", soil map 1:25,000 (Government of Navarra): main soil series of each polygon"),
+                    ("Topsoil, 0-30 cm", "Average of the lab analyses of each series, from the " + enlace.format(
+                        "https://suelosespana.itacyl.es/descarga", "soil database of ITACyL")),
+                    ("Below 30 cm", "Lab texture plus its change with depth in " + soilgrids + "; the other properties, "
+                     "directly from SoilGrids"),
+                    ("Bulk density", soilgrids),
+                    ("Water, Ks, K, group", calculo)]
+                aviso = ("Below 30 cm the soils are estimated, and the hydrologic group depends on those layers: check it. "
+                         "Water, rock and towns have no soil series and are filled with SoilGrids.")
+            else:
+                filas = [
+                    ("Soil types and limits", soilgrids + ": USDA texture class of the top 30 cm in each cell"),
+                    ("4 layers to 100 cm", "Average of the cells of each type: texture, rock fragments, bulk density, "
+                     "organic matter and pH"),
+                    ("Water, Ks, K, group", calculo)]
+                aviso = ("These are estimates at 250 m: they let the model run without a soil map, but a local soil map is "
+                         "better when there is one. In cities and water the neighbouring soil is used.")
+            self.lbl_como.setText("<table cellspacing='0' cellpadding='3'>" + "".join(
+                f"<tr><td style='white-space:nowrap; color:#1f3b5c'><b>{a}</b>&nbsp;&nbsp;</td>"
+                f"<td style='color:#55606b'>{b}</td></tr>" for a, b in filas) + "</table>")
+            self.lbl_aviso.setText(aviso)
+            con_barra = idena and self.lbl_cobertura.text() != ""
+            self.barra_cobertura.setVisible(con_barra)
+            self.lbl_cobertura.setVisible(con_barra)
+            self.ajustar_alturas()
+
+        def buscar_cobertura(self):
+            """Pregunta a IDENA, sin bloquear la ventana, qué parte del DEM tiene mapa de suelos"""
+            if not self.en_navarra or self.tarea_cobertura is not None:
+                return
+
+            def trabajo(tarea):
+                #En un diccionario: QgsTask no entrega el resultado si es 0
+                return {"fraccion": navarra.cobertura_estimada(ruta_dem, tarea.isCanceled)}
+            self.tarea_cobertura = QgsTask.fromFunction("Checking the soil map of Navarra", trabajo,
+                                                        on_finished=self.cobertura_lista)
+            QgsApplication.taskManager().addTask(self.tarea_cobertura)
+
+        def cobertura_lista(self, excepcion, resultado=None):
+            fraccion = resultado["fraccion"] if resultado else None
+            if excepcion is not None or fraccion is None:
+                self.insignia_idena("IDENA did not answer: coverage unknown", "#8a5a00")
+            elif fraccion < 0.005:
+                self.desactivar_idena("The map has not been made yet in this area")
+            else:
+                cuanto = "Covers almost all" if fraccion > 0.985 else f"Covers about {fraccion:.0%}"
+                self.insignia_idena(cuanto + " of your DEM" + (
+                    " \u2022 Recommended" if fraccion >= 0.5 else ""), "#2e7d4f")
+                self.barra_cobertura.fraccion = fraccion
+                self.barra_cobertura.update()
+                self.lbl_cobertura.setText(
+                    f"<span style='color:{AZUL}'>\u25a0</span> Navarra soil map, "
+                    f"{'almost all' if fraccion > 0.985 else f'about {fraccion:.0%}'} &nbsp;&nbsp; "
+                    f"<span style='color:{TIERRA}'>\u25a0</span> SoilGrids, the rest")
+                #Se propone la mejor fuente, sin cambiar lo que ya haya elegido el usuario
+                if fraccion >= 0.5 and not self.elegida_a_mano and self.tarea is None:
+                    self.r_idena.setChecked(True)
+            self.explicar()
+
+        def bloquear(self, si):
+            """Durante la descarga no se puede cambiar la fuente ni la casilla"""
+            self.chk_ficheros.setEnabled(not si)
+            for t in (self.t_idena, self.t_soilgrids):
+                t.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, si)
+                t.radio.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus if si else QtCore.Qt.FocusPolicy.StrongFocus)
+
         def ajustar_alturas(self):
             """Altura de las etiquetas de varias líneas para el ancho de la ventana (Qt no la calcula bien)"""
+            de_tarjetas = self.t_idena.textos + self.t_soilgrids.textos if hasattr(self, "t_soilgrids") else []
             for e in self.findChildren(QtWidgets.QLabel):
-                if e.wordWrap():
+                if e in de_tarjetas:
+                    ancho = e.width() if e.isVisible() and e.width() > 50 else (self.width() - 80) // 2
+                    e.setMinimumHeight(e.heightForWidth(ancho) if e.text() else 0)
+                elif e.wordWrap():
                     ancho = e.width() if e.isVisible() and e.width() > 50 else \
                         self.width() - 2 * self.layout().contentsMargins().left()
                     e.setMinimumHeight(e.heightForWidth(ancho) if e.text() else 0)
@@ -483,27 +709,36 @@ def crear_ventana(padre, estilo, ruta_dem, nombre_dem, carpeta_destino, ficheros
         def showEvent(self, evento):
             super().showEvent(evento)
             self.ajustar_alturas()
+            self.buscar_cobertura()
 
         def descargar_o_cancelar(self):
             if self.tarea is not None:
                 self.tarea.cancel()
                 self.lbl_estado.setText("Cancelling...")
                 return
-            nombre, n = "soils_SoilGrids.gpkg", 2
+            idena = self.r_idena.isChecked()
+            fuente = "IDENA" if idena else "SoilGrids"
+            nombre, n = f"soils_{fuente}.gpkg", 2
             while os.path.exists(os.path.join(carpeta_destino, nombre)):
-                nombre, n = f"soils_SoilGrids_{n}.gpkg", n + 1
+                nombre, n = f"soils_{fuente}_{n}.gpkg", n + 1
             destino = os.path.join(carpeta_destino, nombre)
             self.texto_estado = "Starting..."
+            #Fuera del complemento: ni pesa en él ni se borra al actualizarlo
+            carpeta_cache = os.path.join(QgsApplication.qgisSettingsDirPath(), "qannagnps_cache")
 
             def trabajo(tarea, destino):
                 def progreso(fraccion, texto):
                     self.texto_estado = texto
                     tarea.setProgress(fraccion * 100)
+                if idena:
+                    return navarra.descargar_suelos_navarra(ruta_dem, destino, carpeta_cache, progreso,
+                                                            tarea.isCanceled)
                 return descargar_suelos(ruta_dem, destino, progreso, tarea.isCanceled)
 
             self.tarea = QgsTask.fromFunction("Downloading soils", trabajo, destino, on_finished=self.terminado)
             self.tarea.progressChanged.connect(self.progreso)
-            self.chk_ficheros.setEnabled(False)
+            self.con_idena = idena
+            self.bloquear(True)
             self.b_descargar.setText("Cancel")
             self.barra.setValue(0)
             self.barra.show()
@@ -517,7 +752,7 @@ def crear_ventana(padre, estilo, ruta_dem, nombre_dem, carpeta_destino, ficheros
 
         def terminado(self, excepcion, informe=None):
             self.tarea = None
-            self.chk_ficheros.setEnabled(True)
+            self.bloquear(False)
             self.b_descargar.setText("Download")
             self.barra.hide()
             if isinstance(excepcion, Cancelado) or (excepcion is None and informe is None):
@@ -528,12 +763,24 @@ def crear_ventana(padre, estilo, ruta_dem, nombre_dem, carpeta_destino, ficheros
                     f"Unexpected error while downloading the soils: {excepcion}"
                 self.lbl_estado.setText("<span style='color:#a83232'>" + mensaje + "</span>")
                 self.ajustar_alturas()
-                QtWidgets.QMessageBox.warning(self, "Download soils", mensaje)
+                if not self.con_idena:
+                    QtWidgets.QMessageBox.warning(self, "Download soils", mensaje)
+                    return
+                botones = QtWidgets.QMessageBox.StandardButton
+                if QtWidgets.QMessageBox.question(self, "Download soils", mensaje + "\n\nDownload the soils from "
+                                                  "SoilGrids instead?", botones.Yes | botones.No) == botones.Yes:
+                    self.r_soilgrids.setChecked(True)
+                    self.descargar_o_cancelar()
                 return
             self.close()
             al_terminar(informe, self.chk_ficheros.isChecked())
 
         def closeEvent(self, evento):
+            if self.tarea_cobertura is not None:
+                try:
+                    self.tarea_cobertura.cancel()
+                except RuntimeError: #ya terminada: QGIS la ha borrado
+                    pass
             if self.tarea is not None:
                 self.tarea.cancel()
             super().closeEvent(evento)

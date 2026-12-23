@@ -7,7 +7,7 @@ name=QAnnAGNPS
 qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 description=AnnAGNPS in QGIS: build, run, calibrate and compare watershed models of runoff, soil erosion and diffuse pollution (sediment, nutrients, pesticides)
-version=2.5.0
+version=2.6.0
 author=Iñigo Barberena Ruiz
 email=inigo.barberena@unavarra.es
 
@@ -15,7 +15,7 @@ about=QAnnAGNPS brings the USDA AnnAGNPS model (Annualized Agricultural Non-Poin
   AnnAGNPS is a continuous, daily simulation model that estimates how much runoff, sediment, nitrogen, phosphorus, organic carbon and pesticides leave agricultural watersheds, where they come from and how they respond to management.
   Main features:
   - Preprocessing: watershed delineation, drainage network and cells with TopAGNPS from a DEM, and the soil and management maps of each cell.
-  - Automatic data download (no registration): DEM (IGN for Spain, USGS 3DEP for the USA, Copernicus GLO-30 worldwide), daily climate (NASA POWER, Open-Meteo), land cover (ESA WorldCover), soils (ISRIC SoilGrids) and, in Spain, the crops declared to the CAP (FEGA SIGPAC) to build crop rotations field by field.
+  - Automatic data download (no registration): DEM (IGN for Spain, USGS 3DEP for the USA, Copernicus GLO-30 worldwide), daily climate (NASA POWER, Open-Meteo), land cover (ESA WorldCover), soils (ISRIC SoilGrids and, in Navarra, the 1:25,000 soil map of IDENA with lab analyses) and, in Spain, the crops declared to the CAP (FEGA SIGPAC) to build crop rotations field by field.
   - Processing: guided input editor for the AnnAGNPS data sections, with sensible defaults and checks before running the model.
   - Results: maps and graphs of runoff, erosion and nutrient losses by cell and over time, and ephemeral gully erosion.
   - Sensitivity and uncertainty analysis (Sobol and Morris methods) run in parallel on all CPU cores.
@@ -33,7 +33,11 @@ repository=https://github.com/Inigobarbe/QAnnAGNPS
 
 hasProcessingProvider=no
 # Changelog:
-changelog=2.5.0
+changelog=2.6.0
+  - Soil download for Navarra (Spain): new source with the 1:25,000 soil map of IDENA and lab analyses, next to SoilGrids
+  - The soil download window explains each source and shows how much of your watershed it covers
+  - Processing always produces AnnAGNPS_AA.csv, the file the Outputs window needs, even if its output options were turned off
+  2.5.0
   - Export and import saved projects as a .zip, to move them to another computer
   - New scenario: choose which project it starts from (by default, the base project of the opened scenario)
   - Pick the color of each scenario in Scenario analysis; automatic colors are now always distinct

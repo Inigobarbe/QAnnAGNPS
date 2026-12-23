@@ -665,3 +665,35 @@ def escribir_valores_fila(ruta, columnas_nuevas, valores):
         escritor = csv.writer(fichero)
         escritor.writerow(cabecera)
         escritor.writerows(filas)
+
+
+#Columnas de Output Options - Global sin las que AnnAGNPS no escribe AnnAGNPS_AA.csv, o lo escribe sin los valores por
+#celda. Comprobado con AnnAGNPS v6.00.r.058 y el ejemplo de Ohio: vacías (el valor por defecto) sale entero aunque
+#las demás sean F; con F en las tres unidades, o en V2_AA y las Glbl_All_AA_*, no sale, y el modelo acaba sin errores.
+#Se vacían y no se ponen a T: con T escriben además el detalle de cada elemento (1445 ficheros y 43 MB en vez de 77 y 4).
+#Solo V2_AA va a T, que no añade nada: una fila de datos toda vacía para a AnnAGNPS con un error
+COLUMNAS_RESUMEN_AA = ("V2_AA", "Glbl_All_V2/3_Mass", "Glbl_All_V2/3_Ratio", "Glbl_All_V2/3_UA", "Glbl_All_Cells",
+                       "Glbl_All_Feedlots", "Glbl_All_Fld_Ponds", "Glbl_All_Gullies", "Glbl_All_Pt_Srcs",
+                       "Glbl_All_Reaches", "Glbl_All_Impound", "Glbl_All_Wetlands")
+
+
+def asegurar_resumen_aa(carpeta_processing):
+    """Before running AnnAGNPS: empties (default value) the COLUMNAS_RESUMEN_AA that are F in the Output Options -
+    Global file of the annagnps_master.csv of carpeta_processing, so that AnnAGNPS_AA.csv is always written. The rest of the
+    options aren't changed. Returns the columns that were F"""
+    leido = leer_filas_csv(os.path.join(carpeta_processing, "annagnps_master.csv"))
+    if leido is None:
+        return []
+    activadas = []
+    for fila in leido[1]:
+        if len(fila) < 2 or fila[0].strip().lower() != "output options - global" or not fila[1].strip():
+            continue
+        ruta = os.path.join(carpeta_processing, fila[1].strip().lstrip(".\\/"))
+        valores = (valores_primera_fila(ruta) if os.path.isfile(ruta) else None) or {}
+        cambios = {c: "" for c, v in valores.items()
+                   if c.strip() in COLUMNAS_RESUMEN_AA and v and not v.upper().startswith("T")}
+        if cambios:
+            activadas += [c.strip() for c in cambios]
+            cambios["V2_AA"] = "T"
+            escribir_valores_fila(ruta, out_global_col, cambios)
+    return activadas
