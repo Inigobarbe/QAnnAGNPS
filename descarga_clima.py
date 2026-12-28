@@ -7,7 +7,10 @@ Fuentes (las dos sin clave, en todo el mundo; probadas):
 - Open-Meteo (API archive): reanálisis ERA5 / ERA5-Land de Copernicus, celdas de 9-25 km, desde 1940. Gratis para
   uso no comercial (licencia CC BY 4.0 de los datos).
 
-Son datos de reanálisis (modelo + observaciones), no de una estación: la lluvia diaria de un punto suele quedar
+- Meteo Navarra (descarga_clima_navarra.py): lo medido en la estación del Gobierno de Navarra más cercana. Es la
+  propuesta si el punto está en Navarra. En "Advanced options" se puede elegir otra o interpolar varias.
+
+Las dos primeras son datos de reanálisis (modelo + observaciones), no de una estación: la lluvia diaria de un punto suele quedar
 suavizada (menos días secos y picos más bajos que en un pluviómetro). Se dice en la ventana.
 
 La conversión y las comprobaciones (rangos, huecos, días que faltan) son las del importador de estaciones
@@ -18,7 +21,9 @@ import csv
 import datetime
 import json
 import os
+import re
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -47,7 +52,12 @@ FUENTES = {
                                  "cells of 9 to 25 km (more detail than POWER), from 1940. Free for non-commercial use."},
     "power": {"nombre": "NASA POWER (MERRA-2, about 50 km)", "corto": "NASA_POWER", "inicio": datetime.date(1981, 1, 1),
               "retraso": 7,
-              "descripcion": "NASA reanalysis and satellite data, cells of about 50 km, from 1981. Public domain."}
+              "descripcion": "NASA reanalysis and satellite data, cells of about 50 km, from 1981. Public domain."},
+    "navarra": {"nombre": "Meteo Navarra weather stations (measured data, only Navarre)", "corto": "Meteo Navarra",
+                "inicio": datetime.date(1900, 1, 1), "retraso": 0,
+                "descripcion": "Daily data measured by the stations of the Government of Navarre (meteo.navarra.es), up to "
+                               "the last complete year. Automatic stations measure everything but the sky cover; manual ones, only "
+                               "temperature and rain. What a station doesn't measure, and its gaps, are completed with ERA5."}
 }
 
 
@@ -196,21 +206,37 @@ def _openmeteo(lat, lon, inicio, fin, progreso, cancelado):
     return salida, elevacion
 
 
-def descargar_clima(clave, lat, lon, inicio, fin, progreso=None, cancelado=None):
+def limites(clave, estacion=None):
+    """Primer y último día con datos de la fuente (en Meteo Navarra, los de los ficheros de la estación, desde que hay
+    ERA5 para completarlos)"""
+    if estacion:
+        return max(datetime.date(estacion["desde"], 1, 1), FUENTES["openmeteo"]["inicio"]), datetime.date(estacion["hasta"], 12, 31)
+    return FUENTES[clave]["inicio"], ultimo_dia(clave)
+
+
+def descargar_clima(clave, lat, lon, inicio, fin, progreso=None, cancelado=None, estacion=None):
     """Clima diario de un punto (lat, lon en grados WGS84) entre las fechas inicio y fin (datetime.date).
+    estacion: la de descarga_clima_navarra.estaciones_cercanas, si clave es "navarra" (el punto no se usa). Entonces
+    salida.attrs["lluvia_medida"] es la fracción de días con lluvia medida.
     Devuelve (DataFrame con las columnas de climate_daily de AnnAGNPS, informe de importar_clima, elevación)"""
     progreso = progreso or (lambda fraccion, texto: None)
     fuente = FUENTES[clave]
     if not (-90 <= lat <= 90 and -180 <= lon <= 180):
         raise ErrorDescarga("The latitude must be between -90 and 90 and the longitude between -180 and 180.")
-    inicio = max(inicio, fuente["inicio"])
-    fin = min(fin, ultimo_dia(clave))
+    primero, ultimo = limites(clave, estacion)
+    inicio, fin = max(inicio, primero), min(fin, ultimo)
     if fin < inicio:
-        raise ErrorDescarga(f"{fuente['nombre']} has data from {fuente['inicio']:%d/%m/%Y} to about "
-                            f"{ultimo_dia(clave):%d/%m/%Y}: choose dates in that period.")
+        raise ErrorDescarga(f"{estacion['nombre'] if estacion else fuente['nombre']} has data from {primero:%d/%m/%Y} to "
+                            f"about {ultimo:%d/%m/%Y}: choose dates in that period.")
     progreso(0.02, f"Connecting to {fuente['nombre']}...")
-    descarga = _power if clave == "power" else _openmeteo
-    datos, elevacion = descarga(lat, lon, inicio, fin, progreso, cancelado)
+    informe_estacion, lluvia_medida = [], None
+    if clave == "navarra":
+        from . import descarga_clima_navarra
+        datos, elevacion, informe_estacion, lluvia_medida = descarga_clima_navarra.descargar(estacion, inicio, fin, progreso,
+                                                                                            cancelado)
+    else:
+        descarga = _power if clave == "power" else _openmeteo
+        datos, elevacion = descarga(lat, lon, inicio, fin, progreso, cancelado)
     _comprobar(cancelado)
     progreso(0.9, "Checking the data...")
     asignacion = {"date": "fecha", **{c: c for c in ("tmax", "tmin", "precip", "dew", "sky", "wind", "wind_dir",
@@ -227,17 +253,25 @@ def descargar_clima(clave, lat, lon, inicio, fin, progreso=None, cancelado=None)
         raise ErrorDescarga("The downloaded data could not be converted: " + mensaje)
     #El importador dice "dates read as ..." (útil con ficheros de estación, no aquí)
     informe = [(nivel, t.split(" (dates read as")[0] + ("." if " (dates read as" in t else "")) for nivel, t in informe]
-    return salida, informe, elevacion
+    if lluvia_medida is not None:
+        salida.attrs["lluvia_medida"] = lluvia_medida
+    return salida, informe[:1] + informe_estacion + informe[1:], elevacion
 
 
-def fila_estacion(clave, lat, lon, elevacion, salida):
+def _nombre_simple(texto):
+    """Nombre sin tildes, espacios ni signos (AnnAGNPS y los nombres de fichero)"""
+    return re.sub(r"\W+", "_", unicodedata.normalize("NFKD", texto).encode("ascii", "ignore").decode()).strip("_")
+
+
+def fila_estacion(clave, lat, lon, elevacion, salida, estacion=None):
     """Fila de climate_station (CLIMATE DATA - STATION) para los datos descargados"""
     from .procesamiento_inputs import climate_station_col
     fila = {c: "" for c in climate_station_col}
     primero, ultimo = salida.iloc[0], salida.iloc[-1]
     fila.update({
         "Version": "5.51", "Input_Units_Code": "1",
-        "Climate_Station_Name": f"{FUENTES[clave]['corto']}_{abs(lat):.3f}{'N' if lat >= 0 else 'S'}_"
+        "Climate_Station_Name": _nombre_simple(estacion["nombre"]) if estacion else
+                                f"{FUENTES[clave]['corto']}_{abs(lat):.3f}{'N' if lat >= 0 else 'S'}_"
                                 f"{abs(lon):.3f}{'E' if lon >= 0 else 'W'}",
         "Beginning_Climate_Date": f"{int(primero['Month']):02d}/{int(primero['Day']):02d}/{int(primero['Year'])}",
         "Ending_Climate_Date": f"{int(ultimo['Month']):02d}/{int(ultimo['Day']):02d}/{int(ultimo['Year'])}",
@@ -284,11 +318,13 @@ def crear_ventana(iface, padre, estilo, carpeta_destino, punto_inicial, periodo_
     fin, texto) o None. hay_estacion: nombre del fichero de estación que ya tiene el proyecto ("" si ninguno).
     al_terminar(ruta_diario, ruta_estacion o None, texto del informe): al acabar bien"""
     from qgis.PyQt import QtWidgets
-    from qgis.PyQt.QtCore import Qt, QDate
+    from qgis.PyQt.QtCore import Qt, QDate, QTimer
     from qgis.PyQt.QtGui import QColor
     from qgis.core import (Qgis, QgsApplication, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsPointXY,
                            QgsProject, QgsTask)
     from qgis.gui import QgsMapToolEmitPoint, QgsVertexMarker
+
+    from . import descarga_clima_navarra
 
     WGS84 = QgsCoordinateReferenceSystem("EPSG:4326")
 
@@ -297,6 +333,7 @@ def crear_ventana(iface, padre, estilo, carpeta_destino, punto_inicial, periodo_
             super().__init__(padre)
             self.lienzo = iface.mapCanvas()
             self.tarea = None
+            self.cerrada = False
             self.herramienta = None
             self.herramienta_anterior = None
             self.ocultas = []
@@ -311,7 +348,8 @@ def crear_ventana(iface, padre, estilo, carpeta_destino, punto_inicial, periodo_
             caja.setSpacing(8)
 
             intro = QtWidgets.QLabel(
-                "Downloads the daily climate of a point from a free worldwide service and creates the two climate "
+                "Downloads the daily climate of a point from a free worldwide service, or the data of a weather station of "
+                "Navarre (Spain), and creates the two climate "
                 "files of AnnAGNPS (daily data and station), in the climate folder of Processing_inputs. They are "
                 "set in the Climate section.")
             intro.setWordWrap(True)
@@ -383,7 +421,49 @@ def crear_ventana(iface, padre, estilo, carpeta_destino, punto_inicial, periodo_
             self.lbl_fuente.setWordWrap(True)
             self.lbl_fuente.setStyleSheet(gris)
             caja.addWidget(self.lbl_fuente)
-            nota = QtWidgets.QLabel(
+            #Estaciones de Meteo Navarra más cercanas al punto (solo con esa fuente)
+            self.tabla = QtWidgets.QTableWidget(0, 5)
+            self.tabla.setObjectName("tabla_estaciones")
+            self.tabla.setHorizontalHeaderLabels(["Station", "Type", "Distance", "Elevation", "Years"])
+            self.tabla.verticalHeader().hide()
+            self.tabla.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+            self.tabla.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+            self.tabla.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+            self.tabla.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+            self.tabla.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+            self.tabla.verticalHeader().setDefaultSectionSize(24)
+            self.tabla.setFixedHeight(130)
+            #Lo normal, a la vista: la estación más cercana, ya elegida. Elegir otra o interpolar, plegado
+            self.lbl_estacion = QtWidgets.QLabel()
+            self.lbl_estacion.setObjectName("lbl_estacion")
+            self.lbl_estacion.setWordWrap(True)
+            self.lbl_estacion.setStyleSheet("background-color: #e8f1fa; border: 1px solid #b9d0e6; border-radius: 6px; "
+                                            "padding: 6px 10px; color: #1f3b5c;")
+            caja.addWidget(self.lbl_estacion)
+            self.b_avanzado = QtWidgets.QToolButton()
+            self.b_avanzado.setObjectName("b_avanzado")
+            self.b_avanzado.setText(" Advanced options: another station or interpolation")
+            self.b_avanzado.setCheckable(True)
+            self.b_avanzado.setAutoRaise(True)
+            self.b_avanzado.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            self.b_avanzado.setArrowType(Qt.ArrowType.RightArrow)
+            self.b_avanzado.setStyleSheet("QToolButton { border: none; background: transparent; color: #1f5f99; }")
+            caja.addWidget(self.b_avanzado)
+            self.avanzado = QtWidgets.QWidget()
+            caja_av = QtWidgets.QVBoxLayout(self.avanzado)
+            caja_av.setContentsMargins(16, 0, 0, 0)
+            self.r_una = QtWidgets.QRadioButton("Use one station (click it in the table)")
+            self.r_varias = QtWidgets.QRadioButton("Interpolate the ticked stations at the point")
+            self.r_una.setChecked(True)
+            caja_av.addWidget(self.r_una)
+            caja_av.addWidget(self.r_varias)
+            caja_av.addWidget(self.tabla)
+            self.lbl_estaciones = QtWidgets.QLabel()
+            self.lbl_estaciones.setWordWrap(True)
+            self.lbl_estaciones.setStyleSheet(gris)
+            caja_av.addWidget(self.lbl_estaciones)
+            caja.addWidget(self.avanzado)
+            nota = self.nota_reanalisis = QtWidgets.QLabel(
                 "These are reanalysis data (a weather model combined with observations), not measurements of a "
                 "station: the daily rain of a cell is smoother than a rain gauge (more days with light rain, lower "
                 "peaks), so storm runoff and erosion tend to be underestimated. If there is a weather station near "
@@ -424,6 +504,16 @@ def crear_ventana(iface, padre, estilo, carpeta_destino, punto_inicial, periodo_
             fila.addWidget(self.b_cerrar)
             caja.addLayout(fila)
 
+            self.estaciones, self.punto_estaciones, self.tarea_estaciones = [], None, None
+            self.error_estaciones = ""
+            self.estacion_elegida = False #True cuando el usuario elige otra en la tabla: ya no se cambia sola
+            self.marcadas = set() #códigos de las estaciones que se interpolan
+            self.fuente_elegida = False #True cuando el usuario elige la fuente: ya no se propone otra
+            self.espera_estaciones = QTimer(self) #para no pedirlas a cada paso al escribir las coordenadas
+            self.espera_estaciones.setSingleShot(True)
+            self.espera_estaciones.setInterval(500)
+            self.espera_estaciones.timeout.connect(self.buscar_estaciones)
+
             self.marcador = QgsVertexMarker(self.lienzo)
             self.marcador.setIconType(QgsVertexMarker.ICON_CROSS)
             self.marcador.setColor(QColor("#0066ff"))
@@ -451,6 +541,11 @@ def crear_ventana(iface, padre, estilo, carpeta_destino, punto_inicial, periodo_
             self.fecha_inicio.dateChanged.connect(self.actualizar)
             self.fecha_fin.dateChanged.connect(self.actualizar)
             self.combo_fuente.currentIndexChanged.connect(self.actualizar)
+            self.combo_fuente.activated.connect(lambda _: setattr(self, "fuente_elegida", True))
+            self.tabla.itemSelectionChanged.connect(self.estacion_en_tabla)
+            self.tabla.itemChanged.connect(self.marca_en_tabla)
+            self.r_varias.toggled.connect(self.cambiar_modo)
+            self.b_avanzado.toggled.connect(self.plegar_avanzado)
             self.b_descargar.clicked.connect(self.descargar_o_cancelar)
             self.b_cerrar.clicked.connect(self.close)
             self.actualizar()
@@ -528,19 +623,176 @@ def crear_ventana(iface, padre, estilo, carpeta_destino, punto_inicial, periodo_
             a, b = self.fecha_inicio.date(), self.fecha_fin.date()
             return datetime.date(a.year(), a.month(), a.day()), datetime.date(b.year(), b.month(), b.day())
 
+        def estacion(self):
+            """La estación elegida en la tabla (o la interpolación de las marcadas), o None (también con las otras
+            fuentes)"""
+            if self.combo_fuente.currentData() != "navarra":
+                return None
+            if self.r_varias.isChecked():
+                partes = [e for e in self.estaciones if e["codigo"] in self.marcadas]
+                return descarga_clima_navarra.combinar(partes, *self.punto_estaciones) if len(partes) > 1 else None
+            fila = self.tabla.currentRow()
+            return self.estaciones[fila] if 0 <= fila < len(self.estaciones) else None
+
+        def estacion_en_tabla(self):
+            if self.r_una.isChecked():
+                self.estacion_elegida = True
+                self.actualizar()
+
+        def marca_en_tabla(self, celda):
+            if self.r_varias.isChecked() and celda.column() == 0:
+                codigo = self.estaciones[celda.row()]["codigo"]
+                (self.marcadas.add if celda.checkState() == Qt.CheckState.Checked else self.marcadas.discard)(codigo)
+                self.actualizar()
+
+        def cambiar_modo(self, *_):
+            self.llenar_tabla()
+            self.actualizar()
+
+        def plegar_avanzado(self, abierto):
+            self.b_avanzado.setArrowType(Qt.ArrowType.DownArrow if abierto else Qt.ArrowType.RightArrow)
+            if abierto:
+                self.alto_plegada = self.height()
+            self.actualizar()
+            self.layout().activate()
+            #Al plegar, el alto de antes: el que sugiere Qt cuenta de más las etiquetas de varias líneas
+            self.resize(self.width(), self.sizeHint().height() if abierto else self.alto_plegada)
+
+        def proponer_estacion(self):
+            """Selecciona la más cercana con datos del periodo, si el usuario no ha elegido otra"""
+            mejor = descarga_clima_navarra.mejor_estacion(self.estaciones, *self.periodo())
+            if mejor is not None and self.r_una.isChecked() and not self.estacion_elegida and self.tabla.currentRow() != mejor:
+                self.tabla.blockSignals(True)
+                self.tabla.selectRow(mejor)
+                self.tabla.blockSignals(False)
+
+        def buscar_estaciones(self):
+            """Pide en segundo plano las estaciones cercanas al punto"""
+            if self.tarea_estaciones is not None:
+                return #al terminar se ve que el punto ha cambiado y se vuelve a pedir
+            punto = (self.spin_lat.value(), self.spin_lon.value())
+
+            def trabajo(tarea):
+                return {"estaciones": descarga_clima_navarra.estaciones_cercanas(*punto, tarea.isCanceled)}
+
+            def terminado(excepcion, resultado=None):
+                self.tarea_estaciones = None
+                if self.cerrada:
+                    return
+                self.punto_estaciones = punto
+                self.error_estaciones = str(excepcion) if excepcion is not None else ""
+                self.estaciones = (resultado or {}).get("estaciones", [])
+                #Otro punto: otra vez la más cercana y, para interpolar, las tres más cercanas con datos del periodo
+                self.estacion_elegida = False
+                inicio, fin = self.periodo()
+                completas = [e for e in self.estaciones if e["desde"] <= inicio.year
+                             and e["hasta"] >= min(fin.year, max(x["hasta"] for x in self.estaciones))]
+                self.marcadas = {e["codigo"] for e in (completas if len(completas) > 1 else self.estaciones)[:3]}
+                self.llenar_tabla()
+                self.actualizar()
+
+            self.tarea_estaciones = QgsTask.fromFunction("Finding weather stations", trabajo, on_finished=terminado)
+            QgsApplication.taskManager().addTask(self.tarea_estaciones)
+
+        def llenar_tabla(self):
+            varias, fila = self.r_varias.isChecked(), self.tabla.currentRow()
+            seleccion = QtWidgets.QAbstractItemView.SelectionMode
+            self.tabla.blockSignals(True)
+            self.tabla.clearSelection()
+            self.tabla.setSelectionMode(seleccion.NoSelection if varias else seleccion.SingleSelection)
+            self.tabla.setRowCount(len(self.estaciones))
+            for i, e in enumerate(self.estaciones):
+                altitud = f"{float(e['altitud']):.0f} m" if e["altitud"] is not None else ""
+                for j, texto in enumerate((e["nombre"], e["tipo"], f"{e['km']:.1f} km", altitud,
+                                           f"{e['desde']}-{e['hasta']}")):
+                    celda = QtWidgets.QTableWidgetItem(texto)
+                    celda.setToolTip("Measures temperature, humidity, rain, and usually wind and solar radiation"
+                                     if e["tipo"] == "Automatic" else "Measures maximum and minimum temperature and rain")
+                    if varias and j == 0:
+                        celda.setFlags(celda.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                        celda.setCheckState(Qt.CheckState.Checked if e["codigo"] in self.marcadas else
+                                            Qt.CheckState.Unchecked)
+                    self.tabla.setItem(i, j, celda)
+            if not varias:
+                self.tabla.setCurrentCell(-1, -1)
+                if self.estacion_elegida and 0 <= fila < len(self.estaciones):
+                    self.tabla.selectRow(fila)
+            self.tabla.blockSignals(False)
+
+        def actualizar_estaciones(self):
+            """Tabla y texto de las estaciones; True si hay una elegida para el punto actual"""
+            es_navarra = self.combo_fuente.currentData() == "navarra"
+            for widget in (self.lbl_estacion, self.b_avanzado):
+                widget.setVisible(es_navarra)
+            self.avanzado.setVisible(es_navarra and self.b_avanzado.isChecked())
+            #Con lo avanzado abierto, sin la descripción de la fuente: la ventana no cabía en un portátil
+            self.lbl_fuente.setVisible(not (es_navarra and self.b_avanzado.isChecked()))
+            self.nota_reanalisis.setVisible(not es_navarra)
+            if not es_navarra:
+                return True
+            punto = (self.spin_lat.value(), self.spin_lon.value())
+            if punto != self.punto_estaciones:
+                self.avanzado.setEnabled(False)
+                self.lbl_estacion.setText("Looking for the nearest station...")
+                self.espera_estaciones.start()
+                return False
+            self.avanzado.setEnabled(self.tarea is None and bool(self.estaciones))
+            self.proponer_estacion()
+            estacion = self.estacion()
+            if self.error_estaciones:
+                self.lbl_estacion.setText(f"<span style='color:#a83232'>{self.error_estaciones}</span>")
+            elif not self.estaciones:
+                self.lbl_estacion.setText(
+                    f"<span style='color:#a83232'>There are no stations of Meteo Navarra within "
+                    f"{descarga_clima_navarra.DISTANCIA_MAXIMA_KM} km of the point: choose another source.</span>")
+            elif self.r_varias.isChecked():
+                partes = (estacion or {}).get("partes", [])
+                self.lbl_estacion.setText("Interpolation of " + ", ".join(
+                    f"<b>{e['nombre']}</b> ({p * 100:.0f}%)" for e, p in
+                    zip(partes, descarga_clima_navarra.pesos(partes))) if partes else
+                    "<span style='color:#a83232'>Tick at least two stations.</span>")
+            elif estacion is not None:
+                primera = self.estaciones[0]
+                titulo = "Chosen station" if self.estacion_elegida and estacion is not primera else "Nearest station"
+                altitud = f", {float(estacion['altitud']):.0f} m" if estacion["altitud"] is not None else ""
+                texto = (f"{titulo}: <b>{estacion['nombre']}</b> ({estacion['tipo'].lower()}), at {estacion['km']:.1f} km"
+                         f"{altitud}, data {estacion['desde']}-{estacion['hasta']}.")
+                if estacion is not primera and not self.estacion_elegida:
+                    texto = texto.replace(titulo, "Nearest station with data of your period", 1) + (
+                        f" {primera['nombre']} is closer ({primera['km']:.1f} km), but it only has "
+                        f"{primera['desde']}-{primera['hasta']}.")
+                self.lbl_estacion.setText(texto)
+            self.lbl_estaciones.setText(
+                "Each day is the average of the ticked stations, weighted by the inverse of the squared distance; "
+                "temperatures are corrected for the elevation. It suits a watershed between stations, but averaging can lower "
+                "the peaks of the storms: with a station close to the watershed, use only that one."
+                if self.r_varias.isChecked() else
+                "Rain and temperature change with the elevation: a station a bit farther but at the elevation of the "
+                "watershed can be better.")
+            return estacion is not None
+
         def actualizar(self, *_):
+            if not self.fuente_elegida and self.tarea is None:
+                #Si el punto está en Navarra se proponen las estaciones: miden, y ERA5 y POWER son modelos
+                dentro = descarga_clima_navarra.en_navarra(self.spin_lat.value(), self.spin_lon.value())
+                self.combo_fuente.blockSignals(True)
+                self.combo_fuente.setCurrentIndex(self.combo_fuente.findData("navarra" if dentro else "openmeteo"))
+                self.combo_fuente.blockSignals(False)
+            hay_fuente = self.actualizar_estaciones()
             clave = self.combo_fuente.currentData()
-            fuente = FUENTES[clave]
+            fuente, estacion = FUENTES[clave], self.estacion()
+            primero, ultimo = limites(clave, estacion)
             lat, lon = self.spin_lat.value(), self.spin_lon.value()
             texto = f"{abs(lat):.4f}° {'N' if lat >= 0 else 'S'}, {abs(lon):.4f}° {'E' if lon >= 0 else 'W'}"
             if self.origen_punto:
                 texto = f"{texto}: {self.origen_punto}."
             else:
                 texto += "."
-            texto += " One point is enough for most watersheds: the climate cells are larger than them."
+            texto += "" if clave == "navarra" else \
+                " One point is enough for most watersheds: the climate cells are larger than them."
             self.lbl_punto.setText(texto)
             inicio, fin = self.periodo()
-            puede = True
+            puede = hay_fuente
             partes = []
             if self.origen_periodo:
                 partes.append(f"Proposed: {self.origen_periodo}.")
@@ -550,13 +802,18 @@ def crear_ventana(iface, padre, estilo, carpeta_destino, punto_inicial, periodo_
             else:
                 anos = (fin - inicio).days / 365.25
                 partes.append(f"{anos:.1f} years.")
-                if inicio < fuente["inicio"]:
-                    partes.append(f"<span style='color:#b36b00'>{fuente['nombre'].split(' (')[0]} starts on "
-                                  f"{fuente['inicio']:%d/%m/%Y}: the climate will start then.</span>")
-                if fin > ultimo_dia(clave):
+                if clave == "navarra" and estacion is None:
+                    pass #sin estación aún no se sabe qué años hay
+                elif inicio < primero:
+                    partes.append(f"<span style='color:#b36b00'>{(estacion or fuente)['nombre'].split(' (')[0]} starts on "
+                                  f"{primero:%d/%m/%Y}: the climate will start then.</span>")
+                if estacion is not None and fin > ultimo:
+                    partes.append(f"<span style='color:#b36b00'>The files of {estacion['nombre']} end in {estacion['hasta']}: "
+                                  f"the climate will end on {ultimo:%d/%m/%Y}.</span>")
+                elif clave != "navarra" and fin > ultimo:
                     partes.append(f"<span style='color:#b36b00'>The last days take about a week to be published: the "
-                                  f"climate will end on {ultimo_dia(clave):%d/%m/%Y}.</span>")
-                if max(inicio, fuente["inicio"]) > min(fin, ultimo_dia(clave)):
+                                  f"climate will end on {ultimo:%d/%m/%Y}.</span>")
+                if max(inicio, primero) > min(fin, ultimo):
                     partes.append("<span style='color:#a83232'>No data in this period for this source.</span>")
                     puede = False
             partes.append("The climate must cover the whole simulation period; a year more before it lets the "
@@ -588,7 +845,7 @@ def crear_ventana(iface, padre, estilo, carpeta_destino, punto_inicial, periodo_
         #------------------------------------------------------------------------------------------------- descarga
         def entradas(self, activas):
             for widget in (self.spin_lat, self.spin_lon, self.b_mapa, self.fecha_inicio, self.fecha_fin,
-                           self.combo_fuente, self.chk_estacion):
+                           self.combo_fuente, self.avanzado, self.chk_estacion):
                 widget.setEnabled(activas)
 
         def descargar_o_cancelar(self):
@@ -599,6 +856,9 @@ def crear_ventana(iface, padre, estilo, carpeta_destino, punto_inicial, periodo_
             clave = self.combo_fuente.currentData()
             lat, lon = self.spin_lat.value(), self.spin_lon.value()
             inicio, fin = self.periodo()
+            estacion = self.estacion()
+            if estacion is not None:
+                lat, lon = estacion["lat"], estacion["lon"]
             self.texto_estado = "Starting..."
 
             def trabajo(tarea, clave, lat, lon, inicio, fin):
@@ -606,7 +866,8 @@ def crear_ventana(iface, padre, estilo, carpeta_destino, punto_inicial, periodo_
                     self.texto_estado = texto
                     if fraccion is not None:
                         tarea.setProgress(fraccion * 100)
-                return (clave, lat, lon) + descargar_clima(clave, lat, lon, inicio, fin, progreso, tarea.isCanceled)
+                return (clave, estacion, lat, lon) + descargar_clima(clave, lat, lon, inicio, fin, progreso,
+                                                                     tarea.isCanceled, estacion)
 
             self.tarea = QgsTask.fromFunction("Downloading climate", trabajo, clave, lat, lon, inicio, fin,
                                               on_finished=self.terminado)
@@ -639,19 +900,30 @@ def crear_ventana(iface, padre, estilo, carpeta_destino, punto_inicial, periodo_
                 self.actualizar()
                 QtWidgets.QMessageBox.warning(self, "Download climate", mensaje)
                 return
-            clave, lat, lon, salida, informe, elevacion = resultado
-            corto = FUENTES[clave]["corto"]
+            clave, estacion, lat, lon, salida, informe, elevacion = resultado
+            medida = salida.attrs.get("lluvia_medida", 1)
+            if medida < 0.8 and QtWidgets.QMessageBox.question(
+                    self, "Download climate", f"{'The interpolation' if 'partes' in estacion else estacion['nombre']} only has measured rain on {medida * 100:.0f}% of the days "
+                    "of this period; the rest would be filled with the ERA5 reanalysis.\n\nUse it anyway? With No you can "
+                    "choose another station or other dates.") != QtWidgets.QMessageBox.StandardButton.Yes:
+                self.lbl_estado.setText("Not created: choose another station or other dates.")
+                self.actualizar()
+                return
+            corto = _nombre_simple(estacion["nombre"]) if estacion else FUENTES[clave]["corto"]
             ruta_diario = nombre_libre(carpeta_destino, f"climate_daily_{corto}")
             ruta_estacion = nombre_libre(carpeta_destino, f"climate_station_{corto}") \
                 if self.chk_estacion.isChecked() else None
             try:
-                guardar(salida, fila_estacion(clave, lat, lon, elevacion, salida), ruta_diario, ruta_estacion)
+                guardar(salida, fila_estacion(clave, lat, lon, elevacion, salida, estacion), ruta_diario, ruta_estacion)
             except OSError as e:
                 mensaje = f"The climate files could not be written in {carpeta_destino}: {e}"
                 self.lbl_estado.setText("<span style='color:#a83232'>" + mensaje + "</span>")
                 QtWidgets.QMessageBox.warning(self, "Download climate", mensaje)
                 return
-            texto = [f"Source: {FUENTES[clave]['nombre']}, point {lat:.4f}, {lon:.4f}"
+            texto = [("Source: Meteo Navarra, several stations" if estacion and "partes" in estacion else
+                      f"Source: Meteo Navarra, station {estacion['nombre']} ({estacion['tipo'].lower()}), at "
+                      f"{estacion['km']:.1f} km" if estacion else
+                      f"Source: {FUENTES[clave]['nombre']}, point {lat:.4f}, {lon:.4f}")
                      + (f" (elevation of the data {float(elevacion):.0f} m)" if elevacion is not None else "") + "."]
             texto += [t for nivel, t in informe if nivel != "error"]
             texto.append(resumen(salida))
@@ -660,6 +932,10 @@ def crear_ventana(iface, padre, estilo, carpeta_destino, punto_inicial, periodo_
             al_terminar(ruta_diario, ruta_estacion, "\n".join(texto))
 
         def closeEvent(self, evento):
+            self.cerrada = True
+            self.espera_estaciones.stop()
+            if self.tarea_estaciones is not None:
+                self.tarea_estaciones.cancel()
             if self.tarea is not None:
                 self.tarea.cancel()
             if self.herramienta is not None:

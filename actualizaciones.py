@@ -4,6 +4,9 @@ Unos segundos después de cargar el complemento, y como mucho una vez al día, s
 la última versión publicada (Releases de Inigobarbe/QAnnAGNPS). Si es mayor que la de metadata.txt, sale una barra
 informativa en la barra de mensajes de QGIS, que se va sola, con "Download" (página de la versión) y "Don't remind me
 for this version". Sin internet o si GitHub no responde no se dice nada. No se envía ningún dato del usuario.
+
+Además, mientras la versión instalada sea anterior a la última conocida (se guarda en los ajustes), la ventana principal
+tiene un botón pequeño encima de las pestañas (crear_boton_version): la barra dura unos segundos y es fácil no verla.
 """
 import configparser
 import json
@@ -11,7 +14,7 @@ import os
 import re
 from datetime import date
 
-from qgis.PyQt.QtCore import QTimer, QUrl
+from qgis.PyQt.QtCore import Qt, QTimer, QUrl
 from qgis.PyQt.QtGui import QDesktopServices
 from qgis.PyQt.QtNetwork import QNetworkReply, QNetworkRequest
 from qgis.PyQt.QtWidgets import QPushButton
@@ -25,6 +28,8 @@ CLAVE = "QAnnAGNPS/updates/"
 #Segundos tras cargar el complemento (para no competir con el arranque de QGIS) y duración del aviso
 ESPERA_MS = 10000
 DURACION_AVISO_S = 20
+#Pestaña "Upgradeable" del gestor de complementos de QGIS
+PESTANA_ACTUALIZABLES = 3
 
 
 def version_instalada(carpeta_plugin):
@@ -51,11 +56,39 @@ def es_mas_nueva(publicada, instalada):
     return a + (0,) * (largo - len(a)) > b + (0,) * (largo - len(b))
 
 
+def repositorio_en_qgis():
+    """True si el usuario tiene el repositorio de QAnnAGNPS añadido (y activo) en el gestor de complementos de QGIS"""
+    ajustes = QgsSettings()
+    ajustes.beginGroup("app/plugin_repositories")
+    try:
+        return any(REPOSITORIO.lower() in str(ajustes.value(f"{nombre}/url", "")).lower()
+                   and str(ajustes.value(f"{nombre}/enabled", True)).lower() != "false"
+                   for nombre in ajustes.childGroups())
+    finally:
+        ajustes.endGroup()
+
+
+def crear_boton_version():
+    """Botón pequeño "Update available" de la ventana principal, oculto hasta que haya una versión más nueva"""
+    boton = QPushButton()
+    boton.setObjectName("boton_nueva_version")
+    boton.setCursor(Qt.CursorShape.PointingHandCursor)
+    boton.setAutoDefault(False)
+    boton.setStyleSheet(
+        "QPushButton { background-color: #fff4d6; color: #7a5200; border: 1px solid #e5b94e; border-radius: 6px; "
+        "padding: 4px 10px; font-weight: bold; } QPushButton:hover { background-color: #ffe9b0; }")
+    boton.hide()
+    return boton
+
+
 class ComprobadorVersion:
     """Pregunta a GitHub por la última versión y avisa si hay una más nueva"""
 
-    def __init__(self, iface, carpeta_plugin):
+    def __init__(self, iface, carpeta_plugin, boton=None):
         self.iface = iface
+        self.boton = boton
+        if boton is not None:
+            boton.clicked.connect(lambda _=False: self.actualizar())
         self.carpeta_plugin = carpeta_plugin
         self.respuesta = None
         self.aviso = None
@@ -64,7 +97,9 @@ class ComprobadorVersion:
         self.temporizador.timeout.connect(self.comprobar)
 
     def iniciar(self):
-        """Programa la comprobación unos segundos después del arranque, si hoy no se ha hecho ya"""
+        """Programa la comprobación unos segundos después del arranque, si hoy no se ha hecho ya. El botón de la
+        ventana sale ya con la última versión conocida, sin esperar a GitHub"""
+        self.actualizar_boton()
         if QgsSettings().value(CLAVE + "last_check", "") == date.today().isoformat():
             return
         self.temporizador.start(ESPERA_MS)
@@ -95,6 +130,8 @@ class ComprobadorVersion:
             QgsSettings().setValue(CLAVE + "last_check", date.today().isoformat())
             publicada = str(datos.get("tag_name", "")).lstrip("vV")
             instalada = version_instalada(self.carpeta_plugin)
+            QgsSettings().setValue(CLAVE + "latest_version", publicada)
+            self.actualizar_boton()
             if not es_mas_nueva(publicada, instalada):
                 return
             if not self.forzar and QgsSettings().value(CLAVE + "ignored_version", "") == publicada:
@@ -105,6 +142,41 @@ class ComprobadorVersion:
             pass
         finally:
             respuesta.deleteLater()
+
+    def actualizar_boton(self):
+        """Enseña el botón de la ventana principal solo si la última versión conocida es mayor que la instalada"""
+        if self.boton is None:
+            return
+        publicada = str(QgsSettings().value(CLAVE + "latest_version", "") or "")
+        instalada = version_instalada(self.carpeta_plugin)
+        hay = es_mas_nueva(publicada, instalada)
+        if hay:
+            self.boton.setText(f"↑ Update available: {publicada}")
+            self.boton.setToolTip(f"QAnnAGNPS {publicada} is available (you have {instalada}).\n"
+                                  + ("Click to open the QGIS plugin manager and update it. Save your project first."
+                                     if self.se_actualiza_en_qgis() else
+                                     "Click to open its page: what is new, and qannagnps.zip to install it with "
+                                     "Plugins > Manage and Install Plugins > Install from ZIP."))
+        self.boton.setVisible(hay)
+
+    def se_actualiza_en_qgis(self):
+        """Con el repositorio añadido, desde el gestor de complementos. En la carpeta de desarrollo (con .git) nunca:
+        QGIS la borra entera al actualizar"""
+        return repositorio_en_qgis() and not os.path.exists(os.path.join(self.carpeta_plugin, ".git"))
+
+    def actualizar(self):
+        """Clic en el botón: gestor de complementos en "Upgradeable" o, si no se puede, la página de la versión"""
+        if self.se_actualiza_en_qgis():
+            try:
+                import pyplugin_installer
+                instalador = pyplugin_installer.instance()
+                #Se vuelve a leer el repositorio: QGIS pudo leerlo antes de que saliera la versión
+                instalador.fetchAvailablePlugins(reloadMode=True)
+                instalador.showPluginManagerWhenReady(PESTANA_ACTUALIZABLES)
+                return
+            except Exception:
+                pass
+        QDesktopServices.openUrl(QUrl(URL_DESCARGA))
 
     def mostrar_aviso(self, publicada, instalada, url_version):
         barra = self.iface.messageBar()

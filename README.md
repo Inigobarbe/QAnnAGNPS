@@ -125,7 +125,8 @@ In the **About** tab:
   management maps of each cell.
 - **Automatic data download, with no registration:**
   - DEM: IGN for Spain, USGS 3DEP for the USA, and Copernicus GLO-30 worldwide.
-  - Daily climate: NASA POWER and Open-Meteo.
+  - Daily climate: NASA POWER and Open-Meteo and, in Navarra (Spain), the data measured by the weather stations of
+    Meteo Navarra (Government of Navarra).
   - Land cover: ESA WorldCover.
   - Soils: ISRIC SoilGrids and, in Navarra (Spain), the 1:25,000 soil map of IDENA with the lab analyses of the
     Government of Navarra (soil database of ITACyL).
@@ -135,7 +136,8 @@ In the **About** tab:
 - **Results:** maps and graphs of runoff, erosion and nutrient losses by cell and over time, and ephemeral gully
   erosion.
 - **Sensitivity and uncertainty analysis:** Sobol and Morris methods, run in parallel on all CPU cores.
-- **Automatic calibration** against observed data, using Bayesian optimisation with NSE, KGE, RMSE or PBIAS.
+- **Automatic calibration** against observed data, using Bayesian optimisation with NSE, KGE, RMSE or PBIAS. Part of the
+  series can be kept as a test period, to check the calibrated model with data it has not seen.
 - **Scenario analysis:** compare management practices, crops or climate against a baseline, with annual averages,
   percentage changes, seasonality, exceedance curves and a summary of every pollutant.
 

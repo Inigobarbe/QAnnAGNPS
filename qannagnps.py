@@ -130,6 +130,7 @@ from . import relieve_dem
 from . import escenarios
 from . import intercambio_proyectos
 from . import actualizaciones
+from . import validacion_calibracion
 from .ui.coordinate_dialog import Coordinate
 from .ui.coordinate_capture_dockwidget import CoordinateCaptureDockWidget
 
@@ -627,7 +628,7 @@ def carpeta_trabajo_por_defecto():
         guardada = QSettings().value(CLAVE_CARPETA_TRABAJO, "")
     except Exception:
         guardada = ""
-    if guardada and isinstance(guardada, str) and os.path.isdir(guardada):
+    if guardada and isinstance(guardada, str) and os.path.isdir(guardada) and not en_proyectos_guardados(guardada):
         return os.path.normpath(guardada)
     casa = os.path.expanduser("~")
     for carpeta in (os.path.join(casa, "Documents"), casa):
@@ -908,9 +909,24 @@ def problema_valor_numerico(texto, tipo, vacio_valido=False):
         return f"\"{texto}\" is not a number"
 
 
+def en_proyectos_guardados(ruta):
+    """True if ruta is the folder where the plugin keeps the saved projects, or is inside it"""
+    ruta = (ruta or "").strip()
+    if not ruta or not os.path.isabs(ruta):
+        return False
+    #realpath: también por un enlace o un nombre corto de Windows (INIGO~1) que lleve a la misma carpeta
+    normalizar = lambda r: os.path.normcase(os.path.realpath(r))
+    guardados = normalizar(CARPETA_GUARDAR_PROYECTOS)
+    try:
+        return os.path.commonpath([normalizar(ruta), guardados]) == guardados
+    except ValueError:
+        return False #otra unidad
+
+
 def problema_carpeta_trabajo(ruta):
     """Message if the working directory typed by the user can't be used, else None. A relative path (e.g. "abc")
-    made the plugin write the project in the folder where QGIS was started"""
+    made the plugin write the project in the folder where QGIS was started. In the folder of the saved projects, each
+    run overwrote the saved copy, and saving or loading a project emptied its own folder"""
     ruta = (ruta or "").strip()
     if ruta == "":
         return None
@@ -919,6 +935,11 @@ def problema_carpeta_trabajo(ruta):
                 "Choose it with the search button next to it (About tab).")
     if not os.path.isdir(os.path.splitdrive(ruta)[0] + "\\"):
         return f"The drive {os.path.splitdrive(ruta)[0]} of the working directory doesn't exist or is not connected."
+    if en_proyectos_guardados(ruta):
+        return (f"{CARPETA_GUARDAR_PROYECTOS} can't be used as working directory: it is the internal folder where "
+                "QAnnAGNPS keeps the saved projects, and working in it would overwrite them.\n\n"
+                "Choose another folder, e.g. one in Documents. To work with a saved project, select it in the list of "
+                "saved projects (About tab) and press Load project: it is copied into your working directory.")
     return None
 
 
@@ -2404,7 +2425,7 @@ class qannagnps():
         self.dlg_identifiability.trajectories.textChanged.connect(self.change_identifiability_metod)
         self.dlg_identifiability.combo_metric.addItems(["NSE","RMSE","PBIAS","KGE"])
         self.build_calibration_output_radios(self.plugin_directory,self.dlg_identifiability)
-        self.dlg_identifiability.observed_push.clicked.connect(lambda: (self.dlg_calibration_inputs.show(), self.dlg_calibration_inputs.raise_()))
+        self.dlg_identifiability.observed_push.clicked.connect(lambda: self.abrir_datos_observados(self.dlg_identifiability))
         for output_radio in self.dlg_identifiability.output_radios.values():
             output_radio.toggled.connect(lambda checked: self.update_graph_calibration_inputs(self.dlg_identifiability) if checked else None)
         self.dlg_results_identifiability.browse.clicked.connect(self.browse_results_identifiability)
@@ -2516,12 +2537,22 @@ class qannagnps():
 
         #Working directory: el último elegido o, la primera vez, una carpeta que exista (Documentos del usuario).
         #Se recuerda al elegirlo con el botón o al terminar de escribirlo
-        self.dlg.project.editingFinished.connect(self.recordar_carpeta_trabajo)
+        self.dlg.project.editingFinished.connect(self.carpeta_trabajo_escrita)
         if self.dlg.project.text().strip() == "":
             self.dlg.project.setText(carpeta_trabajo_por_defecto())
+        #Con versiones anteriores se podía haber elegido la carpeta de los proyectos guardados: se cambia y se dice una vez
+        guardada = QSettings().value(CLAVE_CARPETA_TRABAJO, "")
+        if isinstance(guardada, str) and en_proyectos_guardados(guardada):
+            self.iface.messageBar().pushMessage("QAnnAGNPS",
+                f"The working directory is now {self.dlg.project.text()}. The previous one is the internal folder of the "
+                "saved projects, which can't be used to work. Your projects are still in the list of saved projects "
+                "(About tab): use Load project to open them.",
+                getattr(getattr(Qgis, "MessageLevel", Qgis), "Warning"), 0)
+        self.recordar_carpeta_trabajo()
 
         #Aviso discreto si hay una versión más nueva en GitHub (actualizaciones.py; como mucho una vez al día)
-        self.comprobador_version = actualizaciones.ComprobadorVersion(self.iface, self.plugin_directory)
+        self.comprobador_version = actualizaciones.ComprobadorVersion(self.iface, self.plugin_directory,
+                                                                     self.boton_nueva_version)
         self.comprobador_version.iniciar()
 
     #Ventanas con visita guiada: atributo del plugin -> (función de visitas_pasos con los pasos, nombre en el globo,
@@ -5067,6 +5098,13 @@ class qannagnps():
         caja = QHBoxLayout(esquina)
         caja.setContentsMargins(0, 0, 4, 4)
         caja.addWidget(boton)
+        #Aviso fijo de versión nueva (actualizaciones.py), encima de las pestañas para que se vea desde todas; oculto si
+        #no la hay. No va en la esquina, junto a Tour: ahí no quedaba sitio para todas las pestañas
+        self.boton_nueva_version = actualizaciones.crear_boton_version()
+        rejilla_ventana = d.layout()
+        rejilla_ventana.removeWidget(d.tabWidget)
+        rejilla_ventana.addWidget(self.boton_nueva_version, 0, 0, Qt.AlignmentFlag.AlignRight)
+        rejilla_ventana.addWidget(d.tabWidget, 1, 0)
         d.tabWidget.setCornerWidget(esquina, Qt.Corner.TopRightCorner)
         esquina.show()
         boton.clicked.connect(self.visita_pestana_actual)
@@ -5326,6 +5364,23 @@ class qannagnps():
         carpeta = self.dlg.project.text().strip()
         if carpeta and problema_carpeta_trabajo(carpeta) is None and os.path.isdir(carpeta):
             QSettings().setValue(CLAVE_CARPETA_TRABAJO, os.path.normpath(carpeta))
+
+    def carpeta_trabajo_escrita(self):
+        """When the user finishes typing the working directory: the folder of the saved projects is not accepted, the
+        last valid one is put back"""
+        escrita = self.dlg.project.text()
+        if en_proyectos_guardados(escrita):
+            #Primero se cambia y luego se avisa: la ventana del aviso quita el foco al campo y se vuelve a pasar por aquí
+            self.dlg.project.setText(carpeta_trabajo_por_defecto())
+            self.warning_message(problema_carpeta_trabajo(escrita))
+            return
+        self.recordar_carpeta_trabajo()
+
+    def comprobar_carpeta_trabajo(self):
+        """Stops the current action with a notice (AvisoUsuario) if the working directory can't be used"""
+        problema = problema_carpeta_trabajo(self.dlg.project.text())
+        if problema:
+            raise AvisoUsuario(problema)
 
     def abrir_registro_qgis(self):
         """Opens the QGIS log panel (Log Messages) on the "QAnnAGNPS" tab, where the errors are written"""
@@ -5657,7 +5712,7 @@ class qannagnps():
         #Nombre del proyecto: es el nombre de una carpeta de Windows
         def comprobar_nombre():
             errores = {}
-            problema = problema_nombre_carpeta(self.dlg.name_of_project.text())
+            problema = problema_nombre_carpeta(self.dlg.name_of_project.text()) or self.problema_nombre_reservado()
             if problema:
                 errores[self.dlg.name_of_project] = problema
             problema = problema_carpeta_trabajo(self.dlg.project.text())
@@ -7160,22 +7215,8 @@ class qannagnps():
                 if obtain_contenido:
                     contenido += i
 
-                if i[:5]=="date,":
-                    for m in range(k+1,len(lineas)):
-                        if "Results of each iteration" in lineas[m]:
-                            break
-                        try:
-                            times.append(pd.to_datetime(lineas[m].split(",")[0], errors='coerce'))
-                        except:
-                            times.append(0)
-                        try:
-                            observed.append(float(lineas[m].split(",")[1]))
-                        except:
-                            observed.append(0)
-                        try:
-                            simulated.append(float(lineas[m].split(",")[2]))
-                        except:
-                            simulated.append(0)
+            #es_test: qué fechas son del periodo de test (None si se calibró con toda la serie)
+            times, observed, simulated, es_test = validacion_calibracion.leer_serie(lineas)
 
             self.dlg_calibration_results.textEdit.setPlainText(contenido)
             #Add the graph
@@ -7199,7 +7240,14 @@ class qannagnps():
             self.ax_calibration_graph = self.canvas_calibration_results_graph.figure.subplots()
 
             if self.dlg_calibration_results.one_one.isChecked():
-                self.ax_calibration_graph.scatter(simulated, observed,color = "blue")
+                if es_test is None:
+                    self.ax_calibration_graph.scatter(simulated, observed,color = "blue")
+                else:
+                    for nombre,color,parte in (("Calibration",validacion_calibracion.COLOR_CALIBRACION,~es_test),
+                                               ("Test",validacion_calibracion.COLOR_TEST,es_test)):
+                        self.ax_calibration_graph.scatter(np.array(simulated)[parte], np.array(observed)[parte],color = color,
+                                                          label = nombre,alpha = 0.75)
+                    self.ax_calibration_graph.legend()
                 #1:1 line
                 max_val = max(simulated + observed)
                 self.ax_calibration_graph.plot([0, max_val], [0, max_val], linestyle='--', color='black')
@@ -7211,10 +7259,15 @@ class qannagnps():
             elif self.dlg_calibration_results.graph_fit.isChecked():
                 self.ax_calibration_graph.plot(times,simulated,label = "Simulated",linewidth=2,zorder = 1)
                 self.ax_calibration_graph.scatter(times,observed,label = "Observed",color = "orange",zorder = 2)
+                if es_test is not None:
+                    validacion_calibracion.sombrear(self.ax_calibration_graph,times,es_test)
 
-
-                self.ax_calibration_graph.legend()
-                self.ax_calibration_graph.set_xlabel("Time (s)",size = 12,family="arial",weight = "bold",color = "black")
+                #La leyenda encima del gráfico (dentro tapaba los datos y los rótulos) y pocas fechas en el eje (se montaban)
+                self.ax_calibration_graph.legend(loc = "lower center",bbox_to_anchor = (0.5,1),ncol = 2,frameon = False)
+                localizador = mdates.AutoDateLocator(maxticks = 6)
+                self.ax_calibration_graph.xaxis.set_major_locator(localizador)
+                self.ax_calibration_graph.xaxis.set_major_formatter(mdates.ConciseDateFormatter(localizador))
+                self.ax_calibration_graph.set_xlabel("Date",size = 12,family="arial",weight = "bold",color = "black")
                 #Was hardcoded to "Total streamflow" regardless of which output was actually
                 #calibrated. Prefer the label stored in the file itself (output_label, parsed
                 #above) over the dialog's current radio state, since the file being viewed may be
@@ -7238,6 +7291,35 @@ class qannagnps():
             
     
     
+    def abrir_datos_observados(self,dlg):
+        """Opens the "Observed data" window (shared by the calibration and the identifiability analysis) from dlg. The
+        test period is only for the calibration: the identifiability analysis uses all the data"""
+        cambia = getattr(self,'last_observed_output_dlg',None) is not dlg
+        self.last_observed_output_dlg = dlg
+        self.panel_test_calibracion.setVisible(dlg is self.dlg_calibration)
+        if cambia and os.path.isfile(self.dlg_calibration_inputs.lineEdit.text()):
+            self.update_graph_calibration_inputs()
+        self.dlg_calibration_inputs.show()
+        self.dlg_calibration_inputs.raise_()
+
+    def pintar_periodo_test(self):
+        """Shades the test period in the observed data graph (only what changes, without reading the file again)"""
+        for elemento in getattr(self,'dibujo_periodo_test',[]):
+            try:
+                elemento.remove()
+            except (ValueError, NotImplementedError):
+                pass #el gráfico se ha vuelto a crear
+        self.dibujo_periodo_test = []
+        if not hasattr(self,'canvas_calibration_inputs_graph'):
+            return
+        panel = self.panel_test_calibracion
+        division = panel.division()
+        if division is not None and self.canvas_calibration_inputs_graph.figure.axes and \
+           getattr(self,'last_observed_output_dlg',None) in (None, self.dlg_calibration):
+            self.dibujo_periodo_test = validacion_calibracion.sombrear(self.ax_calibration_inputs, panel.fechas,
+                                                                       division.es_test(panel.fechas))
+        self.canvas_calibration_inputs_graph.draw()
+
     def update_graph_calibration_inputs(self,dlg=None):
         """Method to update the graph of the inputs of calibration. dlg is whichever dialog
         (calibration or identifiability analysis - both share this same observed-data dialog)
@@ -7265,7 +7347,9 @@ class qannagnps():
         else:
             # Si ya existe, simplemente limpiar el canvas
             self.canvas_calibration_inputs_graph.figure.clear()
-            
+        self.dibujo_periodo_test = []
+        fechas_comparadas = []
+
         try:
 
             self.ax_calibration_inputs = self.canvas_calibration_inputs_graph.figure.subplots()
@@ -7315,6 +7399,7 @@ class qannagnps():
             elif time_step == "Annual":
                 df = df.set_index('date').resample('YS').last().reset_index() if is_state_output else df.set_index('date').resample('YS').sum().reset_index()
 
+            fechas_comparadas = df.dropna(subset=['value'])['date']
             dates = df['date'].values
             values = df['value'].values
 
@@ -7404,7 +7489,11 @@ class qannagnps():
             #If I clear but not .draw() then is changed but only when dialog is maximized or minimized
             self.canvas_calibration_inputs_graph.draw()
             return
-    
+        finally:
+            #El reparto entre calibración y test sigue siempre al fichero y al paso de tiempo elegidos
+            self.panel_test_calibracion.set_datos(fechas_comparadas, self.calibration_observed_time_step())
+            self.pintar_periodo_test()
+
     
     def open_annagnps_folder(self):
         #Metod to open AnnAGNPS output folder
@@ -7672,7 +7761,9 @@ class qannagnps():
         carpetas = []
         if carpeta:
             try:
-                carpetas = sorted(entrada.name for entrada in os.scandir(carpeta) if entrada.is_dir())
+                #Sin la carpeta de los proyectos guardados (sale si el working directory es la carpeta del usuario)
+                carpetas = sorted(entrada.name for entrada in os.scandir(carpeta) if entrada.is_dir()
+                                  and os.path.normcase(os.path.normpath(entrada.path)) != os.path.normcase(CARPETA_GUARDAR_PROYECTOS))
             except OSError:
                 pass
         self.completer_proyecto.model().setStringList(carpetas)
@@ -7735,6 +7826,10 @@ class qannagnps():
         fname = QFileDialog.getExistingDirectory(self.dlg, "Select folder", inicio)
         #Condiciones en donde si se elige un archivo y la carpeta coincide con la de su sección, solo se pone el nombre del archivo, sino toda la dirección.
         if fname!="":
+            if en_proyectos_guardados(fname):
+                #Se deja la carpeta que había
+                self.warning_message(problema_carpeta_trabajo(fname))
+                return
             self.dlg.project.setText(os.path.normpath(fname))
             self.recordar_carpeta_trabajo()
         #Make project directory
@@ -11473,6 +11568,8 @@ class qannagnps():
         self.actualizar_combos_capas()
         #Actualizar el autocompletado del nombre del proyecto por si se han creado carpetas nuevas
         self.actualizar_completer_proyecto()
+        #Versión nueva: también al abrir la ventana, por si QGIS lleva días abierto (sigue siendo una consulta al día)
+        self.comprobador_version.iniciar()
 
         #Mostrar el diálogo principal
         self.dlg.show()
@@ -11555,12 +11652,14 @@ class qannagnps():
         self.boton_importar_clima.setIcon(QIcon(os.path.join(self.plugin_directory, "images", "weather.svg")))
         self.boton_importar_clima.setToolTip("Create the daily climate file of AnnAGNPS from the CSV of a weather station "
                                              "(any column names, \",\" or \";\", decimal comma or point)")
-        #Clima: descargarlo de un servicio mundial (ERA5 por Open-Meteo o NASA POWER) para un punto (descarga_clima.py)
+        #Clima: descargarlo de un servicio mundial (ERA5 por Open-Meteo o NASA POWER) para un punto, o de una
+        #estación de Meteo Navarra (descarga_clima.py)
         self.boton_descargar_clima = QtWidgets.QPushButton(" Download from the internet...")
         self.boton_descargar_clima.setIcon(QIcon(os.path.join(self.plugin_directory, "images", "download_climate.svg")))
         self.boton_descargar_clima.setObjectName("pb_download_climate")
-        self.boton_descargar_clima.setToolTip("No weather station? Download the daily climate of a point (ERA5 reanalysis "
-                                              "or NASA POWER, anywhere in the world, free) and create the climate files")
+        self.boton_descargar_clima.setToolTip("Download the daily climate and create the climate files: the data measured "
+                                              "by the weather stations of Meteo Navarra (Navarre, Spain) or, anywhere in "
+                                              "the world, the ERA5 reanalysis or NASA POWER at a point (free)")
         fila_boton = QHBoxLayout()
         fila_boton.addWidget(self.boton_importar_clima)
         fila_boton.addWidget(self.boton_descargar_clima)
@@ -11961,6 +12060,9 @@ class qannagnps():
         así mientras se escribe un nombre, hasta terminar de escribirlo), y antes se tomaba como un proyecto: se
         escribían en él Processing_inputs/... y luego se ofrecía hacer "un escenario de <working directory>" """
         if not self.dlg.name_of_project.text().strip() or not self.dlg.project.text().strip():
+            return None
+        #Mientras se escribe la ruta se puede pasar por la carpeta de los proyectos guardados: en ella no se escribe nada
+        if en_proyectos_guardados(os.path.join(self.dlg.project.text().strip(), self.dlg.name_of_project.text().strip())):
             return None
         direccion = getattr(self, "direccion", "")
         if not self.es_carpeta_de_proyecto(direccion):
@@ -13897,6 +13999,8 @@ class qannagnps():
             #Clear any leftover Processing_outputs from a previous execution first, so a file that
             #isn't regenerated this time doesn't keep looking like a valid, current result
             clear_folder_contents(self.direccion+"\\Processing_outputs")
+            #Lo que no se haya podido borrar (abierto en otro programa) es de antes: no cuenta como resultado de esta ejecución
+            self.restos_processing_outputs = snapshot_folder(self.direccion+"\\Processing_outputs")
             #Take a snapshot of Processing_inputs before the execution. The files that are new or modified after that will be saved in Processing_outputs
             self.snapshot_processing = snapshot_folder(self.direccion+"\\Processing_inputs")
 
@@ -13937,7 +14041,16 @@ class qannagnps():
 
             #Los outputs de AnnAGNPS se guardan en Processing_outputs
             self.save_files_processing_in_folder()
+            #Si AnnAGNPS se cierra de golpe no deja fichero de errores: antes se decía "successfully" sin que hubiera resultados
+            problema, grave = self.problema_resultados_procesamiento()
+            if grave:
+                self.end_execution = 1
+                self.warning_message(problema, tipo="error")
+                return
             self.escribir_huella_ejecucion(self.direccion+"\\Processing_outputs", huella_ejecucion)
+            if problema:
+                self.warning_message(problema, accion=(" AnnAGNPS outputs", lambda: self.outputs("annagnps")))
+                return
 
             #Warning message
             self.warning_message("Processing executed successfully!\n\nThe maps and graphs of the results are in the Outputs "
@@ -13946,6 +14059,41 @@ class qannagnps():
             
             
         
+    def problema_resultados_procesamiento(self):
+        """After running AnnAGNPS: (message, serious) if the results that the Outputs window needs are not in
+        Processing_outputs, else (None, False). Serious: without AnnAGNPS_AA.csv, which is always written, the model
+        didn't finish. The event results are only expected if their check box is checked. The files that were already
+        there before running, and haven't changed, are old results and don't count"""
+        carpeta, entradas = self.direccion+"\\Processing_outputs", self.direccion+"\\Processing_inputs"
+        marcadas = self.salidas_visor_marcadas()
+        esperados = ["AnnAGNPS_AA.csv"] + [fichero for clave, *_, fichero in self.SALIDAS_VISOR if clave in marcadas]
+        antes = {carpeta: getattr(self, "restos_processing_outputs", {}), entradas: getattr(self, "snapshot_processing", {})}
+        def esta(donde, nombre):
+            try:
+                st = os.stat(os.path.join(donde, nombre))
+            except OSError:
+                return False
+            return st.st_size > 0 and antes[donde].get(nombre.lower(), ())[:2] != (st.st_mtime_ns, st.st_size)
+        faltan = [f for f in esperados if not esta(carpeta, f)]
+        if not faltan:
+            return None, False
+        lista = "\n".join("- "+f for f in faltan)
+        sin_mover = [f for f in faltan if esta(entradas, f)]
+        if sin_mover:
+            return ("AnnAGNPS has finished, but some results could not be moved to the Processing_outputs folder\n\n"
+                    + "\n".join("- "+f for f in sin_mover) + f"\n\nThey may be open in another program (e.g. Excel) or being "
+                    f"synchronized (e.g. OneDrive). Close it and execute again.\n\n{carpeta}"), True
+        if "AnnAGNPS_AA.csv" in faltan:
+            return ("AnnAGNPS has not written its results\n\nThe program ended without giving an error message, but these "
+                    f"files are missing:\n{lista}\n\nWhat to do:\n"
+                    "- Execute again.\n"
+                    "- If it happens again, an antivirus may be stopping AnnAGNPS: add the plugin folder to its exclusions.\n"
+                    "- Use a working directory with a short path, outside OneDrive and network folders (e.g. C:\\QAnnAGNPS).\n\n"
+                    f"The messages of the model are in the AnnAGNPS_LOG_*.csv files, if it wrote them, in:\n{carpeta}"), True
+        return ("AnnAGNPS has finished, but some of the results checked in the Simulation card were not written\n\n"
+                f"{lista}\n\nThe average annual results are available in the Outputs window. For the rest, check "
+                "the Output options (Processing tab) and AnnAGNPS_LOG_Warning.csv in the Processing_outputs folder."), False
+
     def ficheros_mensajes_topagnps(self, nombre):
         #Dónde puede estar un fichero de mensajes de TopAGNPS: en Preprocessing_outputs (se mueve ahí tras la ejecución)
         #o todavía en Preprocessing_inputs
@@ -14986,6 +15134,15 @@ class qannagnps():
             annagnps_cell_data.to_csv(fichero('AnnAGNPS_Cell_Data_Section.csv'), index=False, float_format='%.5f')
     
     
+    def problema_nombre_reservado(self):
+        """Message if <working directory>\\<name> is the folder of the saved projects (working in the user's folder with
+        the name QAnnAGNPS_Projects), else None"""
+        trabajo, nombre = self.dlg.project.text().strip(), self.dlg.name_of_project.text().strip()
+        if trabajo and nombre and not en_proyectos_guardados(trabajo) and en_proyectos_guardados(os.path.join(trabajo, nombre)):
+            return (f"The project can't be called '{nombre}' in this working directory: that folder is the internal one "
+                    "where QAnnAGNPS keeps the saved projects. Choose another name.")
+        return None
+
     def comprobar_proyecto_elegido(self):
         """Stops the current action with a notice (AvisoUsuario) if the working directory or the project name
         aren't chosen yet: every file of the project is written in <working directory>\\<project name>"""
@@ -14995,7 +15152,8 @@ class qannagnps():
         problema = problema_nombre_carpeta(self.dlg.name_of_project.text())
         if problema:
             raise AvisoUsuario(problema + " (About tab, Name of the project): it is the name of the project folder.")
-        problema = problema_carpeta_trabajo(self.dlg.project.text())
+        self.comprobar_carpeta_trabajo()
+        problema = self.problema_nombre_reservado()
         if problema:
             raise AvisoUsuario(problema)
         self.direccion = str(self.dlg.project.text())+"\\"+self.dlg.name_of_project.text()
@@ -15158,7 +15316,8 @@ class qannagnps():
             "every element, and each tab and window has its own \"Tour\" button; \"Start from example\" fills the "
             "project with an example watershed (Preprocessing and Processing) ready to run.\n\n"
             "1. Working directory: the folder where your projects are organized. It shows the last one you used "
-            "(the first time, your Documents folder); change it with the button next to it.\n\n"
+            "(the first time, your Documents folder); change it with the button next to it. It can't be the folder of the "
+            "saved projects (see 2).\n\n"
             "2. Name of the project: each project works in its own folder, Working directory\\Name of the project. "
             "\"Save project\" keeps a copy of everything (inputs, outputs, analyses, the layers chosen and their CRS) "
             f"in {CARPETA_GUARDAR_PROYECTOS}, so it can be loaded again later.\n\n"
@@ -17203,6 +17362,7 @@ class qannagnps():
         folder: the TopAGNPS files of 'Use the files created by TopAGNPS' were not found, and saving took the results
         of whatever folder had been modified last"""
         self.comprobar_ningun_analisis_en_marcha("creating a scenario")
+        self.comprobar_carpeta_trabajo()
         abierto = self.dlg.name_of_project.text().strip()
         carpeta_trabajo = self.dlg.project.text().strip()
         if not carpeta_trabajo:
@@ -17403,6 +17563,10 @@ class qannagnps():
         problema = problema_nombre_carpeta(self.dlg.name_of_project.text())
         if problema:
             raise AvisoUsuario(problema + " (About tab, Name of the project): it is the name of the folder where the project is saved.")
+        self.comprobar_carpeta_trabajo()
+        problema = self.problema_nombre_reservado()
+        if problema:
+            raise AvisoUsuario(problema)
         #Método para guardar el proyecto
         
         #Si no existe una carepta de trabajo entonces error
@@ -17841,9 +18005,7 @@ class qannagnps():
         if self.dlg.project.text()=="":
             self.warning_message("Please select a working directory where the files are going to be loaded")
             return
-        problema = problema_carpeta_trabajo(self.dlg.project.text())
-        if problema:
-            raise AvisoUsuario(problema)
+        self.comprobar_carpeta_trabajo()
 
         #Proyecto guardado elegido y su fichero de ajustes (<nombre>.csv). Si la carpeta se renombró a mano el
         #fichero conserva el nombre antiguo: se usa el único .csv que haya en la carpeta del proyecto
@@ -19423,7 +19585,12 @@ class qannagnps():
         #blue QPushButton background, so give these two the lighter "flatIcon" style
         self.apply_flat_icon_style([self.dlg_calibration.observed_push,self.dlg_calibration_inputs.browse,
             self.dlg_results_sensitivity.browse,self.dlg_results_sensitivity.browse_2])
-        self.dlg_calibration.observed_push.clicked.connect(lambda: (self.dlg_calibration_inputs.show(), self.dlg_calibration_inputs.raise_()))
+        self.dlg_calibration.observed_push.clicked.connect(lambda: self.abrir_datos_observados(self.dlg_calibration))
+        #Qué parte de los datos observados se guarda para el test (solo en la calibración)
+        self.panel_test_calibracion = validacion_calibracion.PanelTest(self.dlg_calibration_inputs)
+        self.dlg_calibration_inputs.panel_test = self.panel_test_calibracion #para la visita guiada
+        self.dlg_calibration_inputs.gridLayout.addWidget(self.panel_test_calibracion,3,0)
+        self.panel_test_calibracion.cambiado.connect(self.pintar_periodo_test)
 
         #Refresh the observed-data graph (title/y-axis label) when the output to calibrate changes
         for output_radio in self.dlg_calibration.output_radios.values():
@@ -20617,6 +20784,7 @@ class qannagnps():
     def run_calibration(self):
         #Metod to run sensitiviy analysis
         self.comprobar_ningun_analisis_en_marcha()
+        self.comprobar_carpeta_trabajo()
         self.end_execution = 0
         self.calibration_stopped_by_user = False
         self.calibration_error_count = 0
@@ -20677,6 +20845,9 @@ class qannagnps():
                                  "Remove the observed values outside the simulation period, or change the simulation "
                                  "period of the project (Processing tab, Simulation period data) and run it again.")
             return
+
+        #Reparto en calibración y test, fijado aquí: si se cambia en la ventana mientras calibra, no afecta a esta
+        self.calibration_division = self.panel_test_calibracion.division()
 
         #Check that the selected objective metric can actually be computed with the observed data
         #(e.g. NSE/KGE with a single observed value divide by zero and give an infinite result,
@@ -20805,6 +20976,7 @@ class qannagnps():
     def run_sensitivity_analysis(self):
         #Metod to run sensitiviy analysis
         self.comprobar_ningun_analisis_en_marcha()
+        self.comprobar_carpeta_trabajo()
         self.end_execution = 0
         #If there is not working directory selected then error
         if self.dlg.project.text()=="":
@@ -21005,6 +21177,7 @@ class qannagnps():
         oat_analysis instead of Sobol/Morris sampling) and the final analysis step (run_oat_
         analysis_two: no Sobol/Morris indices, just the swept-value results) differ."""
         self.comprobar_ningun_analisis_en_marcha()
+        self.comprobar_carpeta_trabajo()
         self.end_execution = 0
         if self.dlg.project.text()=="":
             self.warning_message("Please select a working directory where the files are going to be loaded")
@@ -21487,6 +21660,18 @@ class qannagnps():
                    "infinite: the optimizer cannot work with it and the calibration would stop with an error.")
 
         if problem is None:
+            #La serie entera sirve, pero la métrica se calcula solo con el periodo de calibración
+            division = self.calibration_division
+            if division is not None:
+                ajuste = values[~division.es_test(df_observed['date'])]
+                if (metric in ("NSE","KGE") and (len(ajuste) < 2 or np.std(ajuste) == 0)) or \
+                   (metric == "PBIAS" and np.sum(ajuste) == 0):
+                    self.warning_message(
+                        f"{metric} can't be calculated with the values of the calibration period "
+                        f"({len(ajuste)} value(s), all equal or adding up to 0).\n\nIn the \"Observed data\" window, make "
+                        "the test period smaller, choose the other end of the data for it, or untick it to calibrate with "
+                        "all the data. You can also use RMSE as objective metric.")
+                    return False
             return True
 
         #Suggestions to fix it, adapted to the case
@@ -22165,8 +22350,15 @@ class qannagnps():
             df_merged['value_simulated'] = df_merged['value_simulated'].fillna(0)
         else:
             df_merged = pd.merge(df_observed, df_simulated, on='date', suffixes=('_observed', '_simulated'))
-        obs = df_merged['value_observed'].values
-        sim = df_merged['value_simulated'].values
+        #El optimizador solo ve el periodo de calibración. El de test va al informe, pero no decide cuál es la mejor
+        #ejecución: si influyera, dejaría de ser una comprobación independiente
+        ajuste = df_merged
+        if self.calibration_division is not None:
+            es_test = self.calibration_division.es_test(df_merged['date'])
+            df_merged['period'] = np.where(es_test,"Test","Calibration")
+            ajuste = df_merged[~es_test]
+        obs = ajuste['value_observed'].values
+        sim = ajuste['value_simulated'].values
 
         metric = self.dlg_calibration.combo_metric.currentText()
         with np.errstate(divide='ignore',invalid='ignore'):
@@ -22815,6 +23007,7 @@ class qannagnps():
     def run_identifiability_analysis(self):
         """Method to run the identifiability analysis"""
         self.comprobar_ningun_analisis_en_marcha()
+        self.comprobar_carpeta_trabajo()
         self.end_execution = 0
         if self.dlg.project.text()=="":
             self.warning_message("Please select a working directory where the files are going to be loaded")
@@ -23383,6 +23576,9 @@ class qannagnps():
                 f.write(f"{EPHEMERAL_GULLY_WIDTH_PARAMETER} (fixed, not calibrated): {self.calibration_fixed_width_equation}" + '\n')
 
             f.write(f"{metric}: {self.best_result_calibration[1][metric]}" + '\n')
+            if "period" in self.best_result_calibration[0].columns:
+                f.write("\n".join(validacion_calibracion.lineas_informe(self.best_result_calibration[0],
+                                                                       self.compute_calibration_metric)) + '\n')
             f.write("Best combination results:\n")
         #Add best result
         self.best_result_calibration[0].to_csv(path, mode='a', index=False, float_format='%.10f', encoding='utf-8')
@@ -23573,6 +23769,13 @@ class qannagnps():
         errores = getattr(self,'calibration_error_count',0)
         aviso_errores = f" {errores} execution(s) failed and were skipped along the way (see {Path(self.calibration_error_log_path).name})." if errores else ""
 
+        #Ajuste en los dos periodos, si se ha guardado uno para el test
+        aviso_test = ""
+        mejor = getattr(self,'best_result_calibration',None)
+        if mejor is not None and "period" in mejor[0].columns:
+            aviso_test = validacion_calibracion.resumen(mejor[0],self.dlg_calibration.combo_metric.currentText(),
+                                                        self.compute_calibration_metric)
+
         #Mensaje final
         hubo_avisos = bool(errores) or "NOT saved" in aviso_proyecto_calibrado or "NOT updated" in aviso_proyecto_calibrado \
                       or "could NOT be updated" in aviso_proyecto_calibrado
@@ -23583,12 +23786,38 @@ class qannagnps():
                 f"Reason: {save_error}{aviso_errores}{aviso_proyecto_calibrado}",tipo="error"
             )
         elif stopped_by_user:
-            self.warning_message(f"Calibration stopped by the user. Results obtained so far were saved.{aviso_errores}{aviso_proyecto_calibrado}",tipo="warning" if hubo_avisos else "info")
+            self.warning_message(f"Calibration stopped by the user. Results obtained so far were saved.{aviso_test}{aviso_errores}{aviso_proyecto_calibrado}",tipo="warning" if hubo_avisos else "info")
         else:
-            self.warning_message(f"Success in the calibration{aviso_errores}{aviso_proyecto_calibrado}",tipo="warning" if hubo_avisos else "success")
+            self.warning_message(f"Success in the calibration.{aviso_test}{aviso_errores}{aviso_proyecto_calibrado}",tipo="warning" if hubo_avisos else "success")
     
     
-    def calibration_bootstraping_show(self):
+    def elegir_periodo_contraste(self,es_test,periodo=None):
+        """Mask of the values used by the hypothesis testing (None: all). periodo: the one chosen in its window; when it
+        is opened, the test period, which the calibration didn't use (or the calibration one if the test is too short).
+        The selector is only shown for calibrations with a test period; with too few values a period is not offered"""
+        dlg = self.dlg_fiteval_calibration
+        if not hasattr(dlg,"combo_periodo"):
+            dlg.lbl_periodo = QLabel("Period",dlg.frame_3)
+            dlg.combo_periodo = QtWidgets.QComboBox(dlg.frame_3)
+            dlg.gridLayout_2.addWidget(dlg.lbl_periodo,2,0)
+            dlg.gridLayout_2.addWidget(dlg.combo_periodo,2,1)
+            dlg.combo_periodo.activated.connect(lambda _: self.calibration_bootstraping_show(periodo=dlg.combo_periodo.currentText()))
+        for widget in (dlg.lbl_periodo,dlg.combo_periodo):
+            widget.setVisible(es_test is not None)
+        if es_test is None:
+            return None
+        minimo = validacion_calibracion.MINIMO_CONTRASTE
+        opciones = {nombre: parte for nombre,parte in (("Test",es_test),("Calibration",~es_test)) if parte.sum() >= minimo}
+        opciones["Calibration and test"] = None
+        dlg.combo_periodo.clear()
+        dlg.combo_periodo.addItems(list(opciones))
+        if periodo in opciones:
+            dlg.combo_periodo.setCurrentText(periodo)
+        dlg.combo_periodo.setToolTip("The test period is the independent check: the calibration didn't use it.\n"
+                                     f"A period with fewer than {minimo} values can't be tested on its own.")
+        return opciones[dlg.combo_periodo.currentText()]
+
+    def calibration_bootstraping_show(self,_=False,periodo=None):
         """Method to make the bootstraping for the calibrated hydrograph and show dialog"""
         #Obtain data
         path = self.dlg_calibration_results.results.text()
@@ -23596,38 +23825,13 @@ class qannagnps():
             #First add the text
             with open(path, "r", encoding="ISO-8859-1") as archivo:
                 lineas = archivo.readlines()
-            contenido = ""
-            times = []
-            observed = []
-            simulated = []
-            
-            obtain_contenido = True
+            _, observed, simulated, es_test = validacion_calibracion.leer_serie(lineas)
+            #Con periodo de test, se elige con cuál de los dos se hace el contraste
+            parte = self.elegir_periodo_contraste(es_test,periodo)
+            if parte is not None:
+                observed = list(np.array(observed)[parte])
+                simulated = list(np.array(simulated)[parte])
 
-            for k,i in enumerate(lineas):
-                if "Best combination results:" in i:
-                    obtain_contenido = False
-
-                if obtain_contenido:
-                    contenido += i
-
-                if i[:5]=="date,":
-                    for m in range(k+1,len(lineas)):
-                        if "Results of each iteration" in lineas[m]:
-                            break
-                        try:
-                            times.append(pd.to_datetime(lineas[m].split(",")[0], errors='coerce'))
-                        except:
-                            times.append(0)
-                        try:
-                            observed.append(float(lineas[m].split(",")[1]))
-                        except:
-                            observed.append(0)
-                        try:
-                            simulated.append(float(lineas[m].split(",")[2]))
-                        except:
-                            simulated.append(0)
-            
-            
             #Obtain the expected length of block for the stationary bootsrapping according to Automatic Block-Length Selection for the Dependent Bootstrap (Dimitris N. Politis1 and Halbert White)
             def lambda_function(t):
                 if abs(t)>=0 and abs(t)<=0.5:

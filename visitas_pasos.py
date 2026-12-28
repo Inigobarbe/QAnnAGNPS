@@ -74,7 +74,8 @@ def pasos_about(p):
         paso("Current project",
              "Everything happens in a project: a folder with the name of the project inside the <b>working directory</b>. "
              "Choose the working directory with the search button and type the name; the subfolders "
-             "(Preprocessing_inputs, Processing_outputs...) are created when they are needed.",
+             "(Preprocessing_inputs, Processing_outputs...) are created when they are needed. The internal folder of the "
+             "saved projects (QAnnAGNPS_Projects) can't be the working directory.",
              objetivo=elementos(d, "frame_4"), antes=ir),
         paso("Save project",
              "Keeps a copy of the project: inputs, outputs, analyses and the layers used with their CRS. The sensitivity "
@@ -235,8 +236,9 @@ def pasos_processing(p):
              "day with the precipitation, the maximum and minimum temperature, the dew point, the sky cover and the "
              "wind. It must cover the whole simulation period. The daily file can also be created from the CSV of a "
              "weather station with the import button of this card. With no station, <b>Download from the internet</b> "
-             "gets the climate of a point anywhere in the world (ERA5 reanalysis or NASA POWER) and creates both files; "
-             "being model data, its daily rain is smoother than a rain gauge.",
+             "creates both files: in Navarre (Spain), with the data measured by a station of Meteo Navarra near the "
+             "watershed; anywhere in the world, with the climate of a point (ERA5 reanalysis or NASA POWER), which is model "
+             "data, with a daily rain smoother than a rain gauge.",
              objetivo=elementos(d, "vl_card_climate"), antes=ir),
         paso("Simulation",
              "The simulation period, the units of the results, the name of the watershed and the output options. They "
@@ -502,7 +504,7 @@ def pasos_calibration_dialog(p):
         "<b>Add</b> puts it in the list. For <b>Ephemeral Gully Width Equation</b>, tick instead the formulas for the "
         "width of the gullies that the calibration can choose from.",
         "The output of AnnAGNPS compared with the observed data, and <b>Observed data</b>, the CSV file with your "
-        "measurements and its time step.",
+        "measurements, its time step and the part of the data kept to test the result.",
         "The <b>objective metric</b> that measures the fit:<br>- <b>NSE</b>: 1 = perfect; below 0, worse than just "
         "using the average of the observations.<br>- <b>KGE</b>: 1 = perfect; combines correlation, bias and "
         "variability.<br>- <b>RMSE</b>: typical error, in the units of the output; 0 = perfect.<br>- <b>PBIAS</b>: "
@@ -535,7 +537,12 @@ def pasos_observed(p):
              objetivo=elementos(d, "label", "lineEdit", "browse")),
         paso("Time step", "Whether the values are daily, monthly or annual.",
              objetivo=elementos(d, "label_2", "daily", "monthly", "annual")),
-        paso("Preview", "A graph of the observed data, to check that it was read correctly.",
+        paso("Test period",
+             "Only for the calibration. Part of the data (the last 30 % unless you change it) is kept aside: the "
+             "optimizer doesn't use it, and at the end the fit is also measured there. If it is much worse than in the "
+             "calibration period, the calibrated values only work for the data they were adjusted to.",
+             objetivo=elementos(d, "panel_test")),
+        paso("Preview", "A graph of the observed data, to check that it was read correctly, with the test period shaded.",
              objetivo=elementos(d, "frame")),
     ]
 
@@ -602,7 +609,8 @@ def pasos_calibration_results(p):
              objetivo=elementos(d, "results", "browse")),
         paso("Graph type",
              "<b>1:1 graph</b>: simulated against observed, one point per date; the closer the points are to the "
-             "diagonal, the better the fit. <b>Graph fit</b>: both series along time. <b>Hypothesis testing</b> checks "
+             "diagonal, the better the fit. <b>Graph fit</b>: both series along time. If part of the data was kept as "
+             "test period, both graphs tell it apart. <b>Hypothesis testing</b> checks "
              "whether the fit is good enough statistically.",
              objetivo=elementos(d, "frame_4")),
         paso("Graph", "The graph, which can be saved as an image with <b>Print Plot</b>.",
@@ -613,7 +621,9 @@ def pasos_calibration_results(p):
 def pasos_fiteval(p):
     d = p.dlg_fiteval_calibration
     return [
-        paso("Hypothesis testing", "Whether the fit between simulated and observed data is statistically acceptable."),
+        paso("Hypothesis testing", "Whether the fit between simulated and observed data is statistically acceptable. If the "
+             "calibration kept a test period, it is done with it, as the calibration did not use it; <b>Period</b> "
+             "changes to the calibration period or to both."),
         paso("Goodness of fit", "The metrics of the fit: <b>NSE</b> (1 = perfect; below 0, worse than the average of "
              "the observations) and <b>RMSE</b> (typical error, in the units of the output; 0 = perfect).",
              objetivo=elementos(d, "frame_3")),
